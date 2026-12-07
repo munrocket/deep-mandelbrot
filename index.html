@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
     <meta http-equiv="X-UA-Compatible" content="ie=edge">
 
     <title>DeepMandelbrot</title>
@@ -44,11 +44,9 @@
     <meta property="og:image:height" content="420">
     <meta property="og:image:width" content="803">
 
-    <!-- Styles -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/bulma/0.7.2/css/bulma.min.css">
-    <link rel='stylesheet' href='/build/bundle.css'>
-
-    <script defer src='/build/bundle.js'></script>
+    <link rel="stylesheet" href="/build/bundle.css">
+    <script defer src="/build/bundle.js"></script>
   </head>
 
   <body>
@@ -59,11 +57,39 @@
       </div>
     </noscript>
 
-    <!-- PWA -->
+    <!-- PWA: bump + network-first SW; ?reset-sw=1 clears stuck mobile caches -->
     <script>
       if ('serviceWorker' in navigator) {
-        window.addEventListener('load', () => {
-          navigator.serviceWorker.register('/sw.js');
+        window.addEventListener('load', async () => {
+          const params = new URLSearchParams(location.search);
+          if (params.has('reset-sw')) {
+            const regs = await navigator.serviceWorker.getRegistrations();
+            await Promise.all(regs.map((r) => r.unregister()));
+            if (window.caches) {
+              const keys = await caches.keys();
+              await Promise.all(keys.map((k) => caches.delete(k)));
+            }
+            params.delete('reset-sw');
+            const q = params.toString();
+            location.replace(location.pathname + (q ? '?' + q : '') + location.hash);
+            return;
+          }
+
+          try {
+            const reg = await navigator.serviceWorker.register('/sw.js', {
+              updateViaCache: 'none',
+            });
+            reg.update().catch(() => {});
+            if (reg.waiting) reg.waiting.postMessage('skipWaiting');
+            let refreshing = false;
+            navigator.serviceWorker.addEventListener('controllerchange', () => {
+              if (refreshing) return;
+              refreshing = true;
+              location.reload();
+            });
+          } catch (err) {
+            console.warn('SW register failed', err);
+          }
         });
       }
     </script>
