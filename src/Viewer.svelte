@@ -2,10 +2,13 @@
   import { onMount } from 'svelte';
   import {
     bd, prepareView, add, sub, mul, div, rounding, digitsForScale, toNumber,
+    itersForScale,
   } from './deepzoom/index.js';
   import { createRenderer } from './deepzoom/webgpu.js';
 
-  const IMAX = 1024;
+  // Soft ceilings — orbit length scales with zoom via itersForScale().
+  const MIN_ITERS = 1024;
+  const MAX_ITERS = 65536;
   const DEFAULT_AIM = () => ({
     x: bd('-0.75'),
     y: bd('0'),
@@ -71,6 +74,9 @@
       };
     }
 
+    const DRAW_DEBOUNCE_MS = 80;
+    const WHEEL_DEBOUNCE_MS = 350;
+
     function scheduleDraw() {
       if (!renderer) return;
       status = 'computing reference…';
@@ -82,7 +88,7 @@
           console.error(err);
           status = String(err.message || err);
         }
-      }, 30);
+      }, DRAW_DEBOUNCE_MS);
     }
 
     function draw() {
@@ -99,25 +105,34 @@
       }
 
       const t0 = performance.now();
-      // KF2-style reference: highest iteration + geometric center of that region
-      const prepared = prepareView(aim, IMAX, {
+      const imax = itersForScale(aim.hx, { minIters: MIN_ITERS, maxIters: MAX_ITERS });
+      const scaleNum = Math.abs(toNumber(aim.hx));
+      // Wide view: reference at image center. Deep: relocate via probe search.
+      const searchIters = Math.min(imax, Math.max(256, (imax / 4) | 0));
+      const prepared = prepareView(aim, imax, {
         digits: dig,
-        search: { repeats: 8, grid: 9 },
+        origin: scaleNum > 0.5 ? { x: aim.x, y: aim.y } : undefined,
+        search: {
+          repeats: 8,
+          grid: 15,
+          shrink: 3,
+          maxIters: searchIters,
+        },
       });
       const t1 = performance.now();
 
-      const imax = Math.max(1, Math.min(IMAX, prepared.ref.M || IMAX));
       renderer.draw({
         rotator: [Math.sin(aim.phi), Math.cos(aim.phi)],
         center: [prepared.view.offsetX, prepared.view.offsetY],
         size: [prepared.view.hx, prepared.view.hy],
         imax,
         orbit: prepared.orbit,
-        squareRadius: 1e5,
+        squareRadius: 65536.0, // bailout B=256 for smooth iter
       });
 
       const scale = toNumber(aim.hx);
-      status = `ref ${prepared.ref.M} iters · ${dig} digits · scale ${scale.toExponential(2)} · ${(t1 - t0) | 0}ms`;
+      const mode = prepared.bla ? 'BLA' : 'PT';
+      status = `${mode} * ${imax} iters * ${dig} digits * scale ${scale.toExponential(2)} * ${(t1 - t0) | 0}ms`;
       clearOverlay();
     }
 
@@ -235,11 +250,13 @@
 
     function onWheel(e) {
       e.preventDefault();
-      if (wheelAccum === 0) {
-        clearTimeout(wheelTimer);
-        wheelTimer = setTimeout(() => wheelZoom(getPos(e)), 100);
-      }
+      // Keep accumulating deltas while scrolling; only recompute the
+      // reference orbit after the wheel has been idle for a bit.
       wheelAccum += e.deltaY;
+      const pos = getPos(e);
+      clearTimeout(wheelTimer);
+      status = 'zoom…';
+      wheelTimer = setTimeout(() => wheelZoom(pos), WHEEL_DEBOUNCE_MS);
     }
 
     function onContextMenu(e) {
@@ -298,29 +315,39 @@
 </script>
 
 <div class="viewer">
-  <canvas bind:this={gpuCanvas} id="gpumandel"></canvas>
-  <canvas bind:this={controlCanvas} id="glcontrol"></canvas>
+  <div class="stage">
+    <canvas bind:this={gpuCanvas} id="gpumandel"></canvas>
+    <canvas bind:this={controlCanvas} id="glcontrol"></canvas>
+  </div>
 
-  <button id="zoomOut" class="button is-black is-rounded" type="button" on:click={resetView} title="Reset view">
-    <svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="-25 -25 562 562">
-      <path fill="#ffffff" d="M256.455 8c66.269.119 126.437 26.233 170.859 68.685l35.715-35.715C478.149
-      25.851 504 36.559 504 57.941V192c0 13.255-10.745 24-24 24H345.941c-21.382
-      0-32.09-25.851-16.971-40.971l41.75-41.75c-30.864-28.899-70.801-44.907-113.23-45.273-92.398-.798-170.283
-      73.977-169.484 169.442C88.764 348.009 162.184 424 256 424c41.127 0 79.997-14.678 110.629-41.556 4.743-4.161
-      11.906-3.908 16.368.553l39.662 39.662c4.872 4.872 4.631 12.815-.482 17.433C378.202 479.813 319.926 504 256
-      504 119.034 504 8.001 392.967 8 256.002 7.999 119.193 119.646 7.755 256.455 8z"></path>
-    </svg>
-  </button>
-
-  <div class="hud">{status}</div>
-  <p class="hint">drag aim box · click ×8 · right-click ÷8 · wheel zoom</p>
+  <div class="statusbar">
+    <button id="zoomOut" class="reset" type="button" on:click={resetView} title="Reset view">
+      <svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="-25 -25 562 562">
+        <path fill="currentColor" d="M256.455 8c66.269.119 126.437 26.233 170.859 68.685l35.715-35.715C478.149
+        25.851 504 36.559 504 57.941V192c0 13.255-10.745 24-24 24H345.941c-21.382
+        0-32.09-25.851-16.971-40.971l41.75-41.75c-30.864-28.899-70.801-44.907-113.23-45.273-92.398-.798-170.283
+        73.977-169.484 169.442C88.764 348.009 162.184 424 256 424c41.127 0 79.997-14.678 110.629-41.556 4.743-4.161
+        11.906-3.908 16.368.553l39.662 39.662c4.872 4.872 4.631 12.815-.482 17.433C378.202 479.813 319.926 504 256
+        504 119.034 504 8.001 392.967 8 256.002 7.999 119.193 119.646 7.755 256.455 8z"></path>
+      </svg>
+    </button>
+    <div class="hud">{status}</div>
+    <p class="hint">drag aim box · click ×8 · right-click ÷8 · wheel zoom</p>
+  </div>
 </div>
 
 <style>
   .viewer {
     flex: 1;
-    position: relative;
+    display: flex;
+    flex-direction: column;
     background: #0a0a0a;
+    min-height: 0;
+  }
+
+  .stage {
+    flex: 1;
+    position: relative;
     min-height: 0;
   }
 
@@ -336,46 +363,67 @@
     z-index: 1;
   }
 
-  #zoomOut {
-    position: absolute;
-    bottom: 0.4em;
-    left: 0.4em;
-    width: 2.3em;
-    font-size: 1em;
-    z-index: 2;
+  /* Do not name this "footer" — Bulma's .footer adds huge padding. */
+  .statusbar {
+    box-sizing: border-box;
+    min-height: 2rem;
+    height: auto;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.35rem 0.65rem;
+    padding-bottom: max(0.35rem, env(safe-area-inset-bottom));
+    background: #000;
+    color: #c8c8c8;
+    z-index: 5;
+  }
+
+  .reset {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.35rem;
+    height: 1.35rem;
     padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: #c8c8c8;
+    cursor: pointer;
+    flex-shrink: 0;
   }
 
-  #zoomOut .icon {
-    width: 1.1em;
-    height: 1.1em;
+  .reset:hover {
+    color: #fff;
   }
 
-  @media screen and (min-width: 1088px) {
-    #zoomOut {
-      display: none;
-    }
+  .reset .icon {
+    width: 0.95rem;
+    height: 0.95rem;
   }
 
   .hud {
-    position: absolute;
-    left: 3.2em;
-    bottom: 0.6em;
-    color: #c8c8c8;
-    font: 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font: 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
     pointer-events: none;
-    text-shadow: 0 1px 2px #000;
-    z-index: 2;
   }
 
   .hint {
-    position: absolute;
-    right: 0.6em;
-    bottom: 0.6em;
-    color: #888;
-    font: 12px/1.3 system-ui, sans-serif;
     margin: 0;
+    flex-shrink: 0;
+    color: #888;
+    font: 12px/1 system-ui, sans-serif;
     pointer-events: none;
-    z-index: 2;
+  }
+
+  @media screen and (max-width: 720px) {
+    .hint {
+      display: none;
+    }
   }
 </style>

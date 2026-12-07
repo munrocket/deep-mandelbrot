@@ -1,57 +1,82 @@
 /**
- * Deep zoom Mandelbrot: high-precision reference (BigDecimal),
- * perturbation, rebasing, and bivariate linear approximation (BLA).
+ * Deep zoom Mandelbrot: BigDecimal reference → WebGPU storage buffer,
+ * perturbation (+ optional CPU BLA for experiments).
  */
 export { BigDecimal, bd, rounding, digitsForScale, toNumber, C, add, sub, mul, div } from './bd.js';
-export { computeReference, packOrbitTexture } from './reference.js';
-export { buildBLA, lookupBLA } from './bla.js';
+export { computeReference, packOrbitTexture, itersForScale } from './reference.js';
+export { buildBLA, lookupBLA, packBLABuffer } from './bla.js';
 export { perturbPixel, renderPerturb } from './perturbation.js';
 export { searchOrigin } from './search.js';
 
 import { bd, sub, rounding, digitsForScale, toNumber } from './bd.js';
 import { searchOrigin } from './search.js';
-import { computeReference, packOrbitTexture } from './reference.js';
-import { buildBLA } from './bla.js';
+import { computeReference, packOrbitTexture, itersForScale } from './reference.js';
+import { buildBLA, packBLABuffer } from './bla.js';
 
 /**
  * Prepare everything needed to draw a deep-zoom view.
- * Reference point from KF2-inspired search (highest-iter + blob center),
- * not merely the picture center.
+ * Builds a BLA table for the WebGPU iterator.
+ * @param {{ x, y, hx, hy }} aim
+ * @param {number} maxIters  reference + GPU iteration budget
  */
 export function prepareView(aim, maxIters, opts = {}) {
   const scale = bd(aim.hx);
   const digits = opts.digits != null ? opts.digits : digitsForScale(scale);
   const r = rounding(digits);
   const search = opts.search || {};
+  const searchIters = search.maxIters != null
+    ? search.maxIters
+    : Math.min(maxIters, Math.max(256, (maxIters / 4) | 0));
 
-  const origin = opts.origin || searchOrigin(aim, maxIters, {
-    digits: digits,
-    repeats: search.repeats,
-    grid: search.grid,
-    shrink: search.shrink,
-  });
+  // Main reference starts at image center; optionally relocate via probe search.
+  let origin;
+  let searchInfo = { method: 'center', peakIters: 0 };
+  if (opts.origin) {
+    origin = { x: bd(opts.origin.x), y: bd(opts.origin.y) };
+  } else {
+    const found = searchOrigin(aim, searchIters, {
+      digits,
+      repeats: search.repeats != null ? search.repeats : 8,
+      grid: search.grid != null ? search.grid : 15,
+      shrink: search.shrink != null ? search.shrink : 3,
+    });
+    origin = { x: found.x, y: found.y };
+    searchInfo = { method: found.method, peakIters: found.peakIters };
+  }
 
   const ref = computeReference(origin.x, origin.y, maxIters, {
-    digits: digits,
-    scale: scale,
+    digits,
+    scale,
     escapeR2: opts.escapeR2,
-  });
-  const bla = opts.useBla === false ? null : buildBLA(ref, {
-    eps: opts.blaEps != null ? opts.blaEps : 1e-6,
-    cAbs: opts.blaCAbs != null ? opts.blaCAbs : 0,
   });
 
   const offsetX = toNumber(sub(bd(aim.x), origin.x, r));
   const offsetY = toNumber(sub(bd(aim.y), origin.y, r));
   const hx = toNumber(bd(aim.hx));
   const hy = toNumber(bd(aim.hy));
+  const cAbs = opts.blaCAbs != null
+    ? opts.blaCAbs
+    : Math.hypot(offsetX, offsetY) + Math.hypot(hx, hy);
+
+  // GPU path uses perturbation only; BLA kept optional for CPU experiments.
+  const bla = opts.useBla
+    ? buildBLA(ref, {
+        eps: opts.blaEps != null ? opts.blaEps : 1e-5,
+        cAbs,
+      })
+    : null;
 
   return {
-    origin: origin,
-    ref: ref,
-    bla: bla,
+    origin,
+    ref,
+    bla,
     orbit: packOrbitTexture(ref),
-    view: { offsetX: offsetX, offsetY: offsetY, hx: hx, hy: hy },
-    digits: digits,
+    blaBuffer: bla ? packBLABuffer(bla) : null,
+    view: { offsetX, offsetY, hx, hy },
+    digits,
+    maxIters,
+    search: searchInfo,
   };
 }
+
+export { itersForScale as suggestIters };

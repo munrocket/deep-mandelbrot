@@ -10,13 +10,18 @@
 
 <style>
 	:global(html, body) {
-  	overflow: hidden;
-  	background-color: #0a0a0a;
+		margin: 0;
+		overflow: hidden;
+		background-color: #0a0a0a;
+		height: 100%;
 	}
 	main {
 		display: flex;
 		flex-direction: column;
 		height: 100vh;
-		min-height: 100%;
+		height: 100dvh;
+		max-height: 100dvh;
+		min-height: 0;
+		overflow: hidden;
 	}
 </style>

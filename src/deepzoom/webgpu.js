@@ -1,29 +1,36 @@
 /**
- * Minimal WebGPU renderer for the deep-zoom Mandelbrot fragment shader.
+ * WebGPU renderer: BigDecimal reference orbit → storage buffer,
+ * perturbation-theory fragment shader.
  */
 import { SHADER } from './shaders.wgsl.js';
 
-const UNIFORM_SIZE = 48; // bytes (see Uniforms in WGSL; padded to 16)
+const UNIFORM_SIZE = 48;
 
 export async function createRenderer(canvas) {
   if (!navigator.gpu) {
     throw new Error('WebGPU is not available in this browser');
   }
-  const adapter = await navigator.gpu.requestAdapter();
+  const adapter = await navigator.gpu.requestAdapter({
+    powerPreference: 'high-performance',
+  });
   if (!adapter) {
     throw new Error('No WebGPU adapter');
   }
+
   const device = await adapter.requestDevice();
+  device.addEventListener('uncapturederror', (e) => {
+    console.error('WebGPU error:', e.error);
+  });
+
   const context = canvas.getContext('webgpu');
   if (!context) {
     throw new Error('Failed to get WebGPU canvas context');
   }
 
   const format = navigator.gpu.getPreferredCanvasFormat();
-  const sampleCount = 1;
-
   const shaderModule = device.createShaderModule({ code: SHADER });
-  const pipeline = device.createRenderPipeline({
+  device.pushErrorScope('validation');
+  const pipeline = await device.createRenderPipelineAsync({
     layout: 'auto',
     vertex: { module: shaderModule, entryPoint: 'vs' },
     fragment: {
@@ -32,8 +39,11 @@ export async function createRenderer(canvas) {
       targets: [{ format }],
     },
     primitive: { topology: 'triangle-list' },
-    multisample: { count: sampleCount },
   });
+  const pipelineErr = await device.popErrorScope();
+  if (pipelineErr) {
+    throw new Error(`Invalid ShaderModule / pipeline: ${pipelineErr.message}`);
+  }
 
   const uniformBuffer = device.createBuffer({
     size: UNIFORM_SIZE,
@@ -60,13 +70,11 @@ export async function createRenderer(canvas) {
     return { width: w, height: h };
   }
 
-  function ensureOrbitBuffer(floatCount) {
-    // floatCount = M * 4 (RGBA per iteration)
-    const bytes = Math.max(16, floatCount * 4);
+  function ensureOrbitBuffer(byteLength) {
+    const bytes = Math.max(16, ((byteLength + 15) & ~15));
     if (orbitBuffer && orbitCapacity >= bytes) return;
     if (orbitBuffer) orbitBuffer.destroy();
-    // Storage buffers need size multiple of 4; vec4 array needs room for at least 1
-    orbitCapacity = Math.max(bytes, 16);
+    orbitCapacity = bytes;
     orbitBuffer = device.createBuffer({
       size: orbitCapacity,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -98,24 +106,29 @@ export async function createRenderer(canvas) {
    *   size: [number, number],
    *   imax: number,
    *   squareRadius?: number,
-   *   orbit: Float32Array, // packed [Zx,Zy,Dx,Dy] * M
+   *   orbit: Float32Array,
    * }} frame
    */
   function draw(frame) {
     const { width, height } = configure();
     if (width < 1 || height < 1) return { width, height };
 
-    const M = Math.max(1, (frame.orbit.length / 4) | 0);
-    ensureOrbitBuffer(frame.orbit.length);
-    device.queue.writeBuffer(orbitBuffer, 0, frame.orbit);
+    const orbit = frame.orbit instanceof Float32Array
+      ? frame.orbit
+      : new Float32Array(frame.orbit);
+    const M = Math.max(1, (orbit.length / 4) | 0);
 
+    ensureOrbitBuffer(orbit.byteLength);
+    device.queue.writeBuffer(orbitBuffer, 0, orbit.buffer, orbit.byteOffset, orbit.byteLength);
+
+    const imax = Math.max(1, frame.imax | 0);
     writeUniforms({
       rotator: frame.rotator,
       center: frame.center,
       size: frame.size,
-      imax: Math.max(1, frame.imax | 0),
+      imax,
       orbitLen: M,
-      squareRadius: frame.squareRadius != null ? frame.squareRadius : 1e5,
+      squareRadius: frame.squareRadius != null ? frame.squareRadius : 65536,
     });
 
     if (!bindGroup) {
@@ -143,7 +156,7 @@ export async function createRenderer(canvas) {
     pass.end();
     device.queue.submit([encoder.finish()]);
 
-    return { width, height };
+    return { width, height, imax, orbitLen: M };
   }
 
   function destroy() {
@@ -153,5 +166,5 @@ export async function createRenderer(canvas) {
   }
 
   configure();
-  return { device, draw, configure, destroy };
+  return { device, draw, configure, destroy, limits: device.limits };
 }

@@ -1,9 +1,9 @@
 <header>
-  <nav class="navbar is-black" role="navigation" aria-label="main navigation">
-    <div class="navbar-brand bar">
-      <h1 class="navbar-item has-text-weight-bold">DeepMandelbrot</h1>
+  <nav class="navbar is-black bar" role="navigation" aria-label="main navigation">
+    <div class="navbar-brand row">
+      <h1 class="title">DeepMandelbrot</h1>
       <a
-        class="navbar-item github"
+        class="github"
         rel="noopener"
         href="https://github.com/munrocket/deep-mandelbrot"
         target="_blank"
@@ -24,24 +24,49 @@
 
 <style>
   .bar {
-    width: 100%;
-    justify-content: space-between;
+    min-height: 2rem;
+    height: 2rem;
   }
 
-  .github {
+  .row {
+    width: 100%;
+    height: 2rem;
+    min-height: 2rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 0.6rem;
+  }
+
+  .title {
+    margin: 0;
+    padding: 0;
+    font-size: 0.95rem;
+    font-weight: 700;
+    color: #fff;
+    line-height: 1;
+  }
+
+  a.github {
     display: inline-flex;
     align-items: center;
-    color: #fff;
-    gap: 0.4em;
+    height: 1.45rem;
+    padding: 0 0.55em;
+    border-radius: 3px;
+    color: #000 !important;
+    background-color: #fff !important;
+    gap: 0.3em;
+    font-size: 0.75rem;
+    line-height: 1;
   }
 
-  .github:hover {
-    color: #fff;
-    background-color: #2a2a2a;
+  a.github:hover {
+    color: #000 !important;
+    background-color: #e8e8e8 !important;
   }
 
   .github .icon {
-    width: 1.15em;
-    height: 1.15em;
+    width: 0.95em;
+    height: 0.95em;
   }
 </style>

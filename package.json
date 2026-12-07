@@ -5,7 +5,7 @@
     "build": "rollup -c",
     "dev": "rollup -cw",
     "start": "node scripts/serve.js",
-    "deploy": "npm run build && cp CNAME public && gh-pages -d public"
+    "deploy": "npm run build && gh-pages -d public"
   },
   "dependencies": {
     "@yaffle/bigdecimal": "^2.0.2",

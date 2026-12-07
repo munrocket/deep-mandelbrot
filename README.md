@@ -19,6 +19,8 @@ npm start
 
 Watch mode: `npm run dev`
 
+`public/` is the site root (HTML, SW, icons, `CNAME`). Rollup writes `public/build/bundle.js` + `bundle.css` from Svelte (gitignored). Deploy: `npm run deploy`.
+
 Dev/start serve **HTTPS** on port `8443` so WebGPU works on phones over LAN.
 
 On this Mac, install a temporary trusted CA once:

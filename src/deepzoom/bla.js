@@ -1,28 +1,21 @@
 /**
  * Bivariate Linear Approximation (BLA) for Mandelbrot.
  *
- *   z_{n+l} ≈ A z_n + B c   when |z| < R
+ *   z_{n+l} ≈ A z_n + B c   when |z|^2 < r2
  *
- * Single step (Mandelbrot Z -> Z^2 + C):
- *   A = 2 Z,  B = 1,  R = ε |A|
- *
- * Merge:
- *   A_z = A_y A_x
- *   B_z = A_y B_x + B_y
- *   R_z = max(0, min(R_x, (R_y - |B_x| |c|) / |A_x|))
- *
- * Table: O(M) entries across log2(M) levels (non-overlapping merge tree).
+ * Single step: A = 2 Z, B = 1, R = ε |A|
+ * Merge: A_z = A_y A_x, B_z = A_y B_x + B_y,
+ *        R_z = max(0, min(R_x, (R_y - |B_x||c|)/|A_x|))
  */
+
 export function buildBLA(ref, opts = {}) {
-  const eps = opts.eps ?? 1e-6;
-  const cAbs = opts.cAbs ?? 0; // |c| bound for radius merge; 0 => ignore B term
+  const eps = opts.eps ?? 1e-5;
+  const cAbs = opts.cAbs ?? 0;
   const M = ref.M;
-  if (M < 2) {
-    return { M: 0, L: 0, levels: [] };
+  if (M < 1) {
+    return { M: 0, L: 0, levels: [], offsets: [], entries: null };
   }
 
-  // Level 0: single-step BLAs for each stored ref sample.
-  // GPU/old packing starts at Z_1 = C (no Z_0 = 0 entry).
   const L = ilog2(Math.max(M - 1, 1)) + 1;
   const levels = new Array(L + 1);
 
@@ -33,6 +26,11 @@ export function buildBLA(ref, opts = {}) {
     const Ax = 2 * Zx;
     const Ay = 2 * Zy;
     const Aabs = Math.hypot(Ax, Ay);
+    // Skip near-critical Z≈0 (nonlinear / invalid for BLA)
+    if (!(Aabs > 1e-30)) {
+      levels[0][m] = { Ax: 0, Ay: 0, Bx: 0, By: 0, r2: 0, l: 0 };
+      continue;
+    }
     const R = eps * Aabs;
     levels[0][m] = {
       Ax, Ay,
@@ -51,27 +49,26 @@ export function buildBLA(ref, opts = {}) {
       const mx = dst << 1;
       const my = mx + 1;
       const x = prev[mx];
-      if (!x) {
-        cur[dst] = null;
+      if (!x || !x.l) {
+        cur[dst] = { Ax: 0, Ay: 0, Bx: 0, By: 0, r2: 0, l: 0 };
         continue;
       }
-      if (my < prev.length && prev[my] && (my << (level - 1)) < M) {
+      if (my < prev.length && prev[my] && prev[my].l && (my << (level - 1)) < M) {
         cur[dst] = mergeBLA(prev[my], x, cAbs);
       } else {
-        cur[dst] = x;
+        cur[dst] = { ...x };
       }
     }
     levels[level] = cur;
   }
 
-  return { M, L, levels };
+  const packed = packBLA(levels, M, L);
+  return { M, L, levels, ...packed };
 }
 
 function mergeBLA(y, x, cAbs) {
-  // A_z = A_y * A_x  (complex)
   const Ax = y.Ax * x.Ax - y.Ay * x.Ay;
   const Ay = y.Ax * x.Ay + y.Ay * x.Ax;
-  // B_z = A_y * B_x + B_y
   const Bx = y.Ax * x.Bx - y.Ay * x.By + y.Bx;
   const By = y.Ax * x.By + y.Ay * x.Bx + y.By;
 
@@ -91,26 +88,81 @@ function mergeBLA(y, x, cAbs) {
 }
 
 /**
- * Largest BLA skip from iteration m with |z|^2 < r2.
- * Returns null if none.
+ * Pack BLA tree for GPU:
+ *   entries: Float32Array, 8 floats per entry
+ *     [ax, ay, bx, by, r2, l, 0, 0]
+ *   offsets: Uint32Array[L+1] — start index of each level in entries
  */
+export function packBLA(levels, M, L) {
+  const offsets = new Uint32Array(L + 1);
+  let total = 0;
+  for (let level = 0; level <= L; level++) {
+    offsets[level] = total;
+    total += levels[level].length;
+  }
+  const entries = new Float32Array(total * 8);
+  for (let level = 0; level <= L; level++) {
+    const row = levels[level];
+    const base = offsets[level];
+    for (let i = 0; i < row.length; i++) {
+      const b = row[i] || { Ax: 0, Ay: 0, Bx: 0, By: 0, r2: 0, l: 0 };
+      const o = (base + i) * 8;
+      entries[o] = b.Ax;
+      entries[o + 1] = b.Ay;
+      entries[o + 2] = b.Bx;
+      entries[o + 3] = b.By;
+      entries[o + 4] = b.r2;
+      entries[o + 5] = b.l;
+      entries[o + 6] = 0;
+      entries[o + 7] = 0;
+    }
+  }
+  return { offsets, entries, entryCount: total };
+}
+
+/** Pack offsets+entries into one buffer for a single storage binding.
+ *  Layout: u32 L, u32 M, u32 pad0, u32 pad1,
+ *          u32 offsets[64] (fixed, unused slots 0),
+ *          f32 entries[entryCount * 8]
+ */
+export function packBLABuffer(bla) {
+  if (!bla || !bla.M) {
+    const empty = new ArrayBuffer(16 + 64 * 4 + 32);
+    return new Float32Array(empty);
+  }
+  const { L, M, offsets, entries } = bla;
+  const headerU32 = 4 + 64; // L,M,pad,pad + 64 offsets
+  const bytes = headerU32 * 4 + entries.byteLength;
+  const buf = new ArrayBuffer(((bytes + 15) & ~15));
+  const u32 = new Uint32Array(buf);
+  const f32 = new Float32Array(buf);
+  u32[0] = L;
+  u32[1] = M;
+  u32[2] = 0;
+  u32[3] = entries.length / 8; // entry count
+  for (let i = 0; i <= L; i++) {
+    u32[4 + i] = offsets[i];
+  }
+  f32.set(entries, headerU32);
+  return f32;
+}
+
 export function lookupBLA(bla, m, z2) {
   if (!bla || m < 0 || m >= bla.M) return null;
-  // Walk from highest level that covers m
   for (let level = bla.L; level >= 0; level--) {
+    if ((m & ((1 << level) - 1)) !== 0) continue;
     const idx = m >> level;
     const row = bla.levels[level];
     if (!row || idx >= row.length) continue;
     const b = row[idx];
-    if (b && b.l > 0 && z2 < b.r2 && (idx << level) === m) {
-      return b;
-    }
+    if (b && b.l > 0 && z2 < b.r2) return b;
   }
   return null;
 }
 
 function ilog2(n) {
   let r = 0;
+  n = n >>> 0;
   while (n >>= 1) r++;
   return r;
 }
