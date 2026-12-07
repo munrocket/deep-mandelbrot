@@ -3,21 +3,34 @@
 Deep mandelbrot explorer. Site: https://deep-mandelbrot.js.org/
 
 ### 2do
-- [X] Ping-pong rendering for deeper zoom
-- [X] Logarithmic search for reference point
-- [X] New arbitrary precision library - [Jampary](https://github.com/munrocket/jampary)
-- [ ] Infinite zoom
-- [ ] New search for reference point, progressive render
-- [ ] UI/UX (events, router, save picture)
 
-### Features
+- [x] Deep zoom with BigDecimal reference orbit
+- [x] WebGPU rendering
+- [ ] High pression perturbation
+- [ ] Rebasing + BLA
 
-- [X] Deep zoom (beta version 10^-31, 1024 iteration)
-- [X] Webgl parallel processing
-- [X] Perturbation theory
-- [X] Adaptive super-sampling
-- [X] Progressive web application
-- [X] Julia set and orbits with Ctrl key
+### Develop
+
+```bash
+npm install
+npm run build
+npm start
+```
+
+Watch mode: `npm run dev`
+
+Dev/start serve **HTTPS** on port `8443` so WebGPU works on phones over LAN.
+
+On this Mac, install a temporary trusted CA once:
+
+```bash
+brew install mkcert nss
+mkcert -install
+```
+
+Then restart `npm run dev` and open `https://localhost:8443` (padlock should be OK). Certs live in `.certs/` and regenerate when your LAN IP changes.
+
+**Phone:** still needs the mkcert root CA installed once (`mkcert -CAROOT` → copy `rootCA.pem` to the device and trust it), or tap through the warning — HTTPS alone is enough for WebGPU after you proceed.
 
 ### References
 

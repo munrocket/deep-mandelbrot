@@ -1,13 +1,11 @@
 <script>
 	import Header from './Header.svelte';
 	import Viewer from './Viewer.svelte';
-	import Popup from './Popup.svelte';
 </script>
 
 <main>
 	<Header />
 	<Viewer />
-	<Popup />
 </main>
 
 <style>

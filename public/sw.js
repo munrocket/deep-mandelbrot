@@ -1,73 +1,66 @@
-//Stale-while-revalidate strategy
+/* Stale-while-revalidate service worker for the Svelte app (served from /public). */
 
-// Fill here with your cache name-version.
-const CACHE_NAME = 'deepmandel-0.0.4'
+const CACHE_NAME = 'deepmandel-0.1.0';
 
-// This is the list of URLs to be cached by your Progressive Web App URLs.
 const CACHED_URLS = [
   '/',
-  // '/build/bundle.css',
-  // '/build/bundle.js',
-  // '/images/icons/android-chrome-192x192.png',
-  // '/images/icons/android-chrome-512x512.png',
-  // '/images/doge.jpg',
-  // '/images/loli.jpg',
-  // '/images/rick.jpg',
-  // '/index.html',
-  // '/manifest.json',
-  // 'https://cdnjs.cloudflare.com/ajax/libs/bulma/0.7.2/css/bulma.min.css',
-]
+  '/index.html',
+  '/manifest.json',
+  '/build/bundle.js',
+  '/build/bundle.css',
+  '/images/icons/android-chrome-192x192.png',
+  '/images/icons/android-chrome-512x512.png',
+  '/images/icons/favicon.ico',
+  'https://cdnjs.cloudflare.com/ajax/libs/bulma/0.7.2/css/bulma.min.css',
+];
 
-let cache = null
-
-// Open cache on install.
-self.addEventListener('install', event => {
+self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then(currentCache => {
-        // Store a reference to current cache, to be used on fetch event handler.
-        cache = currentCache
-        cache.addAll(CACHED_URLS)
-      })
-      .then(self.skipWaiting())
-  )
-})
+      .then((cache) => cache.addAll(CACHED_URLS))
+      .then(() => self.skipWaiting())
+  );
+});
 
-// Handle fetch event with snippet from here: https://www.youtube.com/watch?v=TtXvE814SQA
-self.addEventListener('fetch', event => {
-  const request = event.request
-
-  const networkResponsePromise = fetch(request).catch(ignore => {})
-  const cachedResponsePromise = caches.match(request)
-
-  event.respondWith(async function () {
-    const cacheResponse = await cachedResponsePromise
-    if (cacheResponse) return cacheResponse
-
-    const networkResponse = await networkResponsePromise
-    if (networkResponse) return networkResponse.clone()
-
-    throw new Error(`Neither network nor cache had a response for ${request.url}`)
-  }())
-
-  event.waitUntil(async function () {
-    const networkResponse = await networkResponsePromise
-
-    if (networkResponse) cache.put(request, networkResponse.clone())
-  }())
-})
-
-// Clean up caches other than current.
-self.addEventListener('activate', event => {
+self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then(cacheNames => {
-      return Promise.all(
-        cacheNames.filter(cacheName => {
-          const deleteThisCache = cacheName !== CACHE_NAME
-
-          return deleteThisCache
-        }).map(cacheName => caches.delete(cacheName))
+    caches.keys()
+      .then((names) =>
+        Promise.all(names.filter((n) => n !== CACHE_NAME).map((n) => caches.delete(n)))
       )
+      .then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const { request } = event;
+  if (request.method !== 'GET') return;
+
+  const networkPromise = fetch(request)
+    .then((response) => {
+      if (response && response.ok) {
+        const copy = response.clone();
+        caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+      }
+      return response;
     })
-  )
-})
+    .catch(() => undefined);
+
+  event.respondWith(
+    caches.match(request).then((cached) => {
+      if (cached) {
+        // SWR: return cache now; network updates cache in parallel
+        networkPromise.catch(() => {});
+        return cached;
+      }
+      return networkPromise.then((response) => {
+        if (response) return response;
+        // Navigations: fall back to app shell
+        if (request.mode === 'navigate') {
+          return caches.match('/index.html');
+        }
+        throw new Error(`No response for ${request.url}`);
+      });
+    })
+  );
+});
