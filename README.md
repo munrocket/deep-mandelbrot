@@ -1,6 +1,6 @@
 # deep-mandelbrot
 
-Deep mandelbrot explorer.
+Deep mandelbrot fractal explorer with WebGPU and perturbation acceleration.
 
 ### 2do
 

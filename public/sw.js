@@ -1,12 +1,11 @@
 /* Network-first for app shell/assets so phones pick up new builds. */
 
-const CACHE_NAME = 'deepmandel-0.2.1';
+const CACHE_NAME = 'deepmandel-0.2.2';
 
 const PRECACHE = [
   '/manifest.json',
   '/images/icons/android-chrome-192x192.png',
   '/images/icons/android-chrome-512x512.png',
-  '/images/icons/favicon.ico',
 ];
 
 self.addEventListener('install', (event) => {
@@ -38,9 +37,15 @@ function isAppAsset(url) {
     p === '/index.html' ||
     p === '/sw.js' ||
     p.startsWith('/build/') ||
+    p.startsWith('/images/icons/') ||
     p.endsWith('.js') ||
     p.endsWith('.css') ||
-    p.endsWith('.wgsl')
+    p.endsWith('.wgsl') ||
+    p.endsWith('.ico') ||
+    p.endsWith('.png') ||
+    p.endsWith('.jpg') ||
+    p.endsWith('.jpeg') ||
+    p.endsWith('.svg')
   );
 }
 
