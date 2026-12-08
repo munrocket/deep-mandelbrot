@@ -1,5 +1,5 @@
 /**
- * WGSL: Mandelbrot deep zoom via perturbation theory.
+ * WGSL: Mandelbrot deep zoom via perturbation theory + BLA skips.
  *
  * Compute writes rgba32float G-buffer: (t, N.x, N.y, mask).
  * Present samples that buffer and colors with t+time (+ HDRI in lolipop).
@@ -15,15 +15,18 @@ struct ComputeUniforms {
   square_radius: f32,
   width: u32,
   height: u32,
-  _pad: u32,
+  bla_enabled: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: ComputeUniforms;
-@group(0) @binding(1) var<storage, read> orbit: array<vec4f>;
+@group(0) @binding(1) var<storage, read> orbit: array<vec2f>;
 @group(0) @binding(2) var gbuffer: texture_storage_2d<rgba32float, write>;
+// BLA buffer: u32 L, M, minLevel, entryCount; u32 offsets[64]; f32 entries[N*8]
+@group(0) @binding(3) var<storage, read> bla_raw: array<u32>;
 
-// orbit[i] = (x, y, dx, dy); normals use D below (dx/dy kept for DEM/debug)
-fn orbit_at(i: u32) -> vec4f {
+const BLA_HEADER_U32: u32 = 68u; // 4 + 64
+
+fn orbit_at(i: u32) -> vec2f {
   let j = min(i, u.orbit_len - 1u);
   return orbit[j];
 }
@@ -32,19 +35,60 @@ fn cmul(a: vec2f, b: vec2f) -> vec2f {
   return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 
-// Robust complex division (Smith): a / b
-fn cdiv(a: vec2f, b: vec2f) -> vec2f {
-  let br = b.x;
-  let bi = b.y;
-  if (abs(br) >= abs(bi)) {
-    let r = bi / br;
-    let den = br + r * bi;
-    return vec2f((a.x + a.y * r) / den, (a.y - a.x * r) / den);
-  } else {
-    let r = br / bi;
-    let den = bi + r * br;
-    return vec2f((a.x * r + a.y) / den, (a.y * r - a.x) / den);
+fn bla_f32(word: u32) -> f32 {
+  return bitcast<f32>(bla_raw[word]);
+}
+
+struct BlaHit {
+  ax: f32,
+  ay: f32,
+  bx: f32,
+  by: f32,
+  l: u32,
+  ok: u32,
+};
+
+fn lookup_bla(m: u32, z2: f32) -> BlaHit {
+  var hit: BlaHit;
+  hit.ok = 0u;
+  hit.l = 0u;
+  if (u.bla_enabled == 0u) {
+    return hit;
   }
+  let L = bla_raw[0];
+  let M = bla_raw[1];
+  let min_level = bla_raw[2];
+  if (M == 0u || m == 0u || m >= M) {
+    return hit;
+  }
+
+  var level = i32(L);
+  let min_l = i32(min_level);
+  loop {
+    if (level < min_l) {
+      break;
+    }
+    let lv = u32(level);
+    // aligned to 2^level
+    if ((m & ((1u << lv) - 1u)) == 0u) {
+      let idx = m >> lv;
+      let off = bla_raw[4u + lv];
+      let base = BLA_HEADER_U32 + (off + idx) * 8u;
+      let r2 = bla_f32(base + 4u);
+      let l = bla_raw[base + 5u]; // packed as raw u32
+      if (l > 0u && z2 < r2) {
+        hit.ax = bla_f32(base);
+        hit.ay = bla_f32(base + 1u);
+        hit.bx = bla_f32(base + 2u);
+        hit.by = bla_f32(base + 3u);
+        hit.l = l;
+        hit.ok = 1u;
+        return hit;
+      }
+    }
+    level = level - 1;
+  }
+  return hit;
 }
 
 @compute @workgroup_size(8, 8)
@@ -69,25 +113,28 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   var n = 0.0;
   var m = 0u;
   let steps = u.imax;
+  var ops = 0u;
 
-  // Full dZ/dc (Cheritat needs direction only)
-  var D = vec2f(1.0, 0.0);
+  // Escape sample for coloring / cheap exterior normal (no per-step dZ/dc).
   var z_esc = vec2f(0.0, 0.0);
-  var D_esc = vec2f(1.0, 0.0);
 
-  for (var i = 0u; i < steps; i++) {
-    var Z = orbit_at(m).xy;
+  loop {
+    if (n >= f32(steps) || ops >= steps) {
+      break;
+    }
+    ops = ops + 1u;
+
+    var Z = orbit_at(m);
     let W = vec2f(uu, vv);
 
     let z_full = Z + W;
     zz = dot(z_full, z_full);
     let w2 = dot(W, W);
     z_esc = z_full;
-    D_esc = D;
 
     var resume_at_z1 = false;
     if (zz < w2 || m + 1u >= u.orbit_len) {
-      // Rebase: W ← Z+W; D is continuous (unchanged)
+      // Rebase: W ← Z+W
       uu = z_full.x;
       vv = z_full.y;
       Z = vec2f(0.0);
@@ -98,15 +145,26 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
       break;
     }
 
-    // D ← 2·(Z+W)·D + 1
-    let Wcur = vec2f(uu, vv);
-    D = 2.0 * cmul(Z + Wcur, D) + vec2f(1.0, 0.0);
-    let d2 = dot(D, D);
-    if (d2 > 1e20) {
-      D = D * 1e-10;
+    // Try BLA skip (not across a rebase)
+    if (!resume_at_z1 && m > 0u) {
+      let z2_cur = uu * uu + vv * vv;
+      let b = lookup_bla(m, z2_cur);
+      if (b.ok != 0u) {
+        let A = vec2f(b.ax, b.ay);
+        let B = vec2f(b.bx, b.by);
+        let Wcur = vec2f(uu, vv);
+        // z ← A z + B c
+        let nz = cmul(A, Wcur) + cmul(B, pixel_delta);
+        uu = nz.x;
+        vv = nz.y;
+        n += f32(b.l);
+        m += b.l;
+        continue;
+      }
     }
 
     // W ← W² + 2 Z W + δc
+    let Wcur = vec2f(uu, vv);
     let zw = cmul(Z, Wcur);
     let ww = cmul(Wcur, Wcur);
     uu = ww.x + 2.0 * zw.x + pixel_delta.x;
@@ -129,8 +187,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   let nu = n - log2(log2(max(zz, 1.0001))) + 4.0;
   let t = log(nu + 1.0) * 5.0;
 
-  // Cheritat: N = Z / D (direction only)
-  var N = cdiv(z_esc, D_esc);
+  // Deferred normal: radial exterior direction at escape (skips per-step D).
+  var N = z_esc;
   let Nm = length(N);
   if (Nm > 1e-20) {
     N = N / Nm;

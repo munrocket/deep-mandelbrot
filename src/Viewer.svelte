@@ -79,7 +79,6 @@
     let mouseDownPos = null;
     let newAim = {};
     let isDrawingAim = false;
-    let wheelAccum = 0;
     let wheelTimer = null;
     let prevPhi = null;
     let prevCos = 1;
@@ -90,8 +89,11 @@
     let cachedAimKey = null;
     let prevGbuffer = null;
     let prevGbufferAim = null;
+    /** Reuse orbit+BLA across pans when origin/imax/digits match. */
+    const preparedCache = { key: null, entry: null };
     /** @type {{x:any,y:any}[]} probe sites from last image search */
     let searchProbes = [];
+    let drawGen = 0;
 
     const control = controlCanvas;
     const ctx = control.getContext('2d');
@@ -104,55 +106,6 @@
 
     function clearOverlay() {
       ctx.clearRect(0, 0, control.width, control.height);
-    }
-
-    /** Complex → control-canvas CSS px using the compute-shader rotor mapping. */
-    function complexToScreen(pt, dig = currentDigits()) {
-      const r = rounding(dig);
-      const hxN = Math.abs(toNumber(aim.hx));
-      const hyN = Math.abs(toNumber(aim.hy));
-      if (!(hxN > 0) || !(hyN > 0)) return null;
-      const dCx = toNumber(sub(bd(pt.x), bd(aim.x), r));
-      const dCy = toNumber(sub(bd(pt.y), bd(aim.y), r));
-      if (!Number.isFinite(dCx) || !Number.isFinite(dCy)) return null;
-      trig();
-      const zmapX = dCx * prevCos + dCy * prevSin;
-      const zmapY = -dCx * prevSin + dCy * prevCos;
-      const ax = zmapX / hxN;
-      const ay = zmapY / hyN;
-      return {
-        px: (ax + 1) * 0.5 * control.width,
-        py: (1 - ay) * 0.5 * control.height,
-      };
-    }
-
-    /** All probe sites as red dots; final reference as a big red circle. */
-    function drawRefOverlay(probes = searchProbes, origin = cachedOrigin) {
-      const dig = currentDigits();
-      ctx.save();
-      ctx.fillStyle = '#ff0000';
-      ctx.strokeStyle = '#ff0000';
-
-      if (probes && probes.length) {
-        for (const p of probes) {
-          const s = complexToScreen(p, dig);
-          if (!s || !Number.isFinite(s.px) || !Number.isFinite(s.py)) continue;
-          ctx.beginPath();
-          ctx.arc(s.px, s.py, 2.25, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-
-      if (origin) {
-        const ref = complexToScreen(origin, dig);
-        if (ref && Number.isFinite(ref.px) && Number.isFinite(ref.py)) {
-          ctx.lineWidth = 3;
-          ctx.beginPath();
-          ctx.arc(ref.px, ref.py, 100, 0, Math.PI * 2);
-          ctx.stroke();
-        }
-      }
-      ctx.restore();
     }
 
     function trig() {
@@ -185,15 +138,18 @@
     const DRAW_DEBOUNCE_MS = 80;
     const WHEEL_DEBOUNCE_MS = 350;
 
+    function runDraw() {
+      return draw().catch((err) => {
+        console.error(err);
+        showTiming = String(err.message || err);
+      });
+    }
+
+    // Single full-res pass after debounce (no low-res preview).
     scheduleDraw = () => {
       if (!renderer) return;
       clearTimeout(redrawTimer);
-      redrawTimer = setTimeout(() => {
-        draw().catch((err) => {
-          console.error(err);
-          showTiming = String(err.message || err);
-        });
-      }, DRAW_DEBOUNCE_MS);
+      redrawTimer = setTimeout(() => runDraw(), DRAW_DEBOUNCE_MS);
     };
 
     function aimKey(a) {
@@ -205,6 +161,8 @@
       cachedAimKey = null;
       prevGbuffer = null;
       prevGbufferAim = null;
+      preparedCache.key = null;
+      preparedCache.entry = null;
       searchProbes = [];
     }
 
@@ -254,31 +212,34 @@
       return buf;
     }
 
-    async function renderWithOrigin(origin, imax, dig) {
-      const tCpu0 = performance.now();
-      const prepared = prepareView(aim, imax, { digits: dig, origin });
-      const tCpu1 = performance.now();
+    function prepareForOrigin(origin, imax, dig) {
+      return prepareView(aim, imax, {
+        digits: dig,
+        origin,
+        cache: preparedCache,
+      });
+    }
+
+    async function gpuRecompute(prepared, imax) {
+      const tGpu0 = performance.now();
       renderer.recompute({
         rotor: [Math.sin(aim.phi), Math.cos(aim.phi)],
         center: [prepared.view.offsetX, prepared.view.offsetY],
         size: [prepared.view.hx, prepared.view.hy],
         imax,
         orbit: prepared.orbit,
+        blaBuffer: prepared.blaBuffer,
         squareRadius: 65536.0,
       });
       await renderer.device.queue.onSubmittedWorkDone();
-      const tGpu1 = performance.now();
-      return {
-        prepared,
-        cpuMs: tCpu1 - tCpu0,
-        gpuMs: tGpu1 - tCpu1,
-      };
+      return performance.now() - tGpu0;
     }
 
     async function draw() {
       if (!renderer || dead) return;
+      const gen = ++drawGen;
       syncControlSize();
-      const { width, height } = renderer.configure();
+      const { width, height } = renderer.configureDisplay();
       const ratio = width / Math.max(1, height);
       const dig = currentDigits();
       // URL `s` is horizontal half-width (hx). Always derive hy from it —
@@ -288,9 +249,8 @@
       const key = aimKey(aim);
       const sameView = cachedOrigin && cachedAimKey === key;
 
-      // Same screen position: keep iteration budget (and reference); only
-      // re-probe when the view actually moves.
-      const tProbe0 = performance.now();
+      // Nms: reference-point search + orbit calc (not BLA table, not GPU).
+      const tSearch0 = performance.now();
       let imax = prevIters;
       if (!sameView) {
         imax = autoIterations(aim, prevIters, { maxIters: MAX_ITERS, minIters: 2048, grid: 8 });
@@ -307,27 +267,25 @@
       if (!sameView) {
         searchProbes = originInfo.probes || [];
       }
-      const probeMs = performance.now() - tProbe0;
+      const searchMs = performance.now() - tSearch0;
 
-      let cpuMs = probeMs;
-      let gpuMs = 0;
-      const pass = await renderWithOrigin(originInfo.origin, imax, dig);
-      cpuMs += pass.cpuMs;
-      gpuMs += pass.gpuMs;
-      const prepared = pass.prepared;
+      const prepared = prepareForOrigin(originInfo.origin, imax, dig);
+      const nMs = (searchMs + (prepared.refMs || 0)) | 0;
 
-      // Keep G-buffer for the next pan/zoom image-probe search.
-      if (!sameView) {
-        await storeGbuffer(aim);
-      }
+      const gpuMs = await gpuRecompute(prepared, imax);
+      if (dead || gen !== drawGen) return;
 
       cachedOrigin = { x: bd(prepared.origin.x), y: bd(prepared.origin.y) };
       cachedAimKey = key;
       syncLocLabels(aim);
-      showMode = 'PT';
-      showTiming = `${cpuMs | 0}ms+${gpuMs | 0}ms`;
       clearOverlay();
-      drawRefOverlay(searchProbes, cachedOrigin);
+
+      if (!sameView) {
+        await storeGbuffer(aim);
+        if (dead || gen !== drawGen) return;
+      }
+      showMode = 'PT';
+      showTiming = `${nMs}ms + ${gpuMs | 0}ms`;
       persistUrl();
     }
 
@@ -342,7 +300,17 @@
       });
     }
 
+    function applyZoomToward(pos, factor) {
+      const dig = currentDigits(mul(aim.hx, bd(Math.min(factor, 1 / factor))));
+      const r = rounding(dig);
+      aim.x = add(pos.x, mul(sub(aim.x, pos.x, r), bd(factor), r), r);
+      aim.y = add(pos.y, mul(sub(aim.y, pos.y, r), bd(factor), r), r);
+      aim.hx = mul(aim.hx, bd(factor), r);
+      aim.hy = mul(aim.hy, bd(factor), r);
+    }
+
     function simpleZoom(pos, factor) {
+      // Click zoom: center on point then scale.
       const dig = currentDigits(mul(aim.hx, bd(Math.min(factor, 1 / factor))));
       const r = rounding(dig);
       aim.x = pos.x;
@@ -350,20 +318,6 @@
       aim.hx = mul(aim.hx, bd(factor), r);
       aim.hy = mul(aim.hy, bd(factor), r);
       scheduleDraw();
-    }
-
-    function wheelZoom(pos) {
-      const factor = Math.pow(2, -wheelAccum / 200);
-      const dig = currentDigits(mul(aim.hx, bd(Math.min(factor, 1 / factor))));
-      const r = rounding(dig);
-      pos = {
-        x: add(pos.x, mul(sub(aim.x, pos.x, r), bd(factor), r), r),
-        y: add(pos.y, mul(sub(aim.y, pos.y, r), bd(factor), r), r),
-        px: pos.px,
-        py: pos.py,
-      };
-      wheelAccum = 0;
-      simpleZoom(pos, factor);
     }
 
     function aimZoom(pos, proposed) {
@@ -456,13 +410,13 @@
 
     function onWheel(e) {
       e.preventDefault();
-      // Keep accumulating deltas while scrolling; only recompute the
-      // reference orbit after the wheel has been idle for a bit.
-      wheelAccum += e.deltaY;
+      // Apply zoom live; full-res recompute after wheel idle.
       const pos = getPos(e);
+      const factor = Math.pow(2, -e.deltaY / 200);
+      applyZoomToward(pos, factor);
       clearTimeout(wheelTimer);
-      showTiming = 'zoom…';
-      wheelTimer = setTimeout(() => wheelZoom(pos), WHEEL_DEBOUNCE_MS);
+      clearTimeout(redrawTimer);
+      wheelTimer = setTimeout(() => runDraw(), WHEEL_DEBOUNCE_MS);
     }
 
     function onContextMenu(e) {
@@ -506,6 +460,8 @@
       prevPhi = null;
       cachedOrigin = null;
       cachedAimKey = null;
+      preparedCache.key = null;
+      preparedCache.entry = null;
       searchProbes = [];
       // Keep prevGbuffer so the new URL can still probe the last image.
       syncLocLabels(aim);

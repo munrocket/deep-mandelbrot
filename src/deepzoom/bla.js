@@ -6,6 +6,9 @@
  * Single step: A = 2 Z, B = 1, R = ε |A|
  * Merge: A_z = A_y A_x, B_z = A_y B_x + B_y,
  *        R_z = max(0, min(R_x, (R_y - |B_x||c|)/|A_x|))
+ *
+ * Levels below minLevel are built transiently for merging, then dropped
+ * from the kept table / GPU pack (Zhuoran cull when minLevel≥2).
  */
 
 export function buildBLA(ref, opts = {}) {
@@ -13,13 +16,17 @@ export function buildBLA(ref, opts = {}) {
   const cAbs = opts.cAbs ?? 0;
   const M = ref.M;
   if (M < 1) {
-    return { M: 0, L: 0, levels: [], offsets: [], entries: null };
+    return {
+      M: 0, L: 0, minLevel: 0, levels: [], offsets: [], entries: null, entryCount: 0,
+    };
   }
 
   const L = ilog2(Math.max(M - 1, 1)) + 1;
+  const minLevel = Math.max(0, Math.min(opts.minLevel ?? 0, L));
   const levels = new Array(L + 1);
 
-  levels[0] = new Array(M);
+  // Level 0 — always needed to seed merges; discarded after if minLevel > 0.
+  let prev = new Array(M);
   for (let m = 0; m < M; m++) {
     const Zx = ref.Zx[m];
     const Zy = ref.Zy[m];
@@ -28,21 +35,25 @@ export function buildBLA(ref, opts = {}) {
     const Aabs = Math.hypot(Ax, Ay);
     // Skip near-critical Z≈0 (nonlinear / invalid for BLA)
     if (!(Aabs > 1e-30)) {
-      levels[0][m] = { Ax: 0, Ay: 0, Bx: 0, By: 0, r2: 0, l: 0 };
+      prev[m] = { Ax: 0, Ay: 0, Bx: 0, By: 0, r2: 0, l: 0 };
       continue;
     }
     const R = eps * Aabs;
-    levels[0][m] = {
+    prev[m] = {
       Ax, Ay,
       Bx: 1, By: 0,
       r2: R * R,
       l: 1,
     };
   }
+  if (minLevel === 0) {
+    levels[0] = prev;
+  } else {
+    levels[0] = null;
+  }
 
   let width = M;
   for (let level = 1; level <= L; level++) {
-    const prev = levels[level - 1];
     width = (width + 1) >> 1;
     const cur = new Array(width);
     for (let dst = 0; dst < width; dst++) {
@@ -59,11 +70,21 @@ export function buildBLA(ref, opts = {}) {
         cur[dst] = { ...x };
       }
     }
-    levels[level] = cur;
+    if (level >= minLevel) {
+      levels[level] = cur;
+    } else {
+      levels[level] = null;
+    }
+    // Drop previous level once merged if it won't be kept.
+    if (level - 1 < minLevel) {
+      prev = cur;
+    } else {
+      prev = cur;
+    }
   }
 
-  const packed = packBLA(levels, M, L);
-  return { M, L, levels, ...packed };
+  const packed = packBLA(levels, M, L, { minLevel });
+  return { M, L, minLevel, levels, ...packed };
 }
 
 function mergeBLA(y, x, cAbs) {
@@ -89,20 +110,25 @@ function mergeBLA(y, x, cAbs) {
 
 /**
  * Pack BLA tree for GPU:
- *   entries: Float32Array, 8 floats per entry
- *     [ax, ay, bx, by, r2, l, 0, 0]
+ *   entries: Float32Array, 8 words per entry
+ *     [ax, ay, bx, by, r2, l_u32, 0, 0]  (l stored as raw u32 bits)
  *   offsets: Uint32Array[L+1] — start index of each level in entries
+ *            (levels below minLevel are omitted; their offsets stay 0)
  */
-export function packBLA(levels, M, L) {
+export function packBLA(levels, M, L, opts = {}) {
+  const minLevel = Math.max(0, Math.min(opts.minLevel ?? 0, L));
   const offsets = new Uint32Array(L + 1);
   let total = 0;
-  for (let level = 0; level <= L; level++) {
+  for (let level = minLevel; level <= L; level++) {
     offsets[level] = total;
-    total += levels[level].length;
+    const row = levels[level];
+    total += row ? row.length : 0;
   }
   const entries = new Float32Array(total * 8);
-  for (let level = 0; level <= L; level++) {
+  const entriesU32 = new Uint32Array(entries.buffer);
+  for (let level = minLevel; level <= L; level++) {
     const row = levels[level];
+    if (!row) continue;
     const base = offsets[level];
     for (let i = 0; i < row.length; i++) {
       const b = row[i] || { Ax: 0, Ay: 0, Bx: 0, By: 0, r2: 0, l: 0 };
@@ -112,16 +138,16 @@ export function packBLA(levels, M, L) {
       entries[o + 2] = b.Bx;
       entries[o + 3] = b.By;
       entries[o + 4] = b.r2;
-      entries[o + 5] = b.l;
+      entriesU32[o + 5] = b.l >>> 0;
       entries[o + 6] = 0;
       entries[o + 7] = 0;
     }
   }
-  return { offsets, entries, entryCount: total };
+  return { offsets, entries, entryCount: total, minLevel };
 }
 
 /** Pack offsets+entries into one buffer for a single storage binding.
- *  Layout: u32 L, u32 M, u32 pad0, u32 pad1,
+ *  Layout: u32 L, u32 M, u32 minLevel, u32 entryCount,
  *          u32 offsets[64] (fixed, unused slots 0),
  *          f32 entries[entryCount * 8]
  */
@@ -131,14 +157,15 @@ export function packBLABuffer(bla) {
     return new Float32Array(empty);
   }
   const { L, M, offsets, entries } = bla;
-  const headerU32 = 4 + 64; // L,M,pad,pad + 64 offsets
+  const minLevel = bla.minLevel ?? 0;
+  const headerU32 = 4 + 64; // L,M,minLevel,entryCount + 64 offsets
   const bytes = headerU32 * 4 + entries.byteLength;
   const buf = new ArrayBuffer(((bytes + 15) & ~15));
   const u32 = new Uint32Array(buf);
   const f32 = new Float32Array(buf);
   u32[0] = L;
   u32[1] = M;
-  u32[2] = 0;
+  u32[2] = minLevel;
   u32[3] = entries.length / 8; // entry count
   for (let i = 0; i <= L; i++) {
     u32[4 + i] = offsets[i];
@@ -149,7 +176,8 @@ export function packBLABuffer(bla) {
 
 export function lookupBLA(bla, m, z2) {
   if (!bla || m < 0 || m >= bla.M) return null;
-  for (let level = bla.L; level >= 0; level--) {
+  const minLevel = bla.minLevel ?? 0;
+  for (let level = bla.L; level >= minLevel; level--) {
     if ((m & ((1 << level) - 1)) !== 0) continue;
     const idx = m >> level;
     const row = bla.levels[level];

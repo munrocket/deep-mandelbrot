@@ -120,6 +120,8 @@ export async function createRenderer(canvas) {
 
   let orbitBuffer = null;
   let orbitCapacity = 0;
+  let blaBuffer = null;
+  let blaCapacity = 0;
   let gbuffer = null;
   let gbufferView = null;
   let gbufferW = 0;
@@ -131,8 +133,17 @@ export async function createRenderer(canvas) {
   let computeBindGroup = null;
   let presentBindGroup = null;
   let hasGbuffer = false;
+  /** Last uploaded CPU arrays — skip writeBuffer when identical references. */
+  let uploadedOrbit = null;
+  let uploadedBla = null;
+  /** Canvas pixel size (full DPR). */
+  let displayW = 0;
+  let displayH = 0;
 
-  function configure() {
+  // Always-valid empty BLA header so binding 3 is never unbound.
+  const emptyBla = new Float32Array(new ArrayBuffer(16 + 64 * 4 + 32));
+
+  function configureDisplay() {
     const dpr = window.devicePixelRatio || 1;
     const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
     const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
@@ -151,8 +162,15 @@ export async function createRenderer(canvas) {
       configuredW = w;
       configuredH = h;
     }
-    ensureGbuffer(w, h);
+    displayW = w;
+    displayH = h;
     return { width: w, height: h };
+  }
+
+  function configure() {
+    const size = configureDisplay();
+    ensureGbuffer(size.width, size.height);
+    return size;
   }
 
   function ensureGbuffer(width, height) {
@@ -209,11 +227,32 @@ export async function createRenderer(canvas) {
       size: orbitCapacity,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
+    uploadedOrbit = null;
+    computeBindGroup = null;
+  }
+
+  function ensureBlaBuffer(byteLength) {
+    const bytes = Math.max(16, (byteLength + 15) & ~15);
+    if (blaBuffer && blaCapacity >= bytes && blaCapacity <= bytes * 4) {
+      return;
+    }
+    if (blaBuffer) blaBuffer.destroy();
+    let cap = bytes;
+    if (blaCapacity > 0 && bytes > blaCapacity) {
+      cap = Math.max(bytes, Math.min(blaCapacity * 2, bytes * 2));
+      cap = (cap + 15) & ~15;
+    }
+    blaCapacity = cap;
+    blaBuffer = device.createBuffer({
+      size: blaCapacity,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    uploadedBla = null;
     computeBindGroup = null;
   }
 
   function writeComputeUniforms({
-    rotor, center, size, imax, orbitLen, squareRadius, width, height,
+    rotor, center, size, imax, orbitLen, squareRadius, width, height, blaEnabled,
   }) {
     const f32 = computeUniformF32;
     const u32 = computeUniformU32;
@@ -228,7 +267,7 @@ export async function createRenderer(canvas) {
     f32[8] = squareRadius;
     u32[9] = width >>> 0;
     u32[10] = height >>> 0;
-    u32[11] = 0;
+    u32[11] = blaEnabled ? 1 : 0;
     device.queue.writeBuffer(computeUniformBuffer, 0, computeUniformBytes);
   }
 
@@ -248,6 +287,7 @@ export async function createRenderer(canvas) {
           { binding: 0, resource: { buffer: computeUniformBuffer } },
           { binding: 1, resource: { buffer: orbitBuffer } },
           { binding: 2, resource: gbufferView },
+          { binding: 3, resource: { buffer: blaBuffer } },
         ],
       });
     }
@@ -274,7 +314,7 @@ export async function createRenderer(canvas) {
   }
 
   /**
-   * Heavy pass: perturbation → G-buffer (t, N.x, N.y, mask).
+   * Heavy pass: perturbation (+BLA) → G-buffer (t, N.x, N.y, mask).
    * @param {{
    *   rotor: [number, number],
    *   center: [number, number],
@@ -282,20 +322,39 @@ export async function createRenderer(canvas) {
    *   imax: number,
    *   squareRadius?: number,
    *   orbit: Float32Array,
+   *   blaBuffer?: Float32Array|null,
    * }} frame
    */
   function recompute(frame) {
-    const { width, height } = configure();
-    if (width < 1 || height < 1) return { width, height };
+    const display = configureDisplay();
+    if (display.width < 1 || display.height < 1) return { width: 0, height: 0 };
+
+    const width = display.width;
+    const height = display.height;
+    ensureGbuffer(width, height);
 
     const orbit = frame.orbit instanceof Float32Array
       ? frame.orbit
       : new Float32Array(frame.orbit);
-    // Each sample is 4 floats: (x, y, dx, dy)
-    const M = Math.max(1, (orbit.length / 4) | 0);
+    // Each sample is 2 floats: (x, y)
+    const M = Math.max(1, (orbit.length / 2) | 0);
 
     ensureOrbitBuffer(orbit.byteLength);
-    device.queue.writeBuffer(orbitBuffer, 0, orbit.buffer, orbit.byteOffset, orbit.byteLength);
+    if (uploadedOrbit !== orbit) {
+      device.queue.writeBuffer(orbitBuffer, 0, orbit.buffer, orbit.byteOffset, orbit.byteLength);
+      uploadedOrbit = orbit;
+    }
+
+    const bla = frame.blaBuffer instanceof Float32Array && frame.blaBuffer.byteLength > 0
+      ? frame.blaBuffer
+      : emptyBla;
+    const blaEnabled = !!(frame.blaBuffer && frame.blaBuffer.byteLength > 0
+      && new Uint32Array(frame.blaBuffer.buffer, frame.blaBuffer.byteOffset, 2)[1] > 0);
+    ensureBlaBuffer(bla.byteLength);
+    if (uploadedBla !== bla) {
+      device.queue.writeBuffer(blaBuffer, 0, bla.buffer, bla.byteOffset, bla.byteLength);
+      uploadedBla = bla;
+    }
 
     const imax = Math.max(1, frame.imax | 0);
     writeComputeUniforms({
@@ -307,6 +366,7 @@ export async function createRenderer(canvas) {
       squareRadius: frame.squareRadius != null ? frame.squareRadius : 65536,
       width,
       height,
+      blaEnabled,
     });
 
     const encoder = device.createCommandEncoder();
@@ -321,7 +381,14 @@ export async function createRenderer(canvas) {
     device.queue.submit([encoder.finish()]);
     hasGbuffer = true;
 
-    return { width, height, imax, orbitLen: M };
+    return {
+      width,
+      height,
+      displayW: display.width,
+      displayH: display.height,
+      imax,
+      orbitLen: M,
+    };
   }
 
   /**
@@ -329,7 +396,7 @@ export async function createRenderer(canvas) {
    * @param {{ time: number, colorMode?: number }} opts
    */
   function present(opts) {
-    const { width, height } = configure();
+    const { width, height } = configureDisplay();
     if (width < 1 || height < 1 || !hasGbuffer) return { width, height };
 
     writePresentUniforms({
@@ -396,18 +463,25 @@ export async function createRenderer(canvas) {
 
   function destroy() {
     if (orbitBuffer) orbitBuffer.destroy();
+    if (blaBuffer) blaBuffer.destroy();
     if (gbuffer) gbuffer.destroy();
     if (gbufferReadBuffer) gbufferReadBuffer.destroy();
     orbitBuffer = null;
+    blaBuffer = null;
     gbuffer = null;
     gbufferView = null;
     gbufferReadBuffer = null;
     computeBindGroup = null;
     presentBindGroup = null;
+    uploadedOrbit = null;
+    uploadedBla = null;
     orbitCapacity = 0;
+    blaCapacity = 0;
     gbufferReadCapacity = 0;
     configuredW = 0;
     configuredH = 0;
+    displayW = 0;
+    displayH = 0;
     hasGbuffer = false;
     computeUniformBuffer.destroy();
     presentUniformBuffer.destroy();
@@ -422,6 +496,7 @@ export async function createRenderer(canvas) {
     present,
     readGbuffer,
     configure,
+    configureDisplay,
     destroy,
     limits: device.limits,
   };

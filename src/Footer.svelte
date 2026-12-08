@@ -38,7 +38,7 @@
     </select>
   </div>
 
-  <div class="hud">{showMode} * {showTiming}</div>
+  <div class="hud">{showTiming}</div>
 </footer>
 
 <style>
