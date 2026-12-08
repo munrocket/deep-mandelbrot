@@ -2,33 +2,65 @@
   import { onMount } from 'svelte';
   import {
     bd, prepareView, add, sub, mul, div, rounding, digitsForScale, toNumber,
-    itersForScale,
+    autoIterations,
   } from './deepzoom/index.js';
   import { createRenderer } from './deepzoom/webgpu.js';
+  import { readAimFromLocation, writeAimToLocation, parseAim } from './deepzoom/urlAim.js';
 
-  // Soft ceilings — orbit length scales with zoom via itersForScale().
-  const MIN_ITERS = 1024;
-  const MAX_ITERS = 65536;
+  const MAX_ITERS = 10000000;
+  const MIN_DIGITS = 2; // allow very low precision for testing
+  const MAX_DIGITS = 256;
   const DEFAULT_AIM = () => ({
     x: bd('-0.75'),
     y: bd('0'),
-    hx: bd('1.25'),
-    hy: bd('1.15'),
+    hx: bd('3'),
+    hy: bd('3'),
     phi: 0,
   });
 
-  let status = 'init…';
+  export let showCenter = 'center (-0.75, 0)';
+  export let showScale = 'scale 3';
+  export let onReset = () => {};
+
   let gpuCanvas;
   let controlCanvas;
-  let resetView = () => {};
+  let bumpIters = (_dir) => {};
+  let bumpDigits = (_dir) => {};
+  let showIters = 2048;
+  let showDigits = 20;
+  let showMode = 'PT';
+  let showTiming = '…';
 
-  let aim = DEFAULT_AIM();
+  let aim = readAimFromLocation() || DEFAULT_AIM();
+
+  function fmtNum(v) {
+    const s = v != null && v.toString ? v.toString() : String(v);
+    const n = toNumber(v);
+    if (Number.isFinite(n)) {
+      const a = Math.abs(n);
+      if (a !== 0 && (a < 1e-2 || a >= 1e4)) return n.toExponential(6).replace(/e\+?/, (m) => m === 'e+' ? 'e+' : 'e');
+      if (s.length <= 16) return s;
+      return n.toPrecision(12).replace(/\.?0+$/, '');
+    }
+    return s.length <= 16 ? s : s.slice(0, 14) + '…';
+  }
+
+  function syncLocLabels(a = aim) {
+    showCenter = `center (${fmtNum(a.x)}, ${fmtNum(a.y)})`;
+    showScale = `scale ${fmtNum(a.hx)}`;
+  }
+  syncLocLabels(aim);
 
   onMount(() => {
     let renderer = null;
     let redrawTimer = null;
     let resizeRequestId = 0;
     let dead = false;
+    let prevIters = 2048;
+    let itersOverride = null; // null → auto; else floor for budget
+    let digitBoost = 0; // offset vs digitsForScale (can be negative)
+    const DIGIT_STEP = 4;
+    let writingUrl = false;
 
     let mouseDownPos = null;
     let newAim = {};
@@ -60,9 +92,14 @@
       }
     }
 
+    function currentDigits(hx = aim.hx) {
+      const auto = digitsForScale(hx);
+      return Math.max(MIN_DIGITS, Math.min(MAX_DIGITS, auto + digitBoost));
+    }
+
     function getPos(e) {
       trig();
-      const dig = digitsForScale(aim.hx);
+      const dig = currentDigits();
       const r = rounding(dig);
       const dx = mul(aim.hx, bd(2 * e.offsetX / control.width - 1), r);
       const dy = mul(aim.hy, bd(2 * e.offsetY / control.height - 1), r);
@@ -79,12 +116,12 @@
 
     function scheduleDraw() {
       if (!renderer) return;
-      status = 'computing reference…';
+      showTiming = '…';
       clearTimeout(redrawTimer);
       redrawTimer = setTimeout(() => {
         draw().catch((err) => {
           console.error(err);
-          status = String(err.message || err);
+          showTiming = String(err.message || err);
         });
       }, DRAW_DEBOUNCE_MS);
     }
@@ -94,28 +131,23 @@
       syncControlSize();
       const { width, height } = renderer.configure();
       const ratio = width / height;
-      const dig = digitsForScale(aim.hx);
+      const dig = currentDigits();
       const r = rounding(dig);
-      if (ratio > 1) {
-        aim.hx = mul(aim.hy, bd(ratio), r);
-      } else {
-        aim.hy = div(aim.hx, bd(ratio), r);
-      }
+      // URL `s` is horizontal half-width (hx). Always derive hy from it —
+      // never rewrite hx from hy, or reloads multiply scale by aspect.
+      aim.hy = div(aim.hx, bd(ratio), r);
 
       const t0 = performance.now();
-      const imax = itersForScale(aim.hx, { minIters: MIN_ITERS, maxIters: MAX_ITERS });
-      const scaleNum = Math.abs(toNumber(aim.hx));
-      // Wide view: reference at image center. Deep: relocate via probe search.
-      const searchIters = Math.min(imax, Math.max(256, (imax / 4) | 0));
+      let imax = autoIterations(aim, prevIters, { maxIters: MAX_ITERS, minIters: 2048, grid: 8 });
+      if (itersOverride != null) imax = Math.max(imax, itersOverride);
+      imax = Math.min(MAX_ITERS, imax);
+      prevIters = imax;
+      showIters = imax;
+      showDigits = dig;
+      // Main reference is the view center
       const prepared = prepareView(aim, imax, {
         digits: dig,
-        origin: scaleNum > 0.5 ? { x: aim.x, y: aim.y } : undefined,
-        search: {
-          repeats: 8,
-          grid: 15,
-          shrink: 3,
-          maxIters: searchIters,
-        },
+        origin: { x: aim.x, y: aim.y },
       });
       const t1 = performance.now();
 
@@ -130,15 +162,17 @@
       await renderer.device.queue.onSubmittedWorkDone();
       const t2 = performance.now();
 
-      const scale = toNumber(aim.hx);
-      const mode = prepared.bla ? 'BLA' : 'PT';
-      status = `${mode} * ${imax} iters * ${dig} digits * scale ${scale.toExponential(2)}` +
-        ` * ${(t1 - t0) | 0}ms+${(t2 - t1) | 0}ms`;
+      syncLocLabels(aim);
+      showMode = prepared.bla ? 'BLA' : 'PT';
+      showTiming = `${(t1 - t0) | 0}ms+${(t2 - t1) | 0}ms`;
       clearOverlay();
+      writingUrl = true;
+      writeAimToLocation(aim);
+      writingUrl = false;
     }
 
     function simpleZoom(pos, factor) {
-      const dig = digitsForScale(mul(aim.hx, bd(Math.min(factor, 1 / factor))));
+      const dig = currentDigits(mul(aim.hx, bd(Math.min(factor, 1 / factor))));
       const r = rounding(dig);
       aim.x = pos.x;
       aim.y = pos.y;
@@ -149,7 +183,7 @@
 
     function wheelZoom(pos) {
       const factor = Math.pow(2, -wheelAccum / 200);
-      const dig = digitsForScale(mul(aim.hx, bd(Math.min(factor, 1 / factor))));
+      const dig = currentDigits(mul(aim.hx, bd(Math.min(factor, 1 / factor))));
       const r = rounding(dig);
       pos = {
         x: add(pos.x, mul(sub(aim.x, pos.x, r), bd(factor), r), r),
@@ -216,7 +250,7 @@
       const ww = control.width;
       const wh = control.height;
       const ratio = Math.sqrt((mx * mx + my * my) * 4 / ww / ww);
-      const dig = digitsForScale(aim.hx);
+      const dig = currentDigits();
       const r = rounding(dig);
       const hx = mul(aim.hx, bd(ratio), r);
       const hy = mul(aim.hy, bd(ratio), r);
@@ -256,7 +290,7 @@
       wheelAccum += e.deltaY;
       const pos = getPos(e);
       clearTimeout(wheelTimer);
-      status = 'zoom…';
+      showTiming = 'zoom…';
       wheelTimer = setTimeout(() => wheelZoom(pos), WHEEL_DEBOUNCE_MS);
     }
 
@@ -272,8 +306,50 @@
       }, 500);
     }
 
-    resetView = () => {
+    onReset = () => {
       aim = DEFAULT_AIM();
+      prevIters = 2048;
+      itersOverride = null;
+      digitBoost = 0;
+      showIters = 2048;
+      showDigits = digitsForScale(aim.hx);
+      syncLocLabels(aim);
+      writingUrl = true;
+      writeAimToLocation(aim);
+      writingUrl = false;
+      scheduleDraw();
+    };
+
+    function onHashChange() {
+      if (writingUrl || dead) return;
+      const next = parseAim(location.hash);
+      if (!next) return;
+      aim = next;
+      prevPhi = null;
+      syncLocLabels(aim);
+      scheduleDraw();
+    }
+
+    bumpIters = (dir) => {
+      const base = itersOverride != null ? itersOverride : prevIters;
+      if (dir > 0) {
+        itersOverride = Math.min(MAX_ITERS, Math.max(base + 2000, Math.ceil(base * 1.5)));
+      } else {
+        itersOverride = Math.max(2048, Math.floor(base / 1.5));
+      }
+      prevIters = itersOverride;
+      showIters = itersOverride;
+      scheduleDraw();
+    };
+
+    bumpDigits = (dir) => {
+      const auto = digitsForScale(aim.hx);
+      if (dir > 0) {
+        digitBoost = Math.min(MAX_DIGITS - auto, digitBoost + DIGIT_STEP);
+      } else {
+        digitBoost = Math.max(MIN_DIGITS - auto, digitBoost - DIGIT_STEP);
+      }
+      showDigits = currentDigits();
       scheduleDraw();
     };
 
@@ -284,6 +360,7 @@
     control.addEventListener('contextmenu', onContextMenu);
     window.addEventListener('mouseup', onWindowMouseUp);
     window.addEventListener('resize', onResize);
+    window.addEventListener('hashchange', onHashChange);
 
     (async () => {
       try {
@@ -295,7 +372,7 @@
         scheduleDraw();
       } catch (err) {
         console.error(err);
-        status = String(err.message || err);
+        showTiming = String(err.message || err);
       }
     })();
 
@@ -308,6 +385,7 @@
       control.removeEventListener('contextmenu', onContextMenu);
       window.removeEventListener('mouseup', onWindowMouseUp);
       window.removeEventListener('resize', onResize);
+      window.removeEventListener('hashchange', onHashChange);
       clearTimeout(redrawTimer);
       clearTimeout(wheelTimer);
       if (renderer) renderer.destroy();
@@ -322,18 +400,21 @@
   </div>
 
   <div class="statusbar">
-    <button id="zoomOut" class="reset" type="button" on:click={resetView} title="Reset view">
-      <svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="-25 -25 562 562">
-        <path fill="currentColor" d="M256.455 8c66.269.119 126.437 26.233 170.859 68.685l35.715-35.715C478.149
-        25.851 504 36.559 504 57.941V192c0 13.255-10.745 24-24 24H345.941c-21.382
-        0-32.09-25.851-16.971-40.971l41.75-41.75c-30.864-28.899-70.801-44.907-113.23-45.273-92.398-.798-170.283
-        73.977-169.484 169.442C88.764 348.009 162.184 424 256 424c41.127 0 79.997-14.678 110.629-41.556 4.743-4.161
-        11.906-3.908 16.368.553l39.662 39.662c4.872 4.872 4.631 12.815-.482 17.433C378.202 479.813 319.926 504 256
-        504 119.034 504 8.001 392.967 8 256.002 7.999 119.193 119.646 7.755 256.455 8z"></path>
-      </svg>
-    </button>
-    <div class="hud">{status}</div>
-    <p class="hint">drag aim box · click ×8 · right-click ÷8 · wheel zoom</p>
+    <div class="tweak" title="Iteration budget">
+      <span class="tweak-label">iters</span>
+      <span class="tweak-val">{showIters}</span>
+      <button type="button" class="tweak-btn has-background-success has-text-white" on:click={() => bumpIters(1)} aria-label="More iterations">+</button>
+      <button type="button" class="tweak-btn has-background-warning" on:click={() => bumpIters(-1)} aria-label="Fewer iterations">−</button>
+    </div>
+
+    <div class="tweak" title="BigDecimal digits">
+      <span class="tweak-label">digits</span>
+      <span class="tweak-val">{showDigits}</span>
+      <button type="button" class="tweak-btn has-background-success has-text-white" on:click={() => bumpDigits(1)} aria-label="More digits">+</button>
+      <button type="button" class="tweak-btn has-background-warning" on:click={() => bumpDigits(-1)} aria-label="Fewer digits">−</button>
+    </div>
+
+    <div class="hud">{showMode} * {showTiming}</div>
   </div>
 </div>
 
@@ -380,28 +461,41 @@
     z-index: 5;
   }
 
-  .reset {
+  .tweak {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    flex-shrink: 0;
+    font: 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #c8c8c8;
+  }
+
+  .tweak-label {
+    color: #888;
+  }
+
+  .tweak-val {
+    color: #eee;
+    padding: 0 0.1rem;
+  }
+
+  .tweak-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 1.35rem;
-    height: 1.35rem;
+    width: 1.1rem;
+    height: 1.1rem;
     padding: 0;
     border: 0;
-    border-radius: 50%;
-    background: transparent;
-    color: #c8c8c8;
+    border-radius: 999px;
     cursor: pointer;
+    line-height: 1;
+    font: 12px/1 system-ui, sans-serif;
     flex-shrink: 0;
   }
 
-  .reset:hover {
-    color: #fff;
-  }
-
-  .reset .icon {
-    width: 0.95rem;
-    height: 0.95rem;
+  .tweak-btn:hover {
+    filter: brightness(1.1);
   }
 
   .hud {
@@ -412,19 +506,7 @@
     text-overflow: ellipsis;
     font: 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
     pointer-events: none;
+    text-align: right;
   }
 
-  .hint {
-    margin: 0;
-    flex-shrink: 0;
-    color: #888;
-    font: 12px/1 system-ui, sans-serif;
-    pointer-events: none;
-  }
-
-  @media screen and (max-width: 720px) {
-    .hint {
-      display: none;
-    }
-  }
 </style>

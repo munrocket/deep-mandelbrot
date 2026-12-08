@@ -3,10 +3,11 @@
  * perturbation (+ optional CPU BLA for experiments).
  */
 export { BigDecimal, bd, rounding, digitsForScale, toNumber, C, add, sub, mul, div } from './bd.js';
-export { computeReference, packOrbitTexture, itersForScale } from './reference.js';
+export { computeReference, packOrbitTexture, splitDouble, itersForScale } from './reference.js';
 export { buildBLA, lookupBLA, packBLABuffer } from './bla.js';
 export { perturbPixel, renderPerturb } from './perturbation.js';
-export { searchOrigin } from './search.js';
+export { searchOrigin, autoIterations, probeIterStats } from './search.js';
+export { serializeAim, parseAim, readAimFromLocation, writeAimToLocation } from './urlAim.js';
 
 import { bd, sub, rounding, digitsForScale, toNumber } from './bd.js';
 import { searchOrigin } from './search.js';
@@ -15,7 +16,7 @@ import { buildBLA, packBLABuffer } from './bla.js';
 
 /**
  * Prepare everything needed to draw a deep-zoom view.
- * Builds a BLA table for the WebGPU iterator.
+ * Main reference defaults to view center (not peak-blob search).
  * @param {{ x, y, hx, hy }} aim
  * @param {number} maxIters  reference + GPU iteration budget
  */
@@ -28,12 +29,12 @@ export function prepareView(aim, maxIters, opts = {}) {
     ? search.maxIters
     : Math.min(maxIters, Math.max(256, (maxIters / 4) | 0));
 
-  // Main reference starts at image center; optionally relocate via probe search.
+  // Main ref = view center. Probe search only if explicitly requested.
   let origin;
   let searchInfo = { method: 'center', peakIters: 0 };
   if (opts.origin) {
     origin = { x: bd(opts.origin.x), y: bd(opts.origin.y) };
-  } else {
+  } else if (opts.searchOrigin === true) {
     const found = searchOrigin(aim, searchIters, {
       digits,
       repeats: search.repeats != null ? search.repeats : 8,
@@ -42,6 +43,8 @@ export function prepareView(aim, maxIters, opts = {}) {
     });
     origin = { x: found.x, y: found.y };
     searchInfo = { method: found.method, peakIters: found.peakIters };
+  } else {
+    origin = { x: bd(aim.x), y: bd(aim.y) };
   }
 
   const ref = computeReference(origin.x, origin.y, maxIters, {

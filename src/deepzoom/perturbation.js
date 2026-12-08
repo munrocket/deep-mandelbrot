@@ -27,7 +27,7 @@ export function perturbPixel(ref, c, opts = {}) {
   const { Zx, Zy, M } = ref;
 
   while (n < maxIters && perturbs < maxPerturb && blaSteps < maxBlaSteps) {
-    // Rebase check
+    // Rebase when |Z+δ| < |δ| or ref exhausted
     const Zmx = m < M ? Zx[m] : 0;
     const Zmy = m < M ? Zy[m] : 0;
     const Zzx = Zmx + zx;
@@ -35,19 +35,25 @@ export function perturbPixel(ref, c, opts = {}) {
     const Zz2 = Zzx * Zzx + Zzy * Zzy;
     const z2 = zx * zx + zy * zy;
 
+    let rebased = false;
+    let Zrefx = Zmx;
+    let Zrefy = Zmy;
     if (Zz2 < z2 || m + 1 >= M) {
+      // δ ← Z+δ, then one step with implicit Z_0 = 0; resume at orbit[0]=Z_1
       zx = Zzx;
       zy = Zzy;
-      m = 0;
+      Zrefx = 0;
+      Zrefy = 0;
+      rebased = true;
     }
 
     if (Zz2 >= escapeR2) {
       return { n, zx: Zzx, zy: Zzy, escaped: true };
     }
 
-    // Try BLA skip
+    // Try BLA skip (not across a rebase)
     let usedBla = false;
-    if (bla && m > 0) {
+    if (bla && m > 0 && !rebased) {
       const b = lookupBLA(bla, m, zx * zx + zy * zy);
       if (b) {
         // z <- A z + B c
@@ -65,9 +71,6 @@ export function perturbPixel(ref, c, opts = {}) {
     if (usedBla) continue;
 
     // Full perturbation step: z <- (2Z + z) z + c
-    const Zrefx = m < M ? Zx[m] : 0;
-    const Zrefy = m < M ? Zy[m] : 0;
-    // (2Z + z) * z = 2Z*z + z^2
     const twZx = 2 * Zrefx + zx;
     const twZy = 2 * Zrefy + zy;
     const nx = twZx * zx - twZy * zy + c.x;
@@ -75,7 +78,7 @@ export function perturbPixel(ref, c, opts = {}) {
     zx = nx;
     zy = ny;
     n++;
-    m++;
+    m = rebased ? 0 : m + 1;
     perturbs++;
   }
 

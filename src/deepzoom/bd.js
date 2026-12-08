@@ -10,12 +10,14 @@ export function rounding(digits) {
   return { maximumSignificantDigits: Math.max(2, digits | 0), roundingMode: 'half-even' };
 }
 
-/** Digits needed for a given half-view size (hx). */
+/**
+ * Digits for half-view size hx: ceil(-log10(hx)) + 4
+ * e.g. scale 1e-14 → 18 digits.
+ */
 export function digitsForScale(hx) {
-  const s = Math.abs(Number(hx.toString()));
+  const s = Math.abs(Number(hx.toString ? hx.toString() : hx));
   if (!(s > 0) || !Number.isFinite(s)) return 64;
-  // ~ -log10(scale) + guard digits
-  return Math.max(16, Math.ceil(-Math.log10(s)) + 16);
+  return Math.max(2, Math.ceil(-Math.log10(s)) + 4);
 }
 
 export const BD0 = BigDecimal(0);

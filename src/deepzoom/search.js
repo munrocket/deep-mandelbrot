@@ -1,13 +1,85 @@
 /**
- * Reference-point search for deep-zoom Mandelbrot.
+ * Reference-point search and auto iteration budget for deep-zoom Mandelbrot.
  *
- * Starts at the image center, samples a probe grid of escape times, then
- * relocates to the geometric center of the highest-iteration blob and
- * logarithmically refines the search window.
+ * searchOrigin: probe grid → peak-iteration blob center (optional path).
+ * autoIterations: scale floor + probe min/max raise (start ~2k).
  */
 import {
   BD0, add, sub, mul, bd, rounding, digitsForScale, cmp, toNumber, C,
 } from './bd.js';
+import { itersForScale } from './reference.js';
+
+/**
+ * Sample a probe grid; return min/max iteration counts (and max excluding center).
+ * @param {{ x, y, hx, hy, phi?: number }} aim
+ * @param {number} maxIters
+ */
+export function probeIterStats(aim, maxIters, opts = {}) {
+  const n = opts.grid != null ? opts.grid : 8;
+  const phi = aim.phi || 0;
+  const cos = Math.cos(phi);
+  const sin = Math.sin(phi);
+  const win = {
+    x: bd(aim.x),
+    y: bd(aim.y),
+    hx: bd(aim.hx),
+    hy: bd(aim.hy),
+  };
+  const dig = digitsForScale(win.hx);
+  const r = rounding(dig);
+  const hxN = Math.abs(toNumber(win.hx));
+  const useFloat = Number.isFinite(hxN) && hxN > 1e-12;
+  const cx0 = toNumber(win.x);
+  const cy0 = toNumber(win.y);
+  const hx = toNumber(win.hx);
+  const hy = toNumber(win.hy);
+  const size = n + 1;
+  const mid = (size / 2) | 0;
+
+  let nMin = -1;
+  let nMax = -1;
+  let nMaxExceptCenter = -1;
+
+  for (let j = 0; j < size; j++) {
+    const fy = 2 * j / n - 1;
+    for (let i = 0; i < size; i++) {
+      const fx = 2 * i / n - 1;
+      const sample = samplePoint(win, fx, fy, cos, sin, r, useFloat, cx0, cy0, hx, hy);
+      const it = useFloat
+        ? probeItersF(sample.cx, sample.cy, maxIters)
+        : probeItersBD(sample.Cx, sample.Cy, maxIters, r);
+      if (nMin < 0 || it < nMin) nMin = it;
+      if (nMax < 0 || it > nMax) nMax = it;
+      const nearCenter = Math.abs(i - mid) <= 1 && Math.abs(j - mid) <= 1;
+      if (!nearCenter && (nMaxExceptCenter < 0 || it > nMaxExceptCenter)) {
+        nMaxExceptCenter = it;
+      }
+    }
+  }
+
+  if (nMin < 0) nMin = 0;
+  if (nMax < 0) nMax = 0;
+  if (nMaxExceptCenter < 0) nMaxExceptCenter = nMax;
+  return { nMin, nMax, nMaxExceptCenter };
+}
+
+/**
+ * Adjust iteration budget from previous value + probe stats + scale floor.
+ * @param {{ x, y, hx, hy, phi?: number }} aim
+ * @param {number} prevIters
+ */
+export function autoIterations(aim, prevIters = 2048, opts = {}) {
+  const cap = opts.maxIters != null ? opts.maxIters : 10000000;
+  const minIters = opts.minIters != null ? opts.minIters : 2048;
+  const scaleFloor = itersForScale(aim.hx, { minIters, maxIters: cap });
+  let n = Math.max(minIters, scaleFloor, prevIters | 0);
+  const probeBudget = Math.min(cap, Math.max(n, opts.probeMax != null ? opts.probeMax : n));
+  const { nMin, nMax } = probeIterStats(aim, probeBudget, opts);
+
+  if (n < nMax) n = nMax;
+  if (n < nMin + nMin + 4000) n = nMin + nMin + 6000;
+  return Math.max(minIters, Math.min(cap, n | 0));
+}
 
 /**
  * @param {{ x, y, hx, hy, phi?: number }} aim

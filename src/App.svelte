@@ -1,11 +1,15 @@
 <script>
 	import Header from './Header.svelte';
 	import Viewer from './Viewer.svelte';
+
+	let showCenter = 'center (-0.75, 0)';
+	let showScale = 'scale 3';
+	let onReset = () => {};
 </script>
 
 <main>
-	<Header />
-	<Viewer />
+	<Header {showCenter} {showScale} {onReset} />
+	<Viewer bind:showCenter bind:showScale bind:onReset />
 </main>
 
 <style>
