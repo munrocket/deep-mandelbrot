@@ -82,16 +82,14 @@
       status = 'computing reference…';
       clearTimeout(redrawTimer);
       redrawTimer = setTimeout(() => {
-        try {
-          draw();
-        } catch (err) {
+        draw().catch((err) => {
           console.error(err);
           status = String(err.message || err);
-        }
+        });
       }, DRAW_DEBOUNCE_MS);
     }
 
-    function draw() {
+    async function draw() {
       if (!renderer || dead) return;
       syncControlSize();
       const { width, height } = renderer.configure();
@@ -129,10 +127,13 @@
         orbit: prepared.orbit,
         squareRadius: 65536.0, // bailout B=256 for smooth iter
       });
+      await renderer.device.queue.onSubmittedWorkDone();
+      const t2 = performance.now();
 
       const scale = toNumber(aim.hx);
       const mode = prepared.bla ? 'BLA' : 'PT';
-      status = `${mode} * ${imax} iters * ${dig} digits * scale ${scale.toExponential(2)} * ${(t1 - t0) | 0}ms`;
+      status = `${mode} * ${imax} iters * ${dig} digits * scale ${scale.toExponential(2)}` +
+        ` * ${(t1 - t0) | 0}ms+${(t2 - t1) | 0}ms`;
       clearOverlay();
     }
 
