@@ -1,6 +1,6 @@
 /* Minimal network-first SW: fresh assets online, cache fallback offline. */
 
-const CACHE = 'deepmandel-0.3.0';
+const CACHE = 'deepmandel-0.5.0';
 
 self.addEventListener('install', (e) => {
   e.waitUntil(self.skipWaiting());
