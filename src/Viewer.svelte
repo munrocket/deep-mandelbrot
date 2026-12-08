@@ -249,8 +249,8 @@
       const key = aimKey(aim);
       const sameView = cachedOrigin && cachedAimKey === key;
 
-      // Nms: reference-point search + orbit calc (not BLA table, not GPU).
-      const tSearch0 = performance.now();
+      // CPU: search + orbit + BLA pack. GPU: upload + compute + wait.
+      const tCpu0 = performance.now();
       let imax = prevIters;
       if (!sameView) {
         imax = autoIterations(aim, prevIters, { maxIters: MAX_ITERS, minIters: 2048, grid: 8 });
@@ -267,10 +267,9 @@
       if (!sameView) {
         searchProbes = originInfo.probes || [];
       }
-      const searchMs = performance.now() - tSearch0;
 
       const prepared = prepareForOrigin(originInfo.origin, imax, dig);
-      const nMs = (searchMs + (prepared.refMs || 0)) | 0;
+      const cpuMs = (performance.now() - tCpu0) | 0;
 
       const gpuMs = await gpuRecompute(prepared, imax);
       if (dead || gen !== drawGen) return;
@@ -284,8 +283,7 @@
         await storeGbuffer(aim);
         if (dead || gen !== drawGen) return;
       }
-      showMode = 'PT';
-      showTiming = `${nMs}ms + ${gpuMs | 0}ms`;
+      showTiming = `${cpuMs}ms+${gpuMs | 0}ms`;
       persistUrl();
     }
 

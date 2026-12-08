@@ -2,7 +2,7 @@
   export let showLoc = 'center (-0.75, 0) scale 3';
   export let onReset = () => {};
 
-  const SITE = 'https://deep-mandelbrot.js.org/';
+  const SITE = 'https://mandelbrot.js.org/';
 
   function shareTwitter(e) {
     e.preventDefault();
