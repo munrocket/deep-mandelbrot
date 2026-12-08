@@ -4,8 +4,7 @@
  * orbit[0] = Z_1 = C (not Z_0 = 0), with dZ/dC = 1.
  *   Z_0 = 0,  Z_{m+1} = Z_m^2 + C
  *
- * GPU packing uses dual-f32 (WebGPU has no f64):
- * each Z component is split into (hi, lo) f32 so the shader can recover ~15 digits.
+ * GPU packing is one vec4 per sample: (x, y, dx, dy) as f32.
  */
 import {
   BD0, BD1, BD2, C, csqr, cadd, cmp, add, sub, mul,
@@ -77,37 +76,31 @@ export function computeReference(Cx, Cy, maxIters, opts = {}) {
   };
 }
 
-/** Split an f64 into (hi, lo) f32 parts so hi+lo recovers ~15 digits in dual-float math. */
-export function splitDouble(x) {
-  const hi = Math.fround(x);
-  return [hi, x - hi];
-}
-
 /**
- * Pack orbit for GPU upload as dual-f32:
- *   orbit[i] = (Zx_hi, Zx_lo, Zy_hi, Zy_lo), orbit[0] = Z_1 = C
- * Derivatives stay on the CPU (BLA / DE); the fragment shader only needs Z.
+ * Pack orbit for GPU upload (1×vec4 per sample):
+ *   orbit[i] = (x, y, dx, dy)
+ * orbit[0] = Z_1 = C with dZ/dC = 1.
  */
 export function packOrbitTexture(ref) {
-  const { Zx, Zy, M } = ref;
+  const { Zx, Zy, Dx, Dy, M } = ref;
   const out = new Float32Array(M * 4);
   for (let i = 0; i < M; i++) {
-    const [xhi, xlo] = splitDouble(Zx[i]);
-    const [yhi, ylo] = splitDouble(Zy[i]);
     const o = i * 4;
-    out[o] = xhi;
-    out[o + 1] = xlo;
-    out[o + 2] = yhi;
-    out[o + 3] = ylo;
+    out[o] = Zx[i];
+    out[o + 1] = Zy[i];
+    out[o + 2] = Dx[i];
+    out[o + 3] = Dy[i];
   }
   return out;
 }
 
 /**
  * Reference-orbit / max-iter budget from view scale:
- *   iters ≈ minIters · (1 + 1.5 · log10(mag)), mag ≈ 1/hx
+ *   mag ≈ 1/hx, L = log10(mag)
+ *   iters ≈ minIters + (55000 - minIters) · L / 15
+ * so scale ~1e-15 (L=15) → ~55k.
  *
- * Examples (min=2048, cap=1e5): 1e0→2k, 1e4→14k, 1e8→26k, 1e12→38k.
+ * Examples (min=2048): 1e0→2k, 1e5→20k, 1e10→37k, 1e15→55k.
  */
 export function itersForScale(hx, opts = {}) {
   const minIters = opts.minIters ?? 2048;
@@ -115,6 +108,7 @@ export function itersForScale(hx, opts = {}) {
   const s = Math.abs(typeof hx === 'number' ? hx : toNumber(bd(hx)));
   if (!(s > 0) || !Number.isFinite(s)) return minIters;
   const mag = 1 / Math.max(s, 1e-300);
-  const n = Math.ceil(minIters * (1 + 1.5 * Math.log10(Math.max(mag, 1))));
+  const L = Math.log10(Math.max(mag, 1));
+  const n = Math.ceil(minIters + (55000 - minIters) * (L / 15));
   return Math.max(minIters, Math.min(maxIters, n));
 }

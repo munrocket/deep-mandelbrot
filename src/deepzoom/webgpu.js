@@ -1,10 +1,35 @@
 /**
- * WebGPU renderer: BigDecimal reference orbit → storage buffer,
- * perturbation-theory fragment shader.
+ * WebGPU renderer: compute G-buffer (t, N.x, N.y, mask) + cheap present pass.
  */
-import { SHADER } from './shaders.wgsl.js';
+import { COMPUTE_SHADER, PRESENT_SHADER } from './shaders.wgsl.js';
 
-const UNIFORM_SIZE = 48;
+const COMPUTE_UNIFORM_SIZE = 48;
+const PRESENT_UNIFORM_SIZE = 16;
+const ENV_URL = 'images/reflection.jpg';
+const WORKGROUP = 8;
+
+async function loadEnvTexture(device) {
+  const res = await fetch(ENV_URL);
+  if (!res.ok) {
+    throw new Error(`Failed to load ${ENV_URL}: ${res.status}`);
+  }
+  const bitmap = await createImageBitmap(await res.blob());
+  const texture = device.createTexture({
+    size: [bitmap.width, bitmap.height],
+    format: 'rgba8unorm',
+    usage:
+      GPUTextureUsage.TEXTURE_BINDING |
+      GPUTextureUsage.COPY_DST |
+      GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+  device.queue.copyExternalImageToTexture(
+    { source: bitmap },
+    { texture },
+    [bitmap.width, bitmap.height],
+  );
+  bitmap.close();
+  return texture;
+}
 
 export async function createRenderer(canvas) {
   if (!navigator.gpu) {
@@ -28,31 +53,82 @@ export async function createRenderer(canvas) {
   }
 
   const format = navigator.gpu.getPreferredCanvasFormat();
-  const shaderModule = device.createShaderModule({ code: SHADER });
+
   device.pushErrorScope('validation');
-  const pipeline = await device.createRenderPipelineAsync({
+  const computeModule = device.createShaderModule({ code: COMPUTE_SHADER });
+  const presentModule = device.createShaderModule({ code: PRESENT_SHADER });
+
+  const computePipeline = await device.createComputePipelineAsync({
     layout: 'auto',
-    vertex: { module: shaderModule, entryPoint: 'vs' },
+    compute: { module: computeModule, entryPoint: 'cs_main' },
+  });
+
+  const presentPipeline = await device.createRenderPipelineAsync({
+    layout: 'auto',
+    vertex: { module: presentModule, entryPoint: 'vs_quad' },
     fragment: {
-      module: shaderModule,
-      entryPoint: 'fs',
+      module: presentModule,
+      entryPoint: 'fs_present',
       targets: [{ format }],
     },
     primitive: { topology: 'triangle-list' },
   });
   const pipelineErr = await device.popErrorScope();
+  const [computeInfo, presentInfo] = await Promise.all([
+    computeModule.getCompilationInfo(),
+    presentModule.getCompilationInfo(),
+  ]);
+  const shaderMsgs = [...computeInfo.messages, ...presentInfo.messages]
+    .filter((m) => m.type !== 'info')
+    .map((m) => `${m.type}: ${m.message} @${m.lineNum}:${m.linePos}`)
+    .join('\n');
   if (pipelineErr) {
-    throw new Error(`Invalid ShaderModule / pipeline: ${pipelineErr.message}`);
+    throw new Error(
+      `Invalid ShaderModule / pipeline: ${pipelineErr.message}`
+      + (shaderMsgs ? `\n${shaderMsgs}` : ''),
+    );
+  }
+  if (shaderMsgs) {
+    console.warn('WGSL compilation messages:\n' + shaderMsgs);
   }
 
-  const uniformBuffer = device.createBuffer({
-    size: UNIFORM_SIZE,
+  const computeUniformBuffer = device.createBuffer({
+    size: COMPUTE_UNIFORM_SIZE,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const presentUniformBuffer = device.createBuffer({
+    size: PRESENT_UNIFORM_SIZE,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+
+  // Staging reused every frame — avoid per-frame ArrayBuffer allocs.
+  const computeUniformBytes = new ArrayBuffer(COMPUTE_UNIFORM_SIZE);
+  const computeUniformF32 = new Float32Array(computeUniformBytes);
+  const computeUniformU32 = new Uint32Array(computeUniformBytes);
+  const presentUniformBytes = new ArrayBuffer(PRESENT_UNIFORM_SIZE);
+  const presentUniformF32 = new Float32Array(presentUniformBytes);
+  const presentUniformU32 = new Uint32Array(presentUniformBytes);
+
+  const envTexture = await loadEnvTexture(device);
+  const envView = envTexture.createView();
+  const envSampler = device.createSampler({
+    magFilter: 'linear',
+    minFilter: 'linear',
+    addressModeU: 'repeat',
+    addressModeV: 'clamp-to-edge',
   });
 
   let orbitBuffer = null;
   let orbitCapacity = 0;
-  let bindGroup = null;
+  let gbuffer = null;
+  let gbufferView = null;
+  let gbufferW = 0;
+  let gbufferH = 0;
+  let configuredW = 0;
+  let configuredH = 0;
+  let computeBindGroup = null;
+  let presentBindGroup = null;
+  let hasGbuffer = false;
 
   function configure() {
     const dpr = window.devicePixelRatio || 1;
@@ -62,30 +138,63 @@ export async function createRenderer(canvas) {
       canvas.width = w;
       canvas.height = h;
     }
-    context.configure({
-      device,
-      format,
-      alphaMode: 'opaque',
-    });
+    // Reconfigure only on size change — calling every present frame
+    // recreates the swapchain and pollutes GPU memory.
+    if (configuredW !== w || configuredH !== h) {
+      context.configure({
+        device,
+        format,
+        alphaMode: 'opaque',
+      });
+      configuredW = w;
+      configuredH = h;
+    }
+    ensureGbuffer(w, h);
     return { width: w, height: h };
   }
 
+  function ensureGbuffer(width, height) {
+    if (gbuffer && gbufferW === width && gbufferH === height) return;
+    if (gbuffer) gbuffer.destroy();
+    gbufferW = width;
+    gbufferH = height;
+    gbuffer = device.createTexture({
+      size: [width, height],
+      format: 'rgba32float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    gbufferView = gbuffer.createView();
+    computeBindGroup = null;
+    presentBindGroup = null;
+    hasGbuffer = false;
+  }
+
   function ensureOrbitBuffer(byteLength) {
-    const bytes = Math.max(16, ((byteLength + 15) & ~15));
-    if (orbitBuffer && orbitCapacity >= bytes) return;
+    const bytes = Math.max(16, (byteLength + 15) & ~15);
+    // Keep capacity if it fits; shrink only when >4× oversized to reclaim
+    // deep-zoom orbit memory without thrashing on small size changes.
+    if (orbitBuffer && orbitCapacity >= bytes && orbitCapacity <= bytes * 4) {
+      return;
+    }
     if (orbitBuffer) orbitBuffer.destroy();
-    orbitCapacity = bytes;
+    let cap = bytes;
+    if (orbitCapacity > 0 && bytes > orbitCapacity) {
+      cap = Math.max(bytes, Math.min(orbitCapacity * 2, bytes * 2));
+      cap = (cap + 15) & ~15;
+    }
+    orbitCapacity = cap;
     orbitBuffer = device.createBuffer({
       size: orbitCapacity,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    bindGroup = null;
+    computeBindGroup = null;
   }
 
-  function writeUniforms({ rotor, center, size, imax, orbitLen, squareRadius }) {
-    const buf = new ArrayBuffer(UNIFORM_SIZE);
-    const f32 = new Float32Array(buf);
-    const u32 = new Uint32Array(buf);
+  function writeComputeUniforms({
+    rotor, center, size, imax, orbitLen, squareRadius, width, height,
+  }) {
+    const f32 = computeUniformF32;
+    const u32 = computeUniformU32;
     f32[0] = rotor[0];
     f32[1] = rotor[1];
     f32[2] = center[0];
@@ -95,11 +204,55 @@ export async function createRenderer(canvas) {
     u32[6] = imax >>> 0;
     u32[7] = orbitLen >>> 0;
     f32[8] = squareRadius;
-    f32[9] = 0;
-    device.queue.writeBuffer(uniformBuffer, 0, buf);
+    u32[9] = width >>> 0;
+    u32[10] = height >>> 0;
+    u32[11] = 0;
+    device.queue.writeBuffer(computeUniformBuffer, 0, computeUniformBytes);
+  }
+
+  function writePresentUniforms({ time, colorMode }) {
+    presentUniformF32[0] = time;
+    presentUniformU32[1] = colorMode ? 1 : 0;
+    presentUniformF32[2] = 0;
+    presentUniformF32[3] = 0;
+    device.queue.writeBuffer(presentUniformBuffer, 0, presentUniformBytes);
+  }
+
+  function getComputeBindGroup() {
+    if (!computeBindGroup) {
+      computeBindGroup = device.createBindGroup({
+        layout: computePipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: computeUniformBuffer } },
+          { binding: 1, resource: { buffer: orbitBuffer } },
+          { binding: 2, resource: gbufferView },
+        ],
+      });
+    }
+    return computeBindGroup;
+  }
+
+  function getPresentBindGroup() {
+    if (!presentBindGroup) {
+      device.pushErrorScope('validation');
+      presentBindGroup = device.createBindGroup({
+        layout: presentPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: presentUniformBuffer } },
+          { binding: 1, resource: gbufferView },
+          { binding: 2, resource: envView },
+          { binding: 3, resource: envSampler },
+        ],
+      });
+      device.popErrorScope().then((err) => {
+        if (err) console.error('present bind group:', err.message);
+      });
+    }
+    return presentBindGroup;
   }
 
   /**
+   * Heavy pass: perturbation → G-buffer (t, N.x, N.y, mask).
    * @param {{
    *   rotor: [number, number],
    *   center: [number, number],
@@ -109,37 +262,58 @@ export async function createRenderer(canvas) {
    *   orbit: Float32Array,
    * }} frame
    */
-  function draw(frame) {
+  function recompute(frame) {
     const { width, height } = configure();
     if (width < 1 || height < 1) return { width, height };
 
     const orbit = frame.orbit instanceof Float32Array
       ? frame.orbit
       : new Float32Array(frame.orbit);
+    // Each sample is 4 floats: (x, y, dx, dy)
     const M = Math.max(1, (orbit.length / 4) | 0);
 
     ensureOrbitBuffer(orbit.byteLength);
     device.queue.writeBuffer(orbitBuffer, 0, orbit.buffer, orbit.byteOffset, orbit.byteLength);
 
     const imax = Math.max(1, frame.imax | 0);
-    writeUniforms({
+    writeComputeUniforms({
       rotor: frame.rotor,
       center: frame.center,
       size: frame.size,
       imax,
       orbitLen: M,
       squareRadius: frame.squareRadius != null ? frame.squareRadius : 65536,
+      width,
+      height,
     });
 
-    if (!bindGroup) {
-      bindGroup = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: uniformBuffer } },
-          { binding: 1, resource: { buffer: orbitBuffer } },
-        ],
-      });
-    }
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(computePipeline);
+    pass.setBindGroup(0, getComputeBindGroup());
+    pass.dispatchWorkgroups(
+      Math.ceil(width / WORKGROUP),
+      Math.ceil(height / WORKGROUP),
+    );
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+    hasGbuffer = true;
+
+    return { width, height, imax, orbitLen: M };
+  }
+
+  /**
+   * Cheap pass: sample G-buffer, animate with t+time, optional HDRI.
+   * @param {{ time: number, colorMode?: number }} opts
+   */
+  function present(opts) {
+    const { width, height } = configure();
+    if (width < 1 || height < 1 || !hasGbuffer) return { width, height };
+
+    writePresentUniforms({
+      time: opts.time || 0,
+      colorMode: opts.colorMode | 0,
+    });
 
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginRenderPass({
@@ -150,21 +324,40 @@ export async function createRenderer(canvas) {
         storeOp: 'store',
       }],
     });
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bindGroup);
+    pass.setPipeline(presentPipeline);
+    pass.setBindGroup(0, getPresentBindGroup());
     pass.draw(3);
     pass.end();
     device.queue.submit([encoder.finish()]);
 
-    return { width, height, imax, orbitLen: M };
+    return { width, height };
   }
 
   function destroy() {
     if (orbitBuffer) orbitBuffer.destroy();
-    uniformBuffer.destroy();
+    if (gbuffer) gbuffer.destroy();
+    orbitBuffer = null;
+    gbuffer = null;
+    gbufferView = null;
+    computeBindGroup = null;
+    presentBindGroup = null;
+    orbitCapacity = 0;
+    configuredW = 0;
+    configuredH = 0;
+    hasGbuffer = false;
+    computeUniformBuffer.destroy();
+    presentUniformBuffer.destroy();
+    envTexture.destroy();
     if (typeof device.destroy === 'function') device.destroy();
   }
 
   configure();
-  return { device, draw, configure, destroy, limits: device.limits };
+  return {
+    device,
+    recompute,
+    present,
+    configure,
+    destroy,
+    limits: device.limits,
+  };
 }

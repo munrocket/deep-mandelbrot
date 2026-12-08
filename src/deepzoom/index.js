@@ -3,7 +3,7 @@
  * perturbation (+ optional CPU BLA for experiments).
  */
 export { BigDecimal, bd, rounding, digitsForScale, toNumber, C, add, sub, mul, div } from './bd.js';
-export { computeReference, packOrbitTexture, splitDouble, itersForScale } from './reference.js';
+export { computeReference, packOrbitTexture, itersForScale } from './reference.js';
 export { buildBLA, lookupBLA, packBLABuffer } from './bla.js';
 export { perturbPixel, renderPerturb } from './perturbation.js';
 export { searchOrigin, autoIterations, probeIterStats } from './search.js';

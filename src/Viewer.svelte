@@ -18,36 +18,49 @@
     phi: 0,
   });
 
-  export let showCenter = 'center (-0.75, 0)';
-  export let showScale = 'scale 3';
+  export let showLoc = 'center (-0.75, 0) scale 3';
   export let onReset = () => {};
+  export let showIters = 2048;
+  export let showDigits = 20;
+  export let showMode = 'PT';
+  export let showTiming = '…';
+  export let coloring = 'smooth';
+  export let onBumpIters = (_dir) => {};
+  export let onBumpDigits = (_dir) => {};
+  export let onColoringChange = () => {};
 
   let gpuCanvas;
   let controlCanvas;
-  let bumpIters = (_dir) => {};
-  let bumpDigits = (_dir) => {};
-  let showIters = 2048;
-  let showDigits = 20;
-  let showMode = 'PT';
-  let showTiming = '…';
+  let scheduleDraw = () => {};
+  let persistUrl = () => {};
 
   let aim = readAimFromLocation() || DEFAULT_AIM();
+  coloring = aim.coloring || coloring || 'smooth';
 
-  function fmtNum(v) {
-    const s = v != null && v.toString ? v.toString() : String(v);
-    const n = toNumber(v);
-    if (Number.isFinite(n)) {
-      const a = Math.abs(n);
-      if (a !== 0 && (a < 1e-2 || a >= 1e4)) return n.toExponential(6).replace(/e\+?/, (m) => m === 'e+' ? 'e+' : 'e');
-      if (s.length <= 16) return s;
-      return n.toPrecision(12).replace(/\.?0+$/, '');
+  /** x/y at the active digit budget (BigDecimal significant digits). */
+  function fmtCenter(v, digits = showDigits) {
+    const dig = Math.max(2, digits | 0);
+    try {
+      return add(bd(v), bd(0), rounding(dig)).toString();
+    } catch {
+      return String(v);
     }
-    return s.length <= 16 ? s : s.slice(0, 14) + '…';
+  }
+
+  /** Scale / phi: at most 3 digits after the decimal (incl. scientific). */
+  function fmtScalePhi(v) {
+    const n = toNumber(v);
+    if (!Number.isFinite(n)) return String(v);
+    const a = Math.abs(n);
+    if (a !== 0 && (a < 1e-2 || a >= 1e4)) {
+      return n.toExponential(3).replace(/e\+/i, 'e');
+    }
+    return String(+n.toFixed(3));
   }
 
   function syncLocLabels(a = aim) {
-    showCenter = `center (${fmtNum(a.x)}, ${fmtNum(a.y)})`;
-    showScale = `scale ${fmtNum(a.hx)}`;
+    const dig = Math.max(2, showDigits | 0);
+    showLoc = `center (${fmtCenter(a.x, dig)}, ${fmtCenter(a.y, dig)}) scale ${fmtScalePhi(a.hx)}`;
   }
   syncLocLabels(aim);
 
@@ -61,6 +74,7 @@
     let digitBoost = 0; // offset vs digitsForScale (can be negative)
     const DIGIT_STEP = 4;
     let writingUrl = false;
+    let presentRaf = 0;
 
     let mouseDownPos = null;
     let newAim = {};
@@ -114,7 +128,7 @@
     const DRAW_DEBOUNCE_MS = 80;
     const WHEEL_DEBOUNCE_MS = 350;
 
-    function scheduleDraw() {
+    scheduleDraw = () => {
       if (!renderer) return;
       showTiming = '…';
       clearTimeout(redrawTimer);
@@ -124,7 +138,7 @@
           showTiming = String(err.message || err);
         });
       }, DRAW_DEBOUNCE_MS);
-    }
+    };
 
     async function draw() {
       if (!renderer || dead) return;
@@ -151,7 +165,7 @@
       });
       const t1 = performance.now();
 
-      renderer.draw({
+      renderer.recompute({
         rotor: [Math.sin(aim.phi), Math.cos(aim.phi)],
         center: [prepared.view.offsetX, prepared.view.offsetY],
         size: [prepared.view.hx, prepared.view.hy],
@@ -166,9 +180,17 @@
       showMode = prepared.bla ? 'BLA' : 'PT';
       showTiming = `${(t1 - t0) | 0}ms+${(t2 - t1) | 0}ms`;
       clearOverlay();
-      writingUrl = true;
-      writeAimToLocation(aim);
-      writingUrl = false;
+      persistUrl();
+    }
+
+    function presentLoop(now) {
+      if (dead) return;
+      presentRaf = requestAnimationFrame(presentLoop);
+      if (!renderer) return;
+      renderer.present({
+        time: now * 0.001,
+        colorMode: coloring === 'lolipop' ? 1 : 0,
+      });
     }
 
     function simpleZoom(pos, factor) {
@@ -306,17 +328,22 @@
       }, 500);
     }
 
+    persistUrl = () => {
+      writingUrl = true;
+      writeAimToLocation(aim, { coloring, digits: currentDigits() });
+      writingUrl = false;
+    };
+
     onReset = () => {
       aim = DEFAULT_AIM();
+      coloring = 'smooth';
       prevIters = 2048;
       itersOverride = null;
       digitBoost = 0;
       showIters = 2048;
       showDigits = digitsForScale(aim.hx);
       syncLocLabels(aim);
-      writingUrl = true;
-      writeAimToLocation(aim);
-      writingUrl = false;
+      persistUrl();
       scheduleDraw();
     };
 
@@ -325,12 +352,13 @@
       const next = parseAim(location.hash);
       if (!next) return;
       aim = next;
+      coloring = next.coloring || 'smooth';
       prevPhi = null;
       syncLocLabels(aim);
       scheduleDraw();
     }
 
-    bumpIters = (dir) => {
+    onBumpIters = (dir) => {
       const base = itersOverride != null ? itersOverride : prevIters;
       if (dir > 0) {
         itersOverride = Math.min(MAX_ITERS, Math.max(base + 2000, Math.ceil(base * 1.5)));
@@ -342,7 +370,7 @@
       scheduleDraw();
     };
 
-    bumpDigits = (dir) => {
+    onBumpDigits = (dir) => {
       const auto = digitsForScale(aim.hx);
       if (dir > 0) {
         digitBoost = Math.min(MAX_DIGITS - auto, digitBoost + DIGIT_STEP);
@@ -351,6 +379,10 @@
       }
       showDigits = currentDigits();
       scheduleDraw();
+    };
+
+    onColoringChange = () => {
+      persistUrl();
     };
 
     control.addEventListener('mousedown', onMouseDown);
@@ -369,6 +401,7 @@
           renderer.destroy();
           return;
         }
+        presentRaf = requestAnimationFrame(presentLoop);
         scheduleDraw();
       } catch (err) {
         console.error(err);
@@ -378,6 +411,7 @@
 
     return () => {
       dead = true;
+      cancelAnimationFrame(presentRaf);
       control.removeEventListener('mousedown', onMouseDown);
       control.removeEventListener('mouseup', onMouseUp);
       control.removeEventListener('mousemove', onMouseMove);
@@ -397,24 +431,6 @@
   <div class="stage">
     <canvas bind:this={gpuCanvas} id="gpumandel"></canvas>
     <canvas bind:this={controlCanvas} id="glcontrol"></canvas>
-  </div>
-
-  <div class="statusbar">
-    <div class="tweak" title="Iteration budget">
-      <span class="tweak-label">iters</span>
-      <span class="tweak-val">{showIters}</span>
-      <button type="button" class="tweak-btn has-background-success has-text-white" on:click={() => bumpIters(1)} aria-label="More iterations">+</button>
-      <button type="button" class="tweak-btn has-background-warning" on:click={() => bumpIters(-1)} aria-label="Fewer iterations">−</button>
-    </div>
-
-    <div class="tweak" title="BigDecimal digits">
-      <span class="tweak-label">digits</span>
-      <span class="tweak-val">{showDigits}</span>
-      <button type="button" class="tweak-btn has-background-success has-text-white" on:click={() => bumpDigits(1)} aria-label="More digits">+</button>
-      <button type="button" class="tweak-btn has-background-warning" on:click={() => bumpDigits(-1)} aria-label="Fewer digits">−</button>
-    </div>
-
-    <div class="hud">{showMode} * {showTiming}</div>
   </div>
 </div>
 
@@ -444,69 +460,4 @@
     cursor: crosshair;
     z-index: 1;
   }
-
-  /* Do not name this "footer" — Bulma's .footer adds huge padding. */
-  .statusbar {
-    box-sizing: border-box;
-    min-height: 2rem;
-    height: auto;
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    gap: 0.6rem;
-    padding: 0.35rem 0.65rem;
-    padding-bottom: max(0.35rem, env(safe-area-inset-bottom));
-    background: #000;
-    color: #c8c8c8;
-    z-index: 5;
-  }
-
-  .tweak {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.2rem;
-    flex-shrink: 0;
-    font: 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
-    color: #c8c8c8;
-  }
-
-  .tweak-label {
-    color: #888;
-  }
-
-  .tweak-val {
-    color: #eee;
-    padding: 0 0.1rem;
-  }
-
-  .tweak-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 1.1rem;
-    height: 1.1rem;
-    padding: 0;
-    border: 0;
-    border-radius: 999px;
-    cursor: pointer;
-    line-height: 1;
-    font: 12px/1 system-ui, sans-serif;
-    flex-shrink: 0;
-  }
-
-  .tweak-btn:hover {
-    filter: brightness(1.1);
-  }
-
-  .hud {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-    font: 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
-    pointer-events: none;
-    text-align: right;
-  }
-
 </style>
