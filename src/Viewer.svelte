@@ -130,7 +130,6 @@
 
     scheduleDraw = () => {
       if (!renderer) return;
-      showTiming = '…';
       clearTimeout(redrawTimer);
       redrawTimer = setTimeout(() => {
         draw().catch((err) => {
