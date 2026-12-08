@@ -6,7 +6,12 @@ export { BigDecimal, bd, rounding, digitsForScale, toNumber, C, add, sub, mul, d
 export { computeReference, packOrbitTexture, itersForScale } from './reference.js';
 export { buildBLA, lookupBLA, packBLABuffer } from './bla.js';
 export { perturbPixel, renderPerturb } from './perturbation.js';
-export { searchOrigin, autoIterations, probeIterStats } from './search.js';
+export {
+  searchOrigin,
+  searchOriginFromPrevImage,
+  autoIterations,
+  probeIterStats,
+} from './search.js';
 export { serializeAim, parseAim, readAimFromLocation, writeAimToLocation } from './urlAim.js';
 
 import { bd, sub, rounding, digitsForScale, toNumber } from './bd.js';

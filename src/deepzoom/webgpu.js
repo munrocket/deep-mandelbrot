@@ -124,6 +124,8 @@ export async function createRenderer(canvas) {
   let gbufferView = null;
   let gbufferW = 0;
   let gbufferH = 0;
+  let gbufferReadBuffer = null;
+  let gbufferReadCapacity = 0;
   let configuredW = 0;
   let configuredH = 0;
   let computeBindGroup = null;
@@ -161,12 +163,32 @@ export async function createRenderer(canvas) {
     gbuffer = device.createTexture({
       size: [width, height],
       format: 'rgba32float',
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      usage:
+        GPUTextureUsage.STORAGE_BINDING |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_SRC,
     });
     gbufferView = gbuffer.createView();
     computeBindGroup = null;
     presentBindGroup = null;
     hasGbuffer = false;
+  }
+
+  function gbufferBytesPerRow(width) {
+    return (width * 16 + 255) & ~255;
+  }
+
+  function ensureGbufferReadBuffer(byteLength) {
+    const bytes = Math.max(16, (byteLength + 15) & ~15);
+    if (gbufferReadBuffer && gbufferReadCapacity >= bytes && gbufferReadCapacity <= bytes * 4) {
+      return;
+    }
+    if (gbufferReadBuffer) gbufferReadBuffer.destroy();
+    gbufferReadCapacity = bytes;
+    gbufferReadBuffer = device.createBuffer({
+      size: gbufferReadCapacity,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
   }
 
   function ensureOrbitBuffer(byteLength) {
@@ -333,15 +355,57 @@ export async function createRenderer(canvas) {
     return { width, height };
   }
 
+  /**
+   * CPU readback of G-buffer (t, Nx, Ny, mask) for image-based probe search.
+   * @returns {Promise<{ width: number, height: number, data: Float32Array }|null>}
+   */
+  async function readGbuffer() {
+    if (!gbuffer || !hasGbuffer || gbufferW < 1 || gbufferH < 1) return null;
+    const width = gbufferW;
+    const height = gbufferH;
+    const bytesPerRow = gbufferBytesPerRow(width);
+    const tightlyPacked = width * 16;
+    ensureGbufferReadBuffer(bytesPerRow * height);
+
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer(
+      { texture: gbuffer },
+      { buffer: gbufferReadBuffer, bytesPerRow, rowsPerImage: height },
+      { width, height },
+    );
+    device.queue.submit([encoder.finish()]);
+    await gbufferReadBuffer.mapAsync(GPUMapMode.READ);
+
+    const mapped = new Uint8Array(gbufferReadBuffer.getMappedRange());
+    const data = new Float32Array(width * height * 4);
+    if (bytesPerRow === tightlyPacked) {
+      data.set(new Float32Array(mapped.buffer, mapped.byteOffset, data.length));
+    } else {
+      const src = mapped;
+      const dst = new Uint8Array(data.buffer);
+      for (let y = 0; y < height; y++) {
+        dst.set(
+          src.subarray(y * bytesPerRow, y * bytesPerRow + tightlyPacked),
+          y * tightlyPacked,
+        );
+      }
+    }
+    gbufferReadBuffer.unmap();
+    return { width, height, data };
+  }
+
   function destroy() {
     if (orbitBuffer) orbitBuffer.destroy();
     if (gbuffer) gbuffer.destroy();
+    if (gbufferReadBuffer) gbufferReadBuffer.destroy();
     orbitBuffer = null;
     gbuffer = null;
     gbufferView = null;
+    gbufferReadBuffer = null;
     computeBindGroup = null;
     presentBindGroup = null;
     orbitCapacity = 0;
+    gbufferReadCapacity = 0;
     configuredW = 0;
     configuredH = 0;
     hasGbuffer = false;
@@ -356,6 +420,7 @@ export async function createRenderer(canvas) {
     device,
     recompute,
     present,
+    readGbuffer,
     configure,
     destroy,
     limits: device.limits,

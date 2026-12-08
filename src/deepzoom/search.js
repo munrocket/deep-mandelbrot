@@ -1,8 +1,9 @@
 /**
  * Reference-point search and auto iteration budget for deep-zoom Mandelbrot.
  *
- * searchOrigin: probe grid → peak-iteration blob center (optional path).
- * autoIterations: scale floor + probe min/max raise (start ~2k).
+ * searchOriginFromPrevImage: 10×10 probes into prior G-buffer (interior then max-t).
+ * searchOrigin: legacy CPU Mandelbrot probe grid (optional).
+ * autoIterations: scale floor + shallow float probes (no BD at deep zoom).
  */
 import {
   BD0, add, sub, mul, bd, rounding, digitsForScale, cmp, toNumber, C,
@@ -41,7 +42,7 @@ export function probeIterStats(aim, maxIters, opts = {}) {
   let nMaxExceptCenter = -1;
 
   for (let j = 0; j < size; j++) {
-    const fy = 2 * j / n - 1;
+    const fy = 1 - 2 * j / n;
     for (let i = 0; i < size; i++) {
       const fx = 2 * i / n - 1;
       const sample = samplePoint(win, fx, fy, cos, sin, r, useFloat, cx0, cy0, hx, hy);
@@ -73,6 +74,11 @@ export function autoIterations(aim, prevIters = 2048, opts = {}) {
   const minIters = opts.minIters != null ? opts.minIters : 2048;
   const scaleFloor = itersForScale(aim.hx, { minIters, maxIters: cap });
   let n = Math.max(minIters, scaleFloor, prevIters | 0);
+  const hxN = Math.abs(toNumber(bd(aim.hx)));
+  // Deep zoom: skip Mandelbrot probes entirely (would force BigDecimal).
+  if (!(hxN > 1e-12)) {
+    return Math.max(minIters, Math.min(cap, n | 0));
+  }
   const probeBudget = Math.min(cap, Math.max(n, opts.probeMax != null ? opts.probeMax : n));
   const { nMin, nMax } = probeIterStats(aim, probeBudget, opts);
 
@@ -82,19 +88,179 @@ export function autoIterations(aim, prevIters = 2048, opts = {}) {
 }
 
 /**
+ * Probe previous G-buffer for a reference origin (no Mandelbrot / no BD iters).
+ * 10×10 grid → prefer 2×2 interior (A<0.5), else max-t exterior → shrink ×3, repeat.
+ *
+ * @param {{ x, y, hx, hy, phi?: number }} prevAim
+ * @param {{ width: number, height: number, data: Float32Array }} prevBuf
+ * @param {{ x, y, hx, hy, phi?: number }} newAim
+ * @returns {{ x: any, y: any, method: string, peakIters: number, probes: {x:any,y:any}[] }|null}
+ */
+export function searchOriginFromPrevImage(prevAim, prevBuf, newAim, opts = {}) {
+  if (!prevBuf || !prevBuf.data || prevBuf.width < 2 || prevBuf.height < 2) {
+    return null;
+  }
+  const repeats = opts.repeats != null ? opts.repeats : 4;
+  const size = Math.max(2, (opts.probes != null ? opts.probes : 10) | 0);
+  const shrink = opts.shrink != null ? opts.shrink : 3;
+  const denom = size - 1;
+  const width = prevBuf.width | 0;
+  const height = prevBuf.height | 0;
+  const data = prevBuf.data;
+
+  const pHx = Math.abs(toNumber(bd(prevAim.hx)));
+  const pHy = Math.abs(toNumber(bd(prevAim.hy)));
+  if (!(pHx > 0) || !(pHy > 0) || !Number.isFinite(pHx) || !Number.isFinite(pHy)) {
+    return null;
+  }
+  const pPhi = prevAim.phi || 0;
+  const pCos = Math.cos(pPhi);
+  const pSin = Math.sin(pPhi);
+
+  const dig = digitsForScale(prevAim.hx);
+  const r = rounding(dig);
+  let offX = toNumber(sub(bd(newAim.x), bd(prevAim.x), r));
+  let offY = toNumber(sub(bd(newAim.y), bd(prevAim.y), r));
+  let hx = Math.abs(toNumber(bd(newAim.hx)));
+  let hy = Math.abs(toNumber(bd(newAim.hy)));
+  if (!Number.isFinite(offX) || !Number.isFinite(offY) || !(hx > 0) || !(hy > 0)) {
+    return null;
+  }
+  const nPhi = newAim.phi || 0;
+  const cos = Math.cos(nPhi);
+  const sin = Math.sin(nPhi);
+
+  /** @type {{x:any,y:any}[]} */
+  const allProbes = [];
+  let bestOffX = offX;
+  let bestOffY = offY;
+
+  const samplePixel = (px, py) => {
+    const i = Math.round(px);
+    const j = Math.round(py);
+    if (i < 0 || j < 0 || i >= width || j >= height) return null;
+    const base = (j * width + i) * 4;
+    return { t: data[base], interior: data[base + 3] < 0.5 };
+  };
+
+  const offsetToPrevPixel = (dx, dy) => {
+    const zmapX = dx * pCos + dy * pSin;
+    const zmapY = -dx * pSin + dy * pCos;
+    return {
+      px: (zmapX / pHx + 1) * 0.5 * width - 0.5,
+      py: (1 - zmapY / pHy) * 0.5 * height - 0.5,
+    };
+  };
+
+  const winProbeOffset = (fx, fy) => {
+    const zx = hx * fx;
+    const zy = hy * fy;
+    return {
+      dx: offX + zx * cos - zy * sin,
+      dy: offY + zx * sin + zy * cos,
+    };
+  };
+
+  /** Square center (i+0.5,j+0.5) or fallback cell. */
+  const pickCenter = (sq, fi, fj) => (
+    sq ? { ci: sq.i + 0.5, cj: sq.j + 0.5 } : { ci: fi, cj: fj }
+  );
+
+  for (let pass = 0; pass < repeats; pass++) {
+    const interior = new Uint8Array(size * size);
+    const tVals = new Float32Array(size * size);
+    tVals.fill(-Infinity);
+    const mid = (size / 2) | 0;
+    let prefI = mid;
+    let prefJ = mid;
+    let anyInterior = false;
+    let maxT = -Infinity;
+    let peakI = mid;
+    let peakJ = mid;
+
+    for (let j = 0; j < size; j++) {
+      const fy = 1 - 2 * j / denom;
+      for (let i = 0; i < size; i++) {
+        const fx = 2 * i / denom - 1;
+        const { dx, dy } = winProbeOffset(fx, fy);
+        allProbes.push({
+          x: add(bd(prevAim.x), bd(dx), r),
+          y: add(bd(prevAim.y), bd(dy), r),
+        });
+        const { px, py } = offsetToPrevPixel(dx, dy);
+        const s = samplePixel(px, py);
+        if (!s) continue;
+        const idx = j * size + i;
+        if (s.interior) {
+          interior[idx] = 1;
+          anyInterior = true;
+          prefI = i;
+          prefJ = j;
+          continue;
+        }
+        const t = Number.isFinite(s.t) ? s.t : -Infinity;
+        tVals[idx] = t;
+        if (t > maxT) {
+          maxT = t;
+          peakI = i;
+          peakJ = j;
+        }
+      }
+    }
+
+    const inSq = findMaskSquare(interior, size, prefI, prefJ);
+    let ci;
+    let cj;
+    if (inSq) {
+      ({ ci, cj } = pickCenter(inSq, prefI, prefJ));
+    } else if (Number.isFinite(maxT)) {
+      const peak = new Uint8Array(size * size);
+      for (let k = 0; k < peak.length; k++) peak[k] = tVals[k] >= maxT ? 1 : 0;
+      ({ ci, cj } = pickCenter(findMaskSquare(peak, size, peakI, peakJ), peakI, peakJ));
+    } else if (anyInterior) {
+      ci = prefI;
+      cj = prefJ;
+    } else {
+      break;
+    }
+
+    const next = winProbeOffset(2 * ci / denom - 1, 1 - 2 * cj / denom);
+    offX = bestOffX = next.dx;
+    offY = bestOffY = next.dy;
+    hx /= shrink;
+    hy /= shrink;
+  }
+
+  return {
+    x: add(bd(prevAim.x), bd(bestOffX), r),
+    y: add(bd(prevAim.y), bd(bestOffY), r),
+    method: 'prev-image',
+    peakIters: 0,
+    probes: allProbes,
+  };
+}
+
+/**
+ * Legacy CPU Mandelbrot probe-grid search (BigDecimal at deep zoom).
+ *
  * @param {{ x, y, hx, hy, phi?: number }} aim
  * @param {number} maxIters  probe iteration budget
- * @returns {{ x: any, y: any, method: string, peakIters: number }}
+ * @returns {{ x: any, y: any, method: string, peakIters: number, probes: {x:any,y:any}[] }}
  */
 export function searchOrigin(aim, maxIters, opts = {}) {
-  const repeats = opts.repeats != null ? opts.repeats : 8;
-  const n = opts.grid != null ? opts.grid : 15; // n×n cells → (n+1)² samples
+  const repeats = opts.repeats != null ? opts.repeats : 6;
+  // 10×10 probe samples per pass (not cells).
+  const probes = opts.probes != null
+    ? opts.probes
+    : (opts.grid != null ? opts.grid : 10);
   const shrink = opts.shrink != null ? opts.shrink : 3;
   const phi = aim.phi || 0;
   const cos = Math.cos(phi);
   const sin = Math.sin(phi);
+  const size = Math.max(2, probes | 0);
+  const denom = size - 1;
 
-  // Start at image center
+  // Start at image center / full view
   let win = {
     x: bd(aim.x),
     y: bd(aim.y),
@@ -104,6 +270,8 @@ export function searchOrigin(aim, maxIters, opts = {}) {
   let best = C(win.x, win.y);
   let peakIters = 0;
   let method = 'center';
+  /** @type {{x:any,y:any}[]} all probe sample locations (every pass) */
+  const allProbes = [];
 
   for (let pass = 0; pass < repeats; pass++) {
     const dig = digitsForScale(win.hx);
@@ -116,18 +284,22 @@ export function searchOrigin(aim, maxIters, opts = {}) {
     const cy0 = toNumber(win.y);
     const hx = toNumber(win.hx);
     const hy = toNumber(win.hy);
-    const size = n + 1;
     const iters = new Int32Array(size * size);
 
-    // Sample probe grid
+    // Sample probe grid (shader clip mapping)
     let maxFound = 0;
     let hi = 0;
     let hj = 0;
     for (let j = 0; j < size; j++) {
-      const fy = 2 * j / n - 1; // j=0 top, matches canvas / getPos
+      const fy = 1 - 2 * j / denom; // j=0 → +1 (top), matches shader
       for (let i = 0; i < size; i++) {
-        const fx = 2 * i / n - 1;
+        const fx = 2 * i / denom - 1;
         const sample = samplePoint(win, fx, fy, cos, sin, r, useFloat, cx0, cy0, hx, hy);
+        allProbes.push(
+          useFloat
+            ? { x: bd(sample.cx), y: bd(sample.cy) }
+            : { x: sample.Cx, y: sample.Cy },
+        );
         const it = useFloat
           ? probeItersF(sample.cx, sample.cy, maxIters)
           : probeItersBD(sample.Cx, sample.Cy, maxIters, r);
@@ -142,18 +314,28 @@ export function searchOrigin(aim, maxIters, opts = {}) {
     peakIters = maxFound;
     if (maxFound <= 0) break;
 
-    // Peak-iteration cells → connected blob → geometric center
+    // Peak cells → find any 2×2 of mask=1; next window = center of that square.
     const threshold = maxFound;
     const mask = new Uint8Array(size * size);
     for (let t = 0; t < mask.length; t++) {
       mask[t] = iters[t] >= threshold ? 1 : 0;
     }
 
-    const seed = blobGeometricCenter(mask, size, hi, hj);
-    best = viewToComplexBD(win, 2 * seed.i / n - 1, 2 * seed.j / n - 1, cos, sin, r);
+    const sq = findMaskSquare(mask, size, hi, hj);
+    // Square corners (i,j)..(i+1,j+1) → center at (i+0.5, j+0.5)
+    const ci = sq ? sq.i + 0.5 : hi;
+    const cj = sq ? sq.j + 0.5 : hj;
+    best = viewToComplex(
+      win,
+      2 * ci / denom - 1,
+      1 - 2 * cj / denom,
+      cos,
+      sin,
+      r,
+    );
     method = maxFound >= maxIters ? 'interior-blob' : 'peak-blob';
 
-    // Refine search window around the candidate (multi-pass ≈ higher res).
+    // Go down: shrink search window around that center and repeat.
     win = {
       x: best.x,
       y: best.y,
@@ -162,124 +344,68 @@ export function searchOrigin(aim, maxIters, opts = {}) {
     };
   }
 
-  return { x: best.x, y: best.y, method, peakIters };
+  return {
+    x: best.x,
+    y: best.y,
+    method,
+    peakIters,
+    probes: allProbes,
+  };
 }
 
 /**
- * Largest connected component of the mask, then the cell that maximizes
- * the minimum run-length to the blob edge in 8 directions.
+ * Find a 2×2 block where all four cells have mask=1.
+ * Prefers a square that includes (preferI, preferJ); else first found.
+ * Returns top-left corner {i,j}, or null.
  */
-function blobGeometricCenter(mask, size, fallbackI, fallbackJ) {
-  const N = size * size;
-  const label = new Int32Array(N);
-  label.fill(-1);
+function findMaskSquare(mask, size, preferI, preferJ) {
+  const isSq = (i, j) => (
+    i >= 0 && j >= 0 && i + 1 < size && j + 1 < size
+    && mask[j * size + i]
+    && mask[j * size + (i + 1)]
+    && mask[(j + 1) * size + i]
+    && mask[(j + 1) * size + (i + 1)]
+  );
 
-  let bestLabel = -1;
-  let bestCount = 0;
-  let next = 0;
-  const stack = [];
-
-  // 4-connected flood fill
-  for (let s = 0; s < N; s++) {
-    if (!mask[s] || label[s] >= 0) continue;
-    const id = next++;
-    let count = 0;
-    stack.length = 0;
-    stack.push(s);
-    label[s] = id;
-    while (stack.length) {
-      const t = stack.pop();
-      count++;
-      const i = t % size;
-      const j = (t / size) | 0;
-      push4(i - 1, j);
-      push4(i + 1, j);
-      push4(i, j - 1);
-      push4(i, j + 1);
-    }
-    if (count > bestCount) {
-      bestCount = count;
-      bestLabel = id;
-    }
-
-    function push4(i, j) {
-      if (i < 0 || j < 0 || i >= size || j >= size) return;
-      const u = j * size + i;
-      if (mask[u] && label[u] < 0) {
-        label[u] = id;
-        stack.push(u);
-      }
+  // Prefer a square covering the peak cell.
+  for (const di of [0, -1]) {
+    for (const dj of [0, -1]) {
+      const i = preferI + di;
+      const j = preferJ + dj;
+      if (isSq(i, j)) return { i, j };
     }
   }
-
-  if (bestLabel < 0) {
-    return { i: fallbackI, j: fallbackJ };
-  }
-
-  // Maximize minimum distance to blob edge in 8 directions.
-  let bestI = fallbackI;
-  let bestJ = fallbackJ;
-  let bestScore = -1;
-  for (let j = 0; j < size; j++) {
-    for (let i = 0; i < size; i++) {
-      if (label[j * size + i] !== bestLabel) continue;
-      const score = minSpoke8(label, size, i, j, bestLabel);
-      if (score > bestScore) {
-        bestScore = score;
-        bestI = i;
-        bestJ = j;
-      }
+  for (let j = 0; j + 1 < size; j++) {
+    for (let i = 0; i + 1 < size; i++) {
+      if (isSq(i, j)) return { i, j };
     }
   }
-  return { i: bestI, j: bestJ };
+  return null;
 }
 
-function minSpoke8(label, size, i, j, id) {
-  const dirs = [
-    [-1, 0], [1, 0], [0, -1], [0, 1],
-    [-1, -1], [1, 1], [-1, 1], [1, -1],
-  ];
-  let tm = size * size;
-  for (let d = 0; d < 8; d++) {
-    let to = 0;
-    let x = i;
-    let y = j;
-    const di = dirs[d][0];
-    const dj = dirs[d][1];
-    while (true) {
-      x += di;
-      y += dj;
-      if (x < 0 || y < 0 || x >= size || y >= size) break;
-      if (label[y * size + x] !== id) break;
-      to++;
-    }
-    if (to < tm) tm = to;
-  }
-  return tm;
+/** Same clip↔complex map as the compute shader / overlay. */
+function viewToComplex(win, fx, fy, cos, sin, r) {
+  const zx = mul(win.hx, bd(fx), r);
+  const zy = mul(win.hy, bd(fy), r);
+  return {
+    x: add(win.x, sub(mul(zx, bd(cos), r), mul(zy, bd(sin), r), r), r),
+    y: add(win.y, add(mul(zx, bd(sin), r), mul(zy, bd(cos), r), r), r),
+  };
 }
 
 function samplePoint(win, fx, fy, cos, sin, r, useFloat, cx0, cy0, hx, hy) {
   if (useFloat) {
-    const dx = hx * fx;
-    const dy = hy * fy;
+    const zx = hx * fx;
+    const zy = hy * fy;
     return {
-      cx: cx0 + dx * cos + dy * sin,
-      cy: cy0 + dx * sin - dy * cos,
+      cx: cx0 + zx * cos - zy * sin,
+      cy: cy0 + zx * sin + zy * cos,
       Cx: null,
       Cy: null,
     };
   }
-  const p = viewToComplexBD(win, fx, fy, cos, sin, r);
+  const p = viewToComplex(win, fx, fy, cos, sin, r);
   return { cx: 0, cy: 0, Cx: p.x, Cy: p.y };
-}
-
-function viewToComplexBD(win, fx, fy, cos, sin, r) {
-  const dx = mul(win.hx, bd(fx), r);
-  const dy = mul(win.hy, bd(fy), r);
-  return {
-    x: add(win.x, add(mul(dx, bd(cos), r), mul(dy, bd(sin), r), r), r),
-    y: add(win.y, sub(mul(dx, bd(sin), r), mul(dy, bd(cos), r), r), r),
-  };
 }
 
 function probeItersF(cx, cy, maxIters) {
