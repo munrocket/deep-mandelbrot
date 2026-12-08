@@ -34,8 +34,11 @@
   let scheduleDraw = () => {};
   let persistUrl = () => {};
 
-  let aim = readAimFromLocation() || DEFAULT_AIM();
+  const loadedAim = readAimFromLocation();
+  let aim = loadedAim || DEFAULT_AIM();
   coloring = aim.coloring || coloring || 'smooth';
+  const loadedIters = loadedAim && loadedAim.iters != null ? loadedAim.iters : null;
+  if (loadedIters != null) showIters = loadedIters;
 
   /** x/y at the active digit budget (BigDecimal significant digits). */
   function fmtCenter(v, digits = showDigits) {
@@ -69,8 +72,8 @@
     let redrawTimer = null;
     let resizeRequestId = 0;
     let dead = false;
-    let prevIters = 2048;
-    let itersOverride = null; // null → auto; else floor for budget
+    let prevIters = loadedIters != null ? loadedIters : 2048;
+    let itersOverride = loadedIters; // null → auto; else floor for budget
     let digitBoost = 0; // offset vs digitsForScale (can be negative)
     const DIGIT_STEP = 4;
     let writingUrl = false;
@@ -283,7 +286,7 @@
         await storeGbuffer(aim);
         if (dead || gen !== drawGen) return;
       }
-      showTiming = `${cpuMs}ms+${gpuMs | 0}ms`;
+      showTiming = `${cpuMs}ms + ${gpuMs | 0}ms`;
       persistUrl();
     }
 
@@ -431,7 +434,11 @@
 
     persistUrl = () => {
       writingUrl = true;
-      writeAimToLocation(aim, { coloring, digits: currentDigits() });
+      writeAimToLocation(aim, {
+        coloring,
+        digits: currentDigits(),
+        iters: prevIters,
+      });
       writingUrl = false;
     };
 
@@ -452,9 +459,32 @@
     function onHashChange() {
       if (writingUrl || dead) return;
       const next = parseAim(location.hash);
-      if (!next) return;
+      if (!next) {
+        // Empty / invalid hash → home defaults
+        if (!location.hash || location.hash === '#') {
+          aim = DEFAULT_AIM();
+          coloring = 'smooth';
+          prevIters = 2048;
+          itersOverride = null;
+          showIters = 2048;
+          digitBoost = 0;
+          showDigits = digitsForScale(aim.hx);
+          prevPhi = null;
+          clearRefCache();
+          syncLocLabels(aim);
+          scheduleDraw();
+        }
+        return;
+      }
       aim = next;
       coloring = next.coloring || 'smooth';
+      if (next.iters != null) {
+        itersOverride = next.iters;
+        prevIters = next.iters;
+        showIters = next.iters;
+      } else {
+        itersOverride = null;
+      }
       prevPhi = null;
       cachedOrigin = null;
       cachedAimKey = null;
@@ -475,6 +505,7 @@
       }
       prevIters = itersOverride;
       showIters = itersOverride;
+      persistUrl();
       scheduleDraw();
     };
 

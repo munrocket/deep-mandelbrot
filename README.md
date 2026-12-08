@@ -4,10 +4,11 @@ Deep mandelbrot fractal explorer with WebGPU and perturbation acceleration.
 
 ### 2do
 
-- [x] Deep zoom with BigDecimal reference orbit
+- [x] BigDecimal reference orbit
 - [x] WebGPU rendering
-- [x] High pression perturbation
 - [x] Optimizing
+- [ ] Proper iter count
+- [ ] New coloring
 
 ### Develop & Deploy
 
@@ -25,4 +26,3 @@ npm run deploy
 5. Robert Munafo. *Speed Improvements* [[url](https://mrob.com/pub/muency/speedimprovements.html)]
 6. Claude Heiland-Allen. *Adaptive super-sampling using distance estimate.* [[url](http://mathr.co.uk/blog/2014-11-22_adaptive_supersampling_using_distance_estimate.html)]
 7. Arnaud Cheritat. *Mandelbrot set* [[url](https://www.math.univ-toulouse.fr/~cheritat/wiki-draw/index.php/Mandelbrot_set)]
-8. Heinz-Otto Peitgen, Dietmar Saupe, Benoit Mandelbrot etc. *The Science of Fractal Images.* Appendix D.
