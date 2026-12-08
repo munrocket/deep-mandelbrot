@@ -120,7 +120,7 @@
       const t1 = performance.now();
 
       renderer.draw({
-        rotator: [Math.sin(aim.phi), Math.cos(aim.phi)],
+        rotor: [Math.sin(aim.phi), Math.cos(aim.phi)],
         center: [prepared.view.offsetX, prepared.view.offsetY],
         size: [prepared.view.hx, prepared.view.hy],
         imax,

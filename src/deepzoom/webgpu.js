@@ -82,12 +82,12 @@ export async function createRenderer(canvas) {
     bindGroup = null;
   }
 
-  function writeUniforms({ rotator, center, size, imax, orbitLen, squareRadius }) {
+  function writeUniforms({ rotor, center, size, imax, orbitLen, squareRadius }) {
     const buf = new ArrayBuffer(UNIFORM_SIZE);
     const f32 = new Float32Array(buf);
     const u32 = new Uint32Array(buf);
-    f32[0] = rotator[0];
-    f32[1] = rotator[1];
+    f32[0] = rotor[0];
+    f32[1] = rotor[1];
     f32[2] = center[0];
     f32[3] = center[1];
     f32[4] = size[0];
@@ -101,7 +101,7 @@ export async function createRenderer(canvas) {
 
   /**
    * @param {{
-   *   rotator: [number, number],
+   *   rotor: [number, number],
    *   center: [number, number],
    *   size: [number, number],
    *   imax: number,
@@ -123,7 +123,7 @@ export async function createRenderer(canvas) {
 
     const imax = Math.max(1, frame.imax | 0);
     writeUniforms({
-      rotator: frame.rotator,
+      rotor: frame.rotor,
       center: frame.center,
       size: frame.size,
       imax,

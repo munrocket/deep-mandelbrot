@@ -13,7 +13,7 @@
 
 export const SHADER = /* wgsl */ `
 struct Uniforms {
-  rotator: vec2f,
+  rotor: vec2f,
   center: vec2f,
   size: vec2f,
   imax: u32,
@@ -40,8 +40,8 @@ fn vs(@builtin(vertex_index) vi: u32) -> VSOut {
   let a = p[vi];
   let z = u.size * a;
   let delta = u.center + vec2f(
-    z.x * u.rotator.y - z.y * u.rotator.x,
-    dot(z, u.rotator),
+    z.x * u.rotor.y - z.y * u.rotor.x,
+    dot(z, u.rotor),
   );
   var out: VSOut;
   out.pos = vec4f(a, 0.0, 1.0);
