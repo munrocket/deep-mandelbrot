@@ -1,93 +1,41 @@
-/* Network-first for app shell/assets so phones pick up new builds. */
+/* Minimal network-first SW: fresh assets online, cache fallback offline. */
 
-const CACHE_NAME = 'deepmandel-0.2.2';
+const CACHE = 'deepmandel-0.3.0';
 
-const PRECACHE = [
-  '/manifest.json',
-  '/images/icons/android-chrome-192x192.png',
-  '/images/icons/android-chrome-512x512.png',
-];
+self.addEventListener('install', (e) => {
+  e.waitUntil(self.skipWaiting());
+});
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE))
-      .then(() => self.skipWaiting())
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
+    ).then(() => self.clients.claim())
   );
 });
 
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys()
-      .then((names) =>
-        Promise.all(names.filter((n) => n !== CACHE_NAME).map((n) => caches.delete(n)))
-      )
-      .then(() => self.clients.claim())
-  );
+self.addEventListener('message', (e) => {
+  if (e.data === 'skipWaiting') self.skipWaiting();
 });
 
-self.addEventListener('message', (event) => {
-  if (event.data === 'skipWaiting') self.skipWaiting();
-});
-
-function isAppAsset(url) {
-  const p = url.pathname;
-  return (
-    p === '/' ||
-    p === '/index.html' ||
-    p === '/sw.js' ||
-    p.startsWith('/build/') ||
-    p.startsWith('/images/icons/') ||
-    p.endsWith('.js') ||
-    p.endsWith('.css') ||
-    p.endsWith('.wgsl') ||
-    p.endsWith('.ico') ||
-    p.endsWith('.png') ||
-    p.endsWith('.jpg') ||
-    p.endsWith('.jpeg') ||
-    p.endsWith('.svg')
-  );
-}
-
-self.addEventListener('fetch', (event) => {
-  const { request } = event;
+self.addEventListener('fetch', (e) => {
+  const { request } = e;
   if (request.method !== 'GET') return;
+  if (new URL(request.url).origin !== self.location.origin) return;
 
-  const url = new URL(request.url);
-  if (url.origin !== self.location.origin) return;
-
-  // Always prefer network for the app itself (fixes stuck old PWA builds).
-  if (isAppAsset(url) || request.mode === 'navigate') {
-    event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response && response.ok && url.pathname.startsWith('/build/')) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-          }
-          return response;
-        })
-        .catch(() =>
-          caches.match(request).then((cached) => {
-            if (cached) return cached;
-            if (request.mode === 'navigate') return caches.match('/index.html');
-            return Response.error();
-          })
-        )
-    );
-    return;
-  }
-
-  event.respondWith(
-    caches.match(request).then((cached) => {
-      if (cached) return cached;
-      return fetch(request).then((response) => {
-        if (response && response.ok) {
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+  e.respondWith(
+    fetch(request)
+      .then((res) => {
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE).then((c) => c.put(request, copy));
         }
-        return response;
-      });
-    })
+        return res;
+      })
+      .catch(() =>
+        caches.match(request).then((cached) =>
+          cached || (request.mode === 'navigate' ? caches.match('/') : Response.error())
+        )
+      )
   );
 });
