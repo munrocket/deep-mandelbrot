@@ -12,14 +12,14 @@
  * Orbit layout is Z_1..Z_M at indices 0..M-1 (no Z_0), so alignment is
  * m ≡ 0 (mod 2^level).
  *
- * Levels below minLevel (default 3) are merged through then dropped from the
- * GPU pack. Default ε = 2^-24 (float32 mantissa).
+ * Levels below minLevel (default 2) are merged through then dropped from the
+ * GPU pack. Default ε = 1e-6 (between fast 1e-5 and strict 2^-24).
  */
 
 /** @typedef {{ Ax: number, Ay: number, Bx: number, By: number, r2: number, l: number }} BlaEntry */
 
 export function buildBLA(ref, opts = {}) {
-  const eps = opts.eps ?? (1 / (1 << 24));
+  const eps = opts.eps ?? 1e-6;
   const cAbs = opts.cAbs ?? 0;
   const M = ref.M;
   if (M < 1) {

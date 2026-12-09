@@ -26,11 +26,11 @@ export function preparedCacheKey(origin, maxIters, digits) {
 }
 
 /**
- * BLA validity ε (2^-24 for float32 mantissa).
- * Zoom does not scale ε; |c| enters only via the merge radius.
+ * BLA validity ε. Between the fast 1e-5 policy and strict float32 2^-24:
+ * larger radii → more skips; renorm + Inf guards keep deep zooms stable.
  */
 export function blaEpsForScale(_hx) {
-  return 1 / (1 << 24);
+  return 1e-6;
 }
 
 function viewFromAim(aim, origin, digits) {
@@ -154,13 +154,13 @@ export function prepareView(aim, maxIters, opts = {}) {
   const cAbs = opts.blaCAbs != null ? opts.blaCAbs : viewCAbs(view);
   const blaEps = opts.blaEps != null ? opts.blaEps : blaEpsForScale(view.hx);
 
-  // BLA is opt-in (PT default). Default minLevel = 3.
+  // BLA is opt-in (PT default). minLevel=2 packs ≥4-step skips (between 1 and 3).
   const useBla = opts.useBla === true && maxIters >= 4096;
   const bla = useBla
     ? buildBLA(ref, {
         eps: blaEps,
         cAbs,
-        minLevel: opts.blaMinLevel != null ? opts.blaMinLevel : 3,
+        minLevel: opts.blaMinLevel != null ? opts.blaMinLevel : 2,
       })
     : null;
   const blaBuffer = bla ? packBLABuffer(bla) : null;

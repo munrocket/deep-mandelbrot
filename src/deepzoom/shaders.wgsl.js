@@ -33,8 +33,8 @@ struct ComputeUniforms {
 @group(0) @binding(3) var<storage, read> bla_raw: array<u32>;
 
 const BLA_HEADER_U32: u32 = 68u; // 4 + 64
-// Cap BLA applications to limit error accumulation on deep views.
-const BLA_MAX_STEPS: u32 = 1024u;
+// Cap BLA applications (between unlimited and strict 1024) for deep high-iter views.
+const BLA_MAX_STEPS: u32 = 8192u;
 
 fn orbit_at(i: u32) -> vec2f {
   let j = min(i, u.orbit_len - 1u);
@@ -190,7 +190,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     let ratio = sigma / s; // 1 at start; shrinks as s grows
     if (!resume_at_z1 && m > 0u && bla_steps < BLA_MAX_STEPS) {
       let Wcur = vec2f(uu, vv);
-      if (length(Wcur) * s < 1.0e-3) {
+      // Early-out above any packed R; ε=1e-6 → R ≪ 1e-2.
+      if (length(Wcur) * s < 1.0e-2) {
         let b = lookup_bla(m, Wcur, s);
         if (b.ok != 0u) {
           let A = vec2f(b.ax, b.ay);
