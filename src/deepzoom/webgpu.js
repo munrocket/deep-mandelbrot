@@ -3,7 +3,8 @@
  */
 import { COMPUTE_SHADER, PRESENT_SHADER } from './shaders.wgsl.js';
 
-const COMPUTE_UNIFORM_SIZE = 48;
+// rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+pixel_scale+pad(16)=64
+const COMPUTE_UNIFORM_SIZE = 64;
 const PRESENT_UNIFORM_SIZE = 16;
 const ENV_URL = 'images/reflection.jpg';
 const WORKGROUP = 8;
@@ -253,6 +254,7 @@ export async function createRenderer(canvas) {
 
   function writeComputeUniforms({
     rotor, center, size, imax, orbitLen, squareRadius, width, height, blaEnabled,
+    pixelScale,
   }) {
     const f32 = computeUniformF32;
     const u32 = computeUniformU32;
@@ -268,6 +270,10 @@ export async function createRenderer(canvas) {
     u32[9] = width >>> 0;
     u32[10] = height >>> 0;
     u32[11] = blaEnabled ? 1 : 0;
+    f32[12] = pixelScale != null ? pixelScale : 1;
+    f32[13] = 0;
+    f32[14] = 0;
+    f32[15] = 0;
     device.queue.writeBuffer(computeUniformBuffer, 0, computeUniformBytes);
   }
 
@@ -323,6 +329,7 @@ export async function createRenderer(canvas) {
    *   squareRadius?: number,
    *   orbit: Float32Array,
    *   blaBuffer?: Float32Array|null,
+   *   pixelScale?: number,
    * }} frame
    */
   function recompute(frame) {
@@ -356,17 +363,29 @@ export async function createRenderer(canvas) {
       uploadedBla = bla;
     }
 
+    // Scale deltas into ~O(1) f32 range for deep zooms.
+    const hx = frame.size[0];
+    const hy = frame.size[1];
+    const scale = frame.pixelScale != null
+      ? frame.pixelScale
+      : Math.max(Math.abs(hx), Math.abs(hy), 1e-300);
+    const inv = 1 / scale;
+
     const imax = Math.max(1, frame.imax | 0);
+    const centerS = [frame.center[0] * inv, frame.center[1] * inv];
+    const sizeS = [hx * inv, hy * inv];
+    const squareRadius = frame.squareRadius != null ? frame.squareRadius : 65536;
     writeComputeUniforms({
       rotor: frame.rotor,
-      center: frame.center,
-      size: frame.size,
+      center: centerS,
+      size: sizeS,
       imax,
       orbitLen: M,
-      squareRadius: frame.squareRadius != null ? frame.squareRadius : 65536,
+      squareRadius,
       width,
       height,
       blaEnabled,
+      pixelScale: scale,
     });
 
     const encoder = device.createCommandEncoder();

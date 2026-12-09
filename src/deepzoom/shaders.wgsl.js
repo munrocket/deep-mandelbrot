@@ -1,6 +1,10 @@
 /**
  * WGSL: Mandelbrot deep zoom via perturbation theory + BLA skips.
  *
+ * Deltas use a running scale s: W = s·w, c = σ·ĉ.
+ * Renormalize when |w| grows so deep zooms can escape before f32 overflow.
+ * BLA A,B are scale-invariant; radius uses |W| = s|w|.
+ *
  * Compute writes rgba32float G-buffer: (t, N.x, N.y, mask).
  * Present samples that buffer and colors with t+time (+ HDRI in lolipop).
  */
@@ -8,14 +12,18 @@
 export const COMPUTE_SHADER = /* wgsl */ `
 struct ComputeUniforms {
   rotor: vec2f,
-  center: vec2f,
-  size: vec2f,
+  center: vec2f,       // offset / σ
+  size: vec2f,         // (hx,hy) / σ
   imax: u32,
   orbit_len: u32,
   square_radius: f32,
   width: u32,
   height: u32,
   bla_enabled: u32,
+  pixel_scale: f32,    // σ — complex-plane units per scaled unit
+  _pad0: f32,
+  _pad1: f32,
+  _pad2: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: ComputeUniforms;
@@ -25,6 +33,8 @@ struct ComputeUniforms {
 @group(0) @binding(3) var<storage, read> bla_raw: array<u32>;
 
 const BLA_HEADER_U32: u32 = 68u; // 4 + 64
+// Cap BLA applications to limit error accumulation on deep views.
+const BLA_MAX_STEPS: u32 = 1024u;
 
 fn orbit_at(i: u32) -> vec2f {
   let j = min(i, u.orbit_len - 1u);
@@ -48,7 +58,13 @@ struct BlaHit {
   ok: u32,
 };
 
-fn lookup_bla(m: u32, z2: f32) -> BlaHit {
+// |s · w| < R without forming s² (underflows for tiny s).
+fn bla_radius_ok(w_hat: vec2f, r2: f32, s: f32) -> bool {
+  let R = sqrt(max(r2, 0.0));
+  return length(w_hat) * s < R;
+}
+
+fn lookup_bla(m: u32, w_hat: vec2f, s: f32) -> BlaHit {
   var hit: BlaHit;
   hit.ok = 0u;
   hit.l = 0u;
@@ -75,7 +91,7 @@ fn lookup_bla(m: u32, z2: f32) -> BlaHit {
     let base = BLA_HEADER_U32 + (off + idx) * 8u;
     let r2 = bla_f32(base + 4u);
     let l = bla_raw[base + 5u]; // packed as raw u32
-    if (l > 0u && z2 < r2) {
+    if (l > 0u && bla_radius_ok(w_hat, r2, s)) {
       hit.ax = bla_f32(base);
       hit.ay = bla_f32(base + 1u);
       hit.bx = bla_f32(base + 2u);
@@ -95,7 +111,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
 
+  let sigma = max(u.pixel_scale, 1e-45);
+
   // Match previous fullscreen-triangle mapping: row 0 → clip y ≈ +1
+  // center/size are already /σ, so pixel_delta is ĉ = c/σ.
   let ax = 2.0 * (f32(gid.x) + 0.5) / f32(u.width) - 1.0;
   let ay = 1.0 - 2.0 * (f32(gid.y) + 0.5) / f32(u.height);
   let zmap = u.size * vec2f(ax, ay);
@@ -104,7 +123,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     dot(zmap, u.rotor),
   );
 
-  // W = (uu,vv) perturbation delta
+  // Running scale: W = s · w, c = σ · pixel_delta.
+  // Renormalize when |w| grows so |W| can reach bailout before f32 overflow.
+  var s = sigma;
   var uu = pixel_delta.x;
   var vv = pixel_delta.y;
   var zz = 0.0;
@@ -112,9 +133,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   var m = 0u;
   let steps = u.imax;
   var ops = 0u;
-
-  // Escape sample for coloring / cheap exterior normal (no per-step dZ/dc).
+  var bla_steps = 0u;
   var z_esc = vec2f(0.0, 0.0);
+  let esc_r = sqrt(max(u.square_radius, 16.0));
 
   loop {
     if (n >= f32(steps) || ops >= steps) {
@@ -122,19 +143,41 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     }
     ops = ops + 1u;
 
+    // Keep |w| moderate so s can grow into the escape-representable range.
+    var wl = length(vec2f(uu, vv));
+    if (wl > 1e6) {
+      let inv = 1e-6;
+      uu = uu * inv;
+      vv = vv * inv;
+      s = s / inv; // s *= 1e6
+      wl = wl * inv;
+    }
+
     var Z = orbit_at(m);
     let W = vec2f(uu, vv);
+    let Wabs = wl * s; // |W| = s|w|
 
-    let z_full = Z + W;
+    // Prefer |Z+W|² when representable (needed for smooth iter). Only fall back
+    // to |W| when s·w overflows — never a constant zz (that bands the palette).
+    let z_full = Z + s * W;
     zz = dot(z_full, z_full);
-    let w2 = dot(W, W);
     z_esc = z_full;
+    if (wl > 1e30 || (Wabs > esc_r && (!(zz == zz) || zz > 1e30))) {
+      zz = Wabs * Wabs;
+      z_esc = W;
+      break;
+    }
 
+    // |Z+W|² < |W|²  ⟺  |Z|² + 2 s Re(conj(Z)w) < 0
     var resume_at_z1 = false;
-    if (zz < w2 || m + 1u >= u.orbit_len) {
-      // Rebase: W ← Z+W
-      uu = z_full.x;
-      vv = z_full.y;
+    if (dot(Z, Z) + 2.0 * s * dot(Z, W) < 0.0 || m + 1u >= u.orbit_len) {
+      // W ← z_full. Pick s so w = W/s stays O(1); never force /σ when |z_full| ≫ σ
+      // (orbit-end rebase is O(1) and would overflow ŵ = z_full/σ at deep zoom).
+      let zl = length(z_full);
+      s = max(zl, sigma);
+      let inv_s = 1.0 / s;
+      uu = z_full.x * inv_s;
+      vv = z_full.y * inv_s;
       Z = vec2f(0.0);
       resume_at_z1 = true;
     }
@@ -143,33 +186,44 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
       break;
     }
 
-    // Try BLA skip (not across a rebase). With ε=1e-5, r2 can reach ~1e-6+;
-    // early-out only when |z| is clearly too large for any entry.
-    if (!resume_at_z1 && m > 0u) {
-      let z2_cur = uu * uu + vv * vv;
-      if (z2_cur < 1.0e-2) {
-        let b = lookup_bla(m, z2_cur);
+    // BLA: W ← A W + B c  ⇒  w ← A w + B (σ/s) ĉ. Radius |W|=s|w| < R.
+    let ratio = sigma / s; // 1 at start; shrinks as s grows
+    if (!resume_at_z1 && m > 0u && bla_steps < BLA_MAX_STEPS) {
+      let Wcur = vec2f(uu, vv);
+      if (length(Wcur) * s < 1.0e-3) {
+        let b = lookup_bla(m, Wcur, s);
         if (b.ok != 0u) {
           let A = vec2f(b.ax, b.ay);
           let B = vec2f(b.bx, b.by);
-          let Wcur = vec2f(uu, vv);
-          // z ← A z + B c
-          let nz = cmul(A, Wcur) + cmul(B, pixel_delta);
-          uu = nz.x;
-          vv = nz.y;
-          n += f32(b.l);
-          m += b.l;
-          continue;
+          let c_term = ratio * pixel_delta;
+          let nz = cmul(A, Wcur) + cmul(B, c_term);
+          // Reject Inf/NaN skips (f32 A/B blow up on long merges).
+          if (nz.x == nz.x && nz.y == nz.y && abs(nz.x) < 1e30 && abs(nz.y) < 1e30) {
+            uu = nz.x;
+            vv = nz.y;
+            n += f32(b.l);
+            m += b.l;
+            bla_steps = bla_steps + 1u;
+            continue;
+          }
         }
       }
     }
 
-    // W ← W² + 2 Z W + δc
+    // w ← 2 Z w + s w² + (σ/s) ĉ
     let Wcur = vec2f(uu, vv);
     let zw = cmul(Z, Wcur);
     let ww = cmul(Wcur, Wcur);
-    uu = ww.x + 2.0 * zw.x + pixel_delta.x;
-    vv = ww.y + 2.0 * zw.y + pixel_delta.y;
+    let c_term = ratio * pixel_delta;
+    let nuu = s * ww.x + 2.0 * zw.x + c_term.x;
+    let nvv = s * ww.y + 2.0 * zw.y + c_term.y;
+    if (nuu != nuu || nvv != nvv) {
+      zz = max(Wabs * Wabs, u.square_radius * 4.0);
+      z_esc = Wcur;
+      break;
+    }
+    uu = nuu;
+    vv = nvv;
 
     n += 1.0;
     if (resume_at_z1) {
@@ -180,6 +234,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   }
 
   let coord = vec2i(i32(gid.x), i32(gid.y));
+  // Deep zoom can leave zz=Inf; that makes log/log → NaN and kills smooth bands.
+  // Cap only overflow — keep real |z|² when finite so the fractional iter stays smooth.
+  zz = min(zz, 1e30);
+  if (zz != zz) {
+    zz = u.square_radius * 4.0;
+  }
   if (n >= f32(steps) - 0.5 && zz <= u.square_radius) {
     textureStore(gbuffer, coord, vec4f(0.0, 0.0, 0.0, 0.0));
     return;

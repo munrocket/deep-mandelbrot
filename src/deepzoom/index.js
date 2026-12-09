@@ -26,10 +26,11 @@ export function preparedCacheKey(origin, maxIters, digits) {
 }
 
 /**
- * BLA validity ε for R = ε|A| − |c|/|A| (fast 55814ad default).
+ * BLA validity ε (2^-24 for float32 mantissa).
+ * Zoom does not scale ε; |c| enters only via the merge radius.
  */
 export function blaEpsForScale(_hx) {
-  return 1e-5;
+  return 1 / (1 << 24);
 }
 
 function viewFromAim(aim, origin, digits) {
@@ -95,7 +96,10 @@ export function prepareView(aim, maxIters, opts = {}) {
   if (viewEarly && cAbsEarly != null) {
     const baked = cache.entry.blaCAbs ?? 0;
     const cAbsOk = !(cAbsEarly > baked * 1.25);
-    if (cAbsOk) {
+    const wantBla = opts.useBla === true && maxIters >= 4096;
+    const cachedBla = !!(cache.entry.blaBuffer && cache.entry.bla);
+    // Honor PT↔BLA toggles even on orbit cache hits.
+    if (cAbsOk && wantBla === cachedBla) {
       return {
         ...cache.entry,
         view: viewEarly,
@@ -107,7 +111,21 @@ export function prepareView(aim, maxIters, opts = {}) {
         blaMs: 0,
       };
     }
-    // Same origin/orbit, but rebuild BLA with a larger cAbs below.
+    if (cAbsOk && !wantBla && cachedBla) {
+      return {
+        ...cache.entry,
+        bla: null,
+        blaBuffer: null,
+        view: viewEarly,
+        digits,
+        maxIters,
+        search: searchInfo,
+        cacheHit: true,
+        refMs: 0,
+        blaMs: 0,
+      };
+    }
+    // Same origin/orbit, but rebuild BLA with a larger cAbs / first-time BLA below.
   }
 
   const t0 = performance.now();
@@ -136,13 +154,13 @@ export function prepareView(aim, maxIters, opts = {}) {
   const cAbs = opts.blaCAbs != null ? opts.blaCAbs : viewCAbs(view);
   const blaEps = opts.blaEps != null ? opts.blaEps : blaEpsForScale(view.hx);
 
-  // BLA is opt-in (PT default). Cull level 0 only; keep level ≥1 for post-rebase.
+  // BLA is opt-in (PT default). Default minLevel = 3.
   const useBla = opts.useBla === true && maxIters >= 4096;
   const bla = useBla
     ? buildBLA(ref, {
         eps: blaEps,
         cAbs,
-        minLevel: opts.blaMinLevel != null ? opts.blaMinLevel : 1,
+        minLevel: opts.blaMinLevel != null ? opts.blaMinLevel : 3,
       })
     : null;
   const blaBuffer = bla ? packBLABuffer(bla) : null;

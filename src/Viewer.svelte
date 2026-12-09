@@ -9,7 +9,7 @@
 
   const MAX_ITERS = 10000000;
   /** Auto-switch PT → BLA when iteration budget exceeds this. */
-  const AUTO_BLA_ITERS = 80000;
+  const AUTO_BLA_ITERS = 60000;
   const MIN_DIGITS = 2; // allow very low precision for testing
   const MAX_DIGITS = 256;
   const DEFAULT_AIM = () => ({
@@ -42,7 +42,7 @@
   coloring = aim.coloring || coloring || 'smooth';
   const loadedIters = loadedAim && loadedAim.iters != null ? loadedAim.iters : null;
   if (loadedIters != null) showIters = loadedIters;
-  // URL with iters > 80k (or mode=bla) uses the same auto-BLA rule as zoom/bump.
+  // URL with iters > 60k (or mode=bla) uses the same auto-BLA rule as zoom/bump.
   showMode = (loadedAim && loadedAim.mode === 'BLA')
       || (loadedIters != null && loadedIters > AUTO_BLA_ITERS)
     ? 'BLA'
@@ -254,7 +254,7 @@
       const { width, height } = renderer.configureDisplay();
       const ratio = width / Math.max(1, height);
       const dig = currentDigits();
-      // URL `s` is horizontal half-width (hx). Always derive hy from it —
+      // URL `scale` is horizontal half-width (hx). Always derive hy from it —
       // never rewrite hx from hy, or reloads multiply scale by aspect.
       aim.hy = div(aim.hx, bd(ratio), rounding(dig));
 
@@ -270,7 +270,7 @@
       }
       if (itersOverride != null) imax = Math.max(imax, itersOverride);
       imax = Math.min(MAX_ITERS, imax);
-      // Crossing 80k upward (zoom auto-iters / first load) → BLA; manual PT/BLA still wins after.
+      // Crossing 60k upward (zoom auto-iters / first load) → BLA; manual PT/BLA still wins after.
       if (itersBefore <= AUTO_BLA_ITERS && imax > AUTO_BLA_ITERS && showMode !== 'BLA') {
         showMode = 'BLA';
         preparedCache.key = null;
@@ -524,7 +524,7 @@
       } else {
         itersOverride = Math.max(2048, Math.floor(base / 1.5));
       }
-      // Crossing 80k upward via +/- → BLA; decreasing iters does not force PT.
+      // Crossing 60k upward via +/- → BLA; decreasing iters does not force PT.
       if (base <= AUTO_BLA_ITERS && itersOverride > AUTO_BLA_ITERS && showMode !== 'BLA') {
         showMode = 'BLA';
         preparedCache.key = null;

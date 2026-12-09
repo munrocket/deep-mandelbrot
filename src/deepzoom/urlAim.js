@@ -1,8 +1,8 @@
 /**
  * Persist view aim + coloring + iters + mode in the URL hash:
- *   #x=…&y=…&s=…&phi=…&c=lolipop&iters=…&mode=bla
- * s is half-width scale. Aspect (hy) is fixed on draw.
- * Default view (-0.75, 0, s=3, smooth, PT, no iters override) → empty hash.
+ *   #x=…&y=…&scale=…&phi=…&c=lolipop&iters=…&mode=bla
+ * scale is half-width. Aspect (hy) is fixed on draw.
+ * Default view (-0.75, 0, scale=3, smooth, PT, no iters override) → empty hash.
  */
 import { bd, BD0, add, rounding, digitsForScale } from './bd.js';
 
@@ -74,7 +74,7 @@ export function serializeAim(aim, { coloring = DEFAULT_COLORING, digits, iters =
   const p = new URLSearchParams();
   p.set('x', xs);
   p.set('y', ys);
-  p.set('s', ss);
+  p.set('scale', ss);
   if (phi !== 0) p.set('phi', formatScalePhi(phi));
   if (c !== DEFAULT_COLORING) p.set('c', c);
   if (i != null) p.set('iters', String(i));
@@ -94,7 +94,7 @@ export function parseAim(hash) {
   }
   const xs = p.get('x');
   const ys = p.get('y');
-  const ss = p.get('s');
+  const ss = p.get('scale');
   if (xs == null || ys == null || ss == null) return null;
   try {
     const hx = bd(ss);

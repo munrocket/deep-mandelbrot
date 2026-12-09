@@ -3,21 +3,23 @@
  *
  *   z_{n+l} ≈ A z_n + B c   when |z|^2 < r2
  *
- * Single step (fast 55814ad policy + |c| hardening):
- *   A = 2 Z,  B = 1,  R = max(0, ε|A| − |c|/|A|)
+ * Mandelbrot single step (degree 2: sqr then add):
+ *   A = 2 Z,  B = 1,  R = ε |A|   (= 2 ε |Z|)
  * Merge (y ∘ x):
  *   A_z = A_y A_x,  B_z = A_y B_x + B_y
- *   R_z = max(0, min(R_x, (R_y - |B_x||c|)/|A_x|))
+ *   R_z = max(0, min(R_x, (R_y - |B_x| |c|) / |A_x|))
  *
- * Orbit layout is Z_1..Z_M at indices 0..M-1 (no Z_0).
- * Levels below minLevel are merged through then dropped from the GPU pack.
- * Default ε = 1e-5 (same as the fast bla commit).
+ * Orbit layout is Z_1..Z_M at indices 0..M-1 (no Z_0), so alignment is
+ * m ≡ 0 (mod 2^level).
+ *
+ * Levels below minLevel (default 3) are merged through then dropped from the
+ * GPU pack. Default ε = 2^-24 (float32 mantissa).
  */
 
 /** @typedef {{ Ax: number, Ay: number, Bx: number, By: number, r2: number, l: number }} BlaEntry */
 
 export function buildBLA(ref, opts = {}) {
-  const eps = opts.eps ?? 1e-5;
+  const eps = opts.eps ?? (1 / (1 << 24));
   const cAbs = opts.cAbs ?? 0;
   const M = ref.M;
   if (M < 1) {
@@ -27,7 +29,7 @@ export function buildBLA(ref, opts = {}) {
     };
   }
 
-  // F3: L = ilog2(M - 1) + 1 with data.M = Z.size()-1 ≈ our M
+  // L = ilog2(M - 1) + 1
   const L = ilog2(Math.max(M - 1, 1)) + 1;
   const minLevel = Math.max(0, Math.min(opts.minLevel ?? 0, L));
 
@@ -59,13 +61,16 @@ export function buildBLA(ref, opts = {}) {
   let cR = new Float64Array(M);
   let cL = new Uint32Array(M);
 
-  // Level 0: A = 2Z, B = 1, R = max(0, ε|A| − |c|/|A|).
+  // Level 0: A = 2Z, B = 1, R = ε|A| (|c| only enters merges).
+  // Quantize Z to f32 so A matches the GPU orbit texture.
   // Keep l=1 even when R=0 so merges still compose A/B (lookup ignores r2=0).
   const Zx = ref.Zx;
   const Zy = ref.Zy;
   for (let i = 0; i < M; i++) {
-    const ax = 2 * Zx[i];
-    const ay = 2 * Zy[i];
+    const zx = Math.fround(Zx[i]);
+    const zy = Math.fround(Zy[i]);
+    const ax = 2 * zx;
+    const ay = 2 * zy;
     const a2 = ax * ax + ay * ay;
     // Near-critical Z≈0 → invalid.
     if (!(a2 > 1e-60)) continue;
@@ -74,7 +79,7 @@ export function buildBLA(ref, opts = {}) {
     pAy[i] = ay;
     pBx[i] = 1;
     pBy[i] = 0;
-    pR[i] = Math.max(0, eps * Aabs - cAbs / Aabs);
+    pR[i] = eps * Aabs;
     pL[i] = 1;
   }
 
@@ -94,7 +99,7 @@ export function buildBLA(ref, opts = {}) {
       if (!lx) continue;
 
       const my = mx + 1;
-      // F3: (srcy << (level-1)) + 1 < M
+      // Pair with next entry when (my << (level-1)) + 1 < M
       if (my < w && pL[my] && (my << shift) + 1 < M) {
         const xAx = pAx[mx], xAy = pAy[mx], xBx = pBx[mx], xBy = pBy[mx], Rx = pR[mx];
         const yAx = pAx[my], yAy = pAy[my], yBx = pBx[my], yBy = pBy[my], Ry = pR[my];
@@ -104,6 +109,10 @@ export function buildBLA(ref, opts = {}) {
         const Ay = yAx * xAy + yAy * xAx;
         const Bx = yAx * xBx - yAy * xBy + yBx;
         const By = yAx * xBy + yAy * xBx + yBy;
+        if (!Number.isFinite(Ax) || !Number.isFinite(Ay)
+          || !Number.isFinite(Bx) || !Number.isFinite(By)) {
+          continue;
+        }
 
         // R_z = min(R_x, max(0, (R_y - |B_x| |c|) / |A_x|))
         const xA = Math.sqrt(xAx * xAx + xAy * xAy);
@@ -154,12 +163,22 @@ function packLevel(entries, entriesU32, baseIdx, Ax, Ay, Bx, By, R, Lskip, width
   for (let i = 0; i < width; i++) {
     const l = Lskip[i];
     if (!l) continue;
-    const o = (baseIdx + i) * 8;
+    const ax = Ax[i];
+    const ay = Ay[i];
+    const bx = Bx[i];
+    const by = By[i];
     const r = R[i];
-    entries[o] = Ax[i];
-    entries[o + 1] = Ay[i];
-    entries[o + 2] = Bx[i];
-    entries[o + 3] = By[i];
+    // f32 pack: drop overflows / NaNs (long merges at deep zoom).
+    if (!Number.isFinite(ax) || !Number.isFinite(ay)
+      || !Number.isFinite(bx) || !Number.isFinite(by)
+      || !Number.isFinite(r)) {
+      continue;
+    }
+    const o = (baseIdx + i) * 8;
+    entries[o] = ax;
+    entries[o + 1] = ay;
+    entries[o + 2] = bx;
+    entries[o + 3] = by;
     entries[o + 4] = r * r;
     entriesU32[o + 5] = l;
   }
@@ -235,7 +254,6 @@ function ctz32(n) {
 
 /**
  * Longest valid BLA starting at orbit index m with |z|^2 = z2.
- * Equivalent to F3 blasR2::lookup with m_classic = m + 1.
  */
 export function lookupBLA(bla, m, z2) {
   if (!bla || m <= 0 || m >= bla.M) return null;
