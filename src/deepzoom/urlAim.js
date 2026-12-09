@@ -1,18 +1,24 @@
 /**
- * Persist view aim + coloring + iters in the URL hash:
- *   #x=…&y=…&s=…&phi=…&c=lolipop&iters=…
+ * Persist view aim + coloring + iters + mode in the URL hash:
+ *   #x=…&y=…&s=…&phi=…&c=lolipop&iters=…&mode=bla
  * s is half-width scale. Aspect (hy) is fixed on draw.
- * Default view (-0.75, 0, s=3, smooth, no iters override) → empty hash.
+ * Default view (-0.75, 0, s=3, smooth, PT, no iters override) → empty hash.
  */
 import { bd, BD0, add, rounding, digitsForScale } from './bd.js';
 
 const DEFAULT_COLORING = 'smooth';
+const DEFAULT_MODE = 'PT';
 const DEFAULT_X = '-0.75';
 const DEFAULT_Y = '0';
 const DEFAULT_S = '3';
 
 function normalizeColoring(v) {
   return v === 'lolipop' ? 'lolipop' : DEFAULT_COLORING;
+}
+
+function normalizeMode(v) {
+  const s = String(v || '').toUpperCase();
+  return s === 'BLA' ? 'BLA' : DEFAULT_MODE;
 }
 
 /** x/y at the active significant-digit budget. */
@@ -40,16 +46,17 @@ function parseIters(raw) {
 
 /**
  * @param aim
- * @param {{ coloring?: string, digits?: number, iters?: number|null }} [opts]
+ * @param {{ coloring?: string, digits?: number, iters?: number|null, mode?: string }} [opts]
  * @returns {string} query without `#`; empty string for the default home view
  */
-export function serializeAim(aim, { coloring = DEFAULT_COLORING, digits, iters = null } = {}) {
+export function serializeAim(aim, { coloring = DEFAULT_COLORING, digits, iters = null, mode = DEFAULT_MODE } = {}) {
   const dig = Math.max(2, digits != null ? (digits | 0) : digitsForScale(aim.hx));
   const xs = formatXY(aim.x, dig);
   const ys = formatXY(aim.y, dig);
   const ss = formatScalePhi(aim.hx);
   const phi = Number(aim.phi) || 0;
   const c = normalizeColoring(coloring);
+  const m = normalizeMode(mode);
   const i = iters != null && Number.isFinite(iters) ? Math.floor(iters) : null;
 
   // Home view with default/absent iters → no hash.
@@ -59,6 +66,7 @@ export function serializeAim(aim, { coloring = DEFAULT_COLORING, digits, iters =
     && ss === DEFAULT_S
     && phi === 0
     && c === DEFAULT_COLORING
+    && m === DEFAULT_MODE
     && (i == null || i === 2048);
 
   if (isDefaultHome) return '';
@@ -70,10 +78,11 @@ export function serializeAim(aim, { coloring = DEFAULT_COLORING, digits, iters =
   if (phi !== 0) p.set('phi', formatScalePhi(phi));
   if (c !== DEFAULT_COLORING) p.set('c', c);
   if (i != null) p.set('iters', String(i));
+  if (m !== DEFAULT_MODE) p.set('mode', 'bla');
   return p.toString();
 }
 
-/** @returns {null | { x, y, hx, hy, phi: number, coloring: string, iters: number|null }} */
+/** @returns {null | { x, y, hx, hy, phi: number, coloring: string, iters: number|null, mode: string }} */
 export function parseAim(hash) {
   const raw = String(hash || '').replace(/^#/, '');
   if (!raw) return null;
@@ -99,6 +108,7 @@ export function parseAim(hash) {
       phi,
       coloring: normalizeColoring(p.get('c')),
       iters: parseIters(p.get('iters')),
+      mode: normalizeMode(p.get('mode')),
     };
   } catch {
     return null;

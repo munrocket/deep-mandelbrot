@@ -28,6 +28,7 @@
   export let onBumpIters = (_dir) => {};
   export let onBumpDigits = (_dir) => {};
   export let onColoringChange = () => {};
+  export let onModeChange = () => {};
 
   let gpuCanvas;
   let controlCanvas;
@@ -39,6 +40,11 @@
   coloring = aim.coloring || coloring || 'smooth';
   const loadedIters = loadedAim && loadedAim.iters != null ? loadedAim.iters : null;
   if (loadedIters != null) showIters = loadedIters;
+  // URL with iters > 55k uses the same auto-BLA rule as zoom/bump.
+  showMode = (loadedAim && loadedAim.mode === 'BLA')
+      || (loadedIters != null && loadedIters > 55000)
+    ? 'BLA'
+    : 'PT';
 
   /** x/y at the active digit budget (BigDecimal significant digits). */
   function fmtCenter(v, digits = showDigits) {
@@ -220,6 +226,7 @@
         digits: dig,
         origin,
         cache: preparedCache,
+        useBla: showMode === 'BLA',
       });
     }
 
@@ -254,12 +261,19 @@
 
       // CPU: search + orbit + BLA pack. GPU: upload + compute + wait.
       const tCpu0 = performance.now();
+      const itersBefore = prevIters;
       let imax = prevIters;
       if (!sameView) {
         imax = autoIterations(aim, prevIters, { maxIters: MAX_ITERS, minIters: 2048, grid: 8 });
       }
       if (itersOverride != null) imax = Math.max(imax, itersOverride);
       imax = Math.min(MAX_ITERS, imax);
+      // Crossing 55k upward (zoom auto-iters) → BLA once; manual PT/BLA still wins after.
+      if (itersBefore <= 55000 && imax > 55000 && showMode !== 'BLA') {
+        showMode = 'BLA';
+        preparedCache.key = null;
+        preparedCache.entry = null;
+      }
       prevIters = imax;
       showIters = imax;
       showDigits = dig;
@@ -290,13 +304,12 @@
       persistUrl();
     }
 
-    function presentLoop(_now) {
+    function presentLoop(now) {
       if (dead) return;
       presentRaf = requestAnimationFrame(presentLoop);
       if (!renderer) return;
       renderer.present({
-        // time=0 keeps coloring stable for visual comparison / verification
-        time: 0,
+        time: now * 0.001,
         colorMode: coloring === 'lolipop' ? 1 : 0,
       });
     }
@@ -438,6 +451,7 @@
         coloring,
         digits: currentDigits(),
         iters: prevIters,
+        mode: showMode,
       });
       writingUrl = false;
     };
@@ -445,6 +459,7 @@
     onReset = () => {
       aim = DEFAULT_AIM();
       coloring = 'smooth';
+      showMode = 'PT';
       prevIters = 2048;
       itersOverride = null;
       digitBoost = 0;
@@ -464,6 +479,7 @@
         if (!location.hash || location.hash === '#') {
           aim = DEFAULT_AIM();
           coloring = 'smooth';
+          showMode = 'PT';
           prevIters = 2048;
           itersOverride = null;
           showIters = 2048;
@@ -485,6 +501,9 @@
       } else {
         itersOverride = null;
       }
+      showMode = next.mode === 'BLA' || (next.iters != null && next.iters > 55000)
+        ? 'BLA'
+        : 'PT';
       prevPhi = null;
       cachedOrigin = null;
       cachedAimKey = null;
@@ -502,6 +521,12 @@
         itersOverride = Math.min(MAX_ITERS, Math.max(base + 2000, Math.ceil(base * 1.5)));
       } else {
         itersOverride = Math.max(2048, Math.floor(base / 1.5));
+      }
+      // Crossing 55k upward via +/- only; decreasing iters does not force PT.
+      if (base <= 55000 && itersOverride > 55000 && showMode !== 'BLA') {
+        showMode = 'BLA';
+        preparedCache.key = null;
+        preparedCache.entry = null;
       }
       prevIters = itersOverride;
       showIters = itersOverride;
@@ -522,6 +547,13 @@
 
     onColoringChange = () => {
       persistUrl();
+    };
+
+    onModeChange = () => {
+      preparedCache.key = null;
+      preparedCache.entry = null;
+      persistUrl();
+      scheduleDraw();
     };
 
     control.addEventListener('mousedown', onMouseDown);

@@ -24,6 +24,13 @@ export function preparedCacheKey(origin, maxIters, digits) {
   return `${toNumber(bd(origin.x))}|${toNumber(bd(origin.y))}|${maxIters | 0}|${digits | 0}`;
 }
 
+/**
+ * BLA validity ε for R = ε|A| − |c|/|A| (fast 55814ad default).
+ */
+export function blaEpsForScale(_hx) {
+  return 1e-5;
+}
+
 function viewFromAim(aim, origin, digits) {
   const r = rounding(digits);
   return {
@@ -34,12 +41,17 @@ function viewFromAim(aim, origin, digits) {
   };
 }
 
+function viewCAbs(view) {
+  return Math.hypot(view.offsetX, view.offsetY) + Math.hypot(view.hx, view.hy);
+}
+
 /**
  * Prepare everything needed to draw a deep-zoom view.
  * Main reference defaults to view center (not peak-blob search).
  *
  * Pass `opts.cache` (object with `.entry` / `.key`) to reuse orbit+BLA when
- * origin+imax+digits match; only view offsets are refreshed.
+ * origin+imax+digits match; only view offsets are refreshed. BLA is rebuilt
+ * if view |c| grows beyond the cAbs used to build the cached table.
  *
  * @param {{ x, y, hx, hy }} aim
  * @param {number} maxIters  reference + GPU iteration budget
@@ -72,43 +84,64 @@ export function prepareView(aim, maxIters, opts = {}) {
 
   const key = preparedCacheKey(origin, maxIters, digits);
   const cache = opts.cache || null;
-  if (cache && cache.key === key && cache.entry) {
-    const view = viewFromAim(aim, cache.entry.origin, digits);
-    return {
-      ...cache.entry,
-      view,
-      digits,
-      maxIters,
-      search: searchInfo,
-      cacheHit: true,
-      refMs: 0,
-      blaMs: 0,
-    };
+  const viewEarly = (cache && cache.key === key && cache.entry)
+    ? viewFromAim(aim, cache.entry.origin, digits)
+    : null;
+  const cAbsEarly = viewEarly
+    ? (opts.blaCAbs != null ? opts.blaCAbs : viewCAbs(viewEarly))
+    : null;
+  // Reuse orbit+BLA only when |c| bound has not grown past the baked cAbs.
+  if (viewEarly && cAbsEarly != null) {
+    const baked = cache.entry.blaCAbs ?? 0;
+    const cAbsOk = !(cAbsEarly > baked * 1.25);
+    if (cAbsOk) {
+      return {
+        ...cache.entry,
+        view: viewEarly,
+        digits,
+        maxIters,
+        search: searchInfo,
+        cacheHit: true,
+        refMs: 0,
+        blaMs: 0,
+      };
+    }
+    // Same origin/orbit, but rebuild BLA with a larger cAbs below.
   }
 
   const t0 = performance.now();
-  const ref = computeReference(origin.x, origin.y, maxIters, {
-    digits,
-    scale,
-    escapeR2: opts.escapeR2,
-    // GPU recomputes dZ/dc; skip BD derivatives unless explicitly requested.
-    derivatives: opts.derivatives === true,
-  });
-  const orbit = packOrbitTexture(ref);
+  let ref;
+  let orbit;
+  let refMs;
+  if (cache && cache.key === key && cache.entry && cache.entry.ref) {
+    // Orbit still valid; only BLA radii need a tighter |c| bound.
+    ref = cache.entry.ref;
+    orbit = cache.entry.orbit;
+    refMs = 0;
+  } else {
+    ref = computeReference(origin.x, origin.y, maxIters, {
+      digits,
+      scale,
+      escapeR2: opts.escapeR2,
+      // GPU recomputes dZ/dc; skip BD derivatives unless explicitly requested.
+      derivatives: opts.derivatives === true,
+    });
+    orbit = packOrbitTexture(ref);
+    refMs = performance.now() - t0;
+  }
   const t1 = performance.now();
 
-  const view = viewFromAim(aim, origin, digits);
-  const cAbs = opts.blaCAbs != null
-    ? opts.blaCAbs
-    : Math.hypot(view.offsetX, view.offsetY) + Math.hypot(view.hx, view.hy);
+  const view = viewEarly || viewFromAim(aim, origin, digits);
+  const cAbs = opts.blaCAbs != null ? opts.blaCAbs : viewCAbs(view);
+  const blaEps = opts.blaEps != null ? opts.blaEps : blaEpsForScale(view.hx);
 
-  // BLA on by default; minLevel 0 so 1-/2-step skips can fire after rebase.
-  const useBla = opts.useBla !== false;
+  // BLA is opt-in (PT default). Cull level 0 only; keep level ≥1 for post-rebase.
+  const useBla = opts.useBla === true && maxIters >= 4096;
   const bla = useBla
     ? buildBLA(ref, {
-        eps: opts.blaEps != null ? opts.blaEps : 1e-5,
+        eps: blaEps,
         cAbs,
-        minLevel: opts.blaMinLevel != null ? opts.blaMinLevel : 0,
+        minLevel: opts.blaMinLevel != null ? opts.blaMinLevel : 1,
       })
     : null;
   const blaBuffer = bla ? packBLABuffer(bla) : null;
@@ -120,12 +153,14 @@ export function prepareView(aim, maxIters, opts = {}) {
     bla,
     orbit,
     blaBuffer,
+    blaCAbs: cAbs,
+    blaEps,
     view,
     digits,
     maxIters,
     search: searchInfo,
     cacheHit: false,
-    refMs: t1 - t0,
+    refMs,
     blaMs: t2 - t1,
   };
 

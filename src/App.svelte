@@ -13,6 +13,7 @@
 	let onBumpIters = (_dir) => {};
 	let onBumpDigits = (_dir) => {};
 	let onColoringChange = () => {};
+	let onModeChange = () => {};
 </script>
 
 <main>
@@ -28,16 +29,18 @@
 		bind:onBumpIters
 		bind:onBumpDigits
 		bind:onColoringChange
+		bind:onModeChange
 	/>
 	<Footer
 		{showIters}
 		{showDigits}
-		{showMode}
+		bind:showMode
 		{showTiming}
 		bind:coloring
 		{onBumpIters}
 		{onBumpDigits}
 		{onColoringChange}
+		{onModeChange}
 	/>
 </main>
 

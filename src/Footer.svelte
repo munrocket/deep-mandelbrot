@@ -7,6 +7,7 @@
   export let onBumpIters = (_dir) => {};
   export let onBumpDigits = (_dir) => {};
   export let onColoringChange = () => {};
+  export let onModeChange = () => {};
 </script>
 
 <!-- Avoid Bulma's .footer (huge padding); keep a flat status bar. -->
@@ -35,6 +36,19 @@
     >
       <option value="smooth">smooth</option>
       <option value="lolipop">lolipop</option>
+    </select>
+  </div>
+
+  <div class="tweak" title="Perturbation only (PT) or with BLA skips">
+    <span class="tweak-label">mode</span>
+    <select
+      class="tweak-select"
+      bind:value={showMode}
+      on:change={() => onModeChange()}
+      aria-label="Algorithm mode"
+    >
+      <option value="PT">PT</option>
+      <option value="BLA">BLA</option>
     </select>
   </div>
 

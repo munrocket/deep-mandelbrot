@@ -51,20 +51,23 @@ export function perturbPixel(ref, c, opts = {}) {
       return { n, zx: Zzx, zy: Zzy, escaped: true };
     }
 
-    // Try BLA skip (not across a rebase)
+    // Try BLA skip (not across a rebase). With ε=1e-5, allow up to z2 < 1e-2.
     let usedBla = false;
     if (bla && m > 0 && !rebased) {
-      const b = lookupBLA(bla, m, zx * zx + zy * zy);
-      if (b) {
-        // z <- A z + B c
-        const nx = b.Ax * zx - b.Ay * zy + b.Bx * c.x - b.By * c.y;
-        const ny = b.Ax * zy + b.Ay * zx + b.Bx * c.y + b.By * c.x;
-        zx = nx;
-        zy = ny;
-        n += b.l;
-        m += b.l;
-        blaSteps++;
-        usedBla = true;
+      const z2bla = zx * zx + zy * zy;
+      if (z2bla < 1e-2) {
+        const b = lookupBLA(bla, m, z2bla);
+        if (b) {
+          // z <- A z + B c
+          const nx = b.Ax * zx - b.Ay * zy + b.Bx * c.x - b.By * c.y;
+          const ny = b.Ax * zy + b.Ay * zx + b.Bx * c.y + b.By * c.x;
+          zx = nx;
+          zy = ny;
+          n += b.l;
+          m += b.l;
+          blaSteps++;
+          usedBla = true;
+        }
       }
     }
 

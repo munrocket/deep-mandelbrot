@@ -62,29 +62,27 @@ fn lookup_bla(m: u32, z2: f32) -> BlaHit {
     return hit;
   }
 
-  var level = i32(L);
+  // m is aligned to 2^k for all k ≤ ctz(m); start there instead of scanning L..0.
+  var level = i32(min(L, countTrailingZeros(m)));
   let min_l = i32(min_level);
   loop {
     if (level < min_l) {
       break;
     }
     let lv = u32(level);
-    // aligned to 2^level
-    if ((m & ((1u << lv) - 1u)) == 0u) {
-      let idx = m >> lv;
-      let off = bla_raw[4u + lv];
-      let base = BLA_HEADER_U32 + (off + idx) * 8u;
-      let r2 = bla_f32(base + 4u);
-      let l = bla_raw[base + 5u]; // packed as raw u32
-      if (l > 0u && z2 < r2) {
-        hit.ax = bla_f32(base);
-        hit.ay = bla_f32(base + 1u);
-        hit.bx = bla_f32(base + 2u);
-        hit.by = bla_f32(base + 3u);
-        hit.l = l;
-        hit.ok = 1u;
-        return hit;
-      }
+    let idx = m >> lv;
+    let off = bla_raw[4u + lv];
+    let base = BLA_HEADER_U32 + (off + idx) * 8u;
+    let r2 = bla_f32(base + 4u);
+    let l = bla_raw[base + 5u]; // packed as raw u32
+    if (l > 0u && z2 < r2) {
+      hit.ax = bla_f32(base);
+      hit.ay = bla_f32(base + 1u);
+      hit.bx = bla_f32(base + 2u);
+      hit.by = bla_f32(base + 3u);
+      hit.l = l;
+      hit.ok = 1u;
+      return hit;
     }
     level = level - 1;
   }
@@ -145,21 +143,24 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
       break;
     }
 
-    // Try BLA skip (not across a rebase)
+    // Try BLA skip (not across a rebase). With ε=1e-5, r2 can reach ~1e-6+;
+    // early-out only when |z| is clearly too large for any entry.
     if (!resume_at_z1 && m > 0u) {
       let z2_cur = uu * uu + vv * vv;
-      let b = lookup_bla(m, z2_cur);
-      if (b.ok != 0u) {
-        let A = vec2f(b.ax, b.ay);
-        let B = vec2f(b.bx, b.by);
-        let Wcur = vec2f(uu, vv);
-        // z ← A z + B c
-        let nz = cmul(A, Wcur) + cmul(B, pixel_delta);
-        uu = nz.x;
-        vv = nz.y;
-        n += f32(b.l);
-        m += b.l;
-        continue;
+      if (z2_cur < 1.0e-2) {
+        let b = lookup_bla(m, z2_cur);
+        if (b.ok != 0u) {
+          let A = vec2f(b.ax, b.ay);
+          let B = vec2f(b.bx, b.by);
+          let Wcur = vec2f(uu, vv);
+          // z ← A z + B c
+          let nz = cmul(A, Wcur) + cmul(B, pixel_delta);
+          uu = nz.x;
+          vv = nz.y;
+          n += f32(b.l);
+          m += b.l;
+          continue;
+        }
       }
     }
 
