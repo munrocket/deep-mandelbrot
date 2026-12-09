@@ -1,6 +1,6 @@
 # DeepMandelbrot
 
-**Deep-zoom Mandelbrot explorer with WebGPU, perturbation theory and BLA acceleration.**
+**Deep-zoom Mandelbrot explorer that goes past WebGPU float exponent limits (~10⁻³⁸) and uses a fast arbitrary-precision library on the CPU for reference orbits.**
 
 [![WebGPU](https://img.shields.io/badge/Rendering-WebGPU-E5A344?style=flat-square)](https://www.w3.org/TR/webgpu/)
 [![WGSL](https://img.shields.io/badge/Shaders-WGSL-8758C7?style=flat-square)](https://www.w3.org/TR/WGSL/)
@@ -12,7 +12,7 @@
 
 ## Features
 
-- **Deep zoom past float64** — BigDecimal reference orbits keep exact centres while the GPU evaluates nearby pixels
+- **Deep zoom past WebGPU float exponent limits (~10⁻³⁸)** — fast arbitrary-precision library on the CPU for reference orbits
 - **WebGPU compute** — WGSL shaders for perturbation rendering (PT) with optional **BLA** skips at high iteration counts
 - **Shareable views** — URL hashes encode centre, scale, iterations, and mode
 - **Interactive controls** — pan/zoom, iteration and digit budgets, smooth / lolipop colouring

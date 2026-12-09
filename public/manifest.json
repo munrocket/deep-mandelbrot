@@ -1,7 +1,7 @@
 {
   "name": "DeepMandelbrot — WebGPU Mandelbrot Deep Zoom",
   "short_name": "Mandelbrot",
-  "description": "Deep-zoom Mandelbrot explorer with WebGPU, perturbation theory and BLA acceleration.",
+  "description": "Deep-zoom Mandelbrot explorer that goes past WebGPU float exponent limits (~10⁻³⁸) and uses a fast arbitrary-precision library on the CPU for reference orbits.",
   "start_url": "/",
   "display": "standalone",
   "icons": [

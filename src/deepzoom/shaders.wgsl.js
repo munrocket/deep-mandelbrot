@@ -5,11 +5,18 @@
  * Renormalize when |w| grows so deep zooms can escape before f32 overflow.
  * BLA A,B are scale-invariant; radius uses |W| = s|w|.
  *
+ * Two compute variants share one body (SCALAR → f32 | f32e):
+ *   COMPUTE_SHADER      — f32 scales (zoom ≥ ~1.18e-38)
+ *   COMPUTE_SHADER_EXT  — f32e mantissa+exp (deeper zoom)
+ *
  * Compute writes rgba32float G-buffer: (t, N.x, N.y, mask).
  * Present samples that buffer and colors with t+time (+ HDRI in lolipop).
  */
 
-export const COMPUTE_SHADER = /* wgsl */ `
+/** FLT_MIN — below this, σ cannot be a normal f32; use COMPUTE_SHADER_EXT. */
+export const EXTENDED_SCALE_THRESHOLD = 1.18e-38;
+
+const COMPUTE_HEAD = /* wgsl */ `
 struct ComputeUniforms {
   rotor: vec2f,
   center: vec2f,       // offset / σ
@@ -20,8 +27,8 @@ struct ComputeUniforms {
   width: u32,
   height: u32,
   bla_enabled: u32,
-  pixel_scale: f32,    // σ — complex-plane units per scaled unit
-  _pad0: f32,
+  pixel_scale: f32,    // σ as f32, or f32e mantissa
+  pixel_scale_exp: i32,// 0 in f32 mode; base-2 exp in f32e mode
   _pad1: f32,
   _pad2: f32,
 };
@@ -58,13 +65,13 @@ struct BlaHit {
   ok: u32,
 };
 
-// |s · w| < R without forming s² (underflows for tiny s).
-fn bla_radius_ok(w_hat: vec2f, r2: f32, s: f32) -> bool {
+// |s · w| < R; s_f is to_f32(s) (0 when σ is sub-f32 → treat as tiny).
+fn bla_radius_ok(w_hat: vec2f, r2: f32, s_f: f32) -> bool {
   let R = sqrt(max(r2, 0.0));
-  return length(w_hat) * s < R;
+  return length(w_hat) * s_f < R;
 }
 
-fn lookup_bla(m: u32, w_hat: vec2f, s: f32) -> BlaHit {
+fn lookup_bla(m: u32, w_hat: vec2f, s_f: f32) -> BlaHit {
   var hit: BlaHit;
   hit.ok = 0u;
   hit.l = 0u;
@@ -91,7 +98,7 @@ fn lookup_bla(m: u32, w_hat: vec2f, s: f32) -> BlaHit {
     let base = BLA_HEADER_U32 + (off + idx) * 8u;
     let r2 = bla_f32(base + 4u);
     let l = bla_raw[base + 5u]; // packed as raw u32
-    if (l > 0u && bla_radius_ok(w_hat, r2, s)) {
+    if (l > 0u && bla_radius_ok(w_hat, r2, s_f)) {
       hit.ax = bla_f32(base);
       hit.ay = bla_f32(base + 1u);
       hit.bx = bla_f32(base + 2u);
@@ -104,14 +111,154 @@ fn lookup_bla(m: u32, w_hat: vec2f, s: f32) -> BlaHit {
   }
   return hit;
 }
+`;
 
+/** f32 scale helpers — same roles as f32e add/sub/mul, identity conversions. */
+const ARITH_F32 = /* wgsl */ `
+fn add(a: f32, b: f32) -> f32 { return a + b; }
+fn sub(a: f32, b: f32) -> f32 { return a - b; }
+fn mul(a: f32, b: f32) -> f32 { return a * b; }
+fn div(a: f32, b: f32) -> f32 { return a / b; }
+fn mul_f(a: f32, b: f32) -> f32 { return a * b; }
+fn from_f32(x: f32) -> f32 { return x; }
+fn to_f32(a: f32) -> f32 { return a; }
+fn smax(a: f32, b: f32) -> f32 { return max(a, b); }
+fn sgt(a: f32, thr: f32) -> bool { return a > thr; }
+
+fn load_sigma() -> f32 {
+  return max(u.pixel_scale, 1e-45);
+}
+`;
+
+/**
+ * f32e: float mantissa + int base-2 exponent (no full integer mantissa).
+ * Public ops mirror f32 helpers: add / sub / mul / div / mul_f.
+ */
+const ARITH_F32E = /* wgsl */ `
+struct f32e {
+  m: f32,
+  e: i32,
+}
+
+fn to_f32e(x: f32) -> f32e {
+  if (x == 0.0) {
+    return f32e(0.0, 0);
+  }
+  let r = frexp(x);
+  return f32e(r.fract, r.exp);
+}
+
+fn to_f32(a: f32e) -> f32 {
+  if (a.m == 0.0) {
+    return 0.0;
+  }
+  if (a.e > 128) {
+    return select(-1e38, 1e38, a.m > 0.0);
+  }
+  if (a.e < -128) {
+    return 0.0;
+  }
+  return ldexp(a.m, a.e);
+}
+
+fn fnorm(a: f32e) -> f32e {
+  if (a.m == 0.0) {
+    return f32e(0.0, 0);
+  }
+  let r = frexp(a.m);
+  return f32e(r.fract, a.e + r.exp);
+}
+
+fn add(a_in: f32e, b_in: f32e) -> f32e {
+  var a = a_in;
+  var b = b_in;
+  if (a.m == 0.0) {
+    return b;
+  }
+  if (b.m == 0.0) {
+    return a;
+  }
+  if (a.e < b.e) {
+    let t = a;
+    a = b;
+    b = t;
+  }
+  let diff = a.e - b.e;
+  if (diff > 24) {
+    return a;
+  }
+  let bm = ldexp(b.m, -diff);
+  return fnorm(f32e(a.m + bm, a.e));
+}
+
+fn sub(a: f32e, b: f32e) -> f32e {
+  return add(a, f32e(-b.m, b.e));
+}
+
+fn mul(a: f32e, b: f32e) -> f32e {
+  return fnorm(f32e(a.m * b.m, a.e + b.e));
+}
+
+fn div(a: f32e, b: f32e) -> f32e {
+  return fnorm(f32e(a.m / b.m, a.e - b.e));
+}
+
+fn mul_f(a: f32e, b: f32) -> f32e {
+  return fnorm(f32e(a.m * b, a.e));
+}
+
+fn from_f32(x: f32) -> f32e {
+  return to_f32e(x);
+}
+
+fn sgt(a: f32e, thr: f32) -> bool {
+  let t = to_f32e(thr);
+  if (a.m == 0.0) {
+    return false;
+  }
+  if (a.e != t.e) {
+    return a.e > t.e;
+  }
+  return a.m > t.m;
+}
+
+// Scales are ≥ 0 — compare exponent then mantissa.
+fn smax(a: f32e, b: f32e) -> f32e {
+  if (a.m == 0.0) {
+    return b;
+  }
+  if (b.m == 0.0) {
+    return a;
+  }
+  if (a.e != b.e) {
+    if (a.e > b.e) {
+      return a;
+    }
+    return b;
+  }
+  if (a.m > b.m) {
+    return a;
+  }
+  return b;
+}
+
+fn load_sigma() -> f32e {
+  return fnorm(f32e(u.pixel_scale, u.pixel_scale_exp));
+}
+`;
+
+/**
+ * Shared perturbation kernel. SCALAR is replaced with f32 or f32e.
+ * Running scale s / σ use SCALAR; orbit Z and delta w stay f32.
+ */
+const COMPUTE_BODY = /* wgsl */ `
 @compute @workgroup_size(8, 8)
 fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= u.width || gid.y >= u.height) {
     return;
   }
 
-  let sigma = max(u.pixel_scale, 1e-45);
+  let sigma: SCALAR = load_sigma();
 
   // Match previous fullscreen-triangle mapping: row 0 → clip y ≈ +1
   // center/size are already /σ, so pixel_delta is ĉ = c/σ.
@@ -125,7 +272,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
 
   // Running scale: W = s · w, c = σ · pixel_delta.
   // Renormalize when |w| grows so |W| can reach bailout before f32 overflow.
-  var s = sigma;
+  var s: SCALAR = sigma;
   var uu = pixel_delta.x;
   var vv = pixel_delta.y;
   var zz = 0.0;
@@ -149,17 +296,18 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
       let inv = 1e-6;
       uu = uu * inv;
       vv = vv * inv;
-      s = s / inv; // s *= 1e6
+      s = mul(s, from_f32(1e6)); // s *= 1e6
       wl = wl * inv;
     }
 
     var Z = orbit_at(m);
     let W = vec2f(uu, vv);
-    let Wabs = wl * s; // |W| = s|w|
+    let s_f = to_f32(s);
+    let Wabs = wl * s_f; // |W| = s|w| (0 if s is sub-f32)
 
     // Prefer |Z+W|² when representable (needed for smooth iter). Only fall back
     // to |W| when s·w overflows — never a constant zz (that bands the palette).
-    let z_full = Z + s * W;
+    let z_full = Z + vec2f(to_f32(mul_f(s, uu)), to_f32(mul_f(s, vv)));
     zz = dot(z_full, z_full);
     z_esc = z_full;
     if (wl > 1e30 || (Wabs > esc_r && (!(zz == zz) || zz > 1e30))) {
@@ -170,14 +318,20 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
 
     // |Z+W|² < |W|²  ⟺  |Z|² + 2 s Re(conj(Z)w) < 0
     var resume_at_z1 = false;
-    if (dot(Z, Z) + 2.0 * s * dot(Z, W) < 0.0 || m + 1u >= u.orbit_len) {
+    if (dot(Z, Z) + 2.0 * s_f * dot(Z, W) < 0.0 || m + 1u >= u.orbit_len) {
       // W ← z_full. Pick s so w = W/s stays O(1); never force /σ when |z_full| ≫ σ
       // (orbit-end rebase is O(1) and would overflow ŵ = z_full/σ at deep zoom).
+      // Divide in SCALAR space so sub-f32 s does not Inf/NaN via 1/to_f32(s).
       let zl = length(z_full);
-      s = max(zl, sigma);
-      let inv_s = 1.0 / s;
-      uu = z_full.x * inv_s;
-      vv = z_full.y * inv_s;
+      if (zl == 0.0) {
+        s = sigma;
+        uu = 0.0;
+        vv = 0.0;
+      } else {
+        s = smax(from_f32(zl), sigma);
+        uu = to_f32(div(from_f32(z_full.x), s));
+        vv = to_f32(div(from_f32(z_full.y), s));
+      }
       Z = vec2f(0.0);
       resume_at_z1 = true;
     }
@@ -187,16 +341,17 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     }
 
     // BLA: W ← A W + B c  ⇒  w ← A w + B (σ/s) ĉ. Radius |W|=s|w| < R.
-    let ratio = sigma / s; // 1 at start; shrinks as s grows
+    let ratio: SCALAR = div(sigma, s); // 1 at start; shrinks as s grows
+    let ratio_f = to_f32(ratio);
     if (!resume_at_z1 && m > 0u && bla_steps < BLA_MAX_STEPS) {
       let Wcur = vec2f(uu, vv);
       // Early-out above any packed R; ε=1e-6 → R ≪ 1e-2.
-      if (length(Wcur) * s < 1.0e-2) {
-        let b = lookup_bla(m, Wcur, s);
+      if (length(Wcur) * s_f < 1.0e-2) {
+        let b = lookup_bla(m, Wcur, s_f);
         if (b.ok != 0u) {
           let A = vec2f(b.ax, b.ay);
           let B = vec2f(b.bx, b.by);
-          let c_term = ratio * pixel_delta;
+          let c_term = ratio_f * pixel_delta;
           let nz = cmul(A, Wcur) + cmul(B, c_term);
           // Reject Inf/NaN skips (f32 A/B blow up on long merges).
           if (nz.x == nz.x && nz.y == nz.y && abs(nz.x) < 1e30 && abs(nz.y) < 1e30) {
@@ -215,9 +370,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     let Wcur = vec2f(uu, vv);
     let zw = cmul(Z, Wcur);
     let ww = cmul(Wcur, Wcur);
-    let c_term = ratio * pixel_delta;
-    let nuu = s * ww.x + 2.0 * zw.x + c_term.x;
-    let nvv = s * ww.y + 2.0 * zw.y + c_term.y;
+    let c_term = ratio_f * pixel_delta;
+    let nuu = to_f32(mul_f(s, ww.x)) + 2.0 * zw.x + c_term.x;
+    let nvv = to_f32(mul_f(s, ww.y)) + 2.0 * zw.y + c_term.y;
     if (nuu != nuu || nvv != nvv) {
       zz = max(Wabs * Wabs, u.square_radius * 4.0);
       z_esc = Wcur;
@@ -261,6 +416,14 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   textureStore(gbuffer, coord, vec4f(t, N.x, N.y, 1.0));
 }
 `;
+
+function buildComputeShader(arith) {
+  const scalar = arith === ARITH_F32E ? 'f32e' : 'f32';
+  return COMPUTE_HEAD + arith + COMPUTE_BODY.replaceAll('SCALAR', scalar);
+}
+
+export const COMPUTE_SHADER = buildComputeShader(ARITH_F32);
+export const COMPUTE_SHADER_EXT = buildComputeShader(ARITH_F32E);
 
 export const PRESENT_SHADER = /* wgsl */ `
 const PI: f32 = 3.141592653589793;

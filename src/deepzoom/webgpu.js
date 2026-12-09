@@ -1,13 +1,37 @@
 /**
  * WebGPU renderer: compute G-buffer (t, N.x, N.y, mask) + cheap present pass.
  */
-import { COMPUTE_SHADER, PRESENT_SHADER } from './shaders.wgsl.js';
+import {
+  COMPUTE_SHADER,
+  COMPUTE_SHADER_EXT,
+  EXTENDED_SCALE_THRESHOLD,
+  PRESENT_SHADER,
+} from './shaders.wgsl.js';
 
-// rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+pixel_scale+pad(16)=64
+// rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+pixel_scale+exp+pad(16)=64
 const COMPUTE_UNIFORM_SIZE = 64;
 const PRESENT_UNIFORM_SIZE = 16;
 const ENV_URL = 'images/reflection.jpg';
 const WORKGROUP = 8;
+
+/** IEEE-like frexp: x = m · 2^e with m ∈ [0.5, 1) (or negative). */
+function frexp64(x) {
+  if (x === 0 || !Number.isFinite(x)) return { m: 0, e: 0 };
+  let e = Math.floor(Math.log2(Math.abs(x))) + 1;
+  let m = x * Math.pow(2, -e);
+  if (Math.abs(m) >= 1) {
+    m *= 0.5;
+    e += 1;
+  } else if (m !== 0 && Math.abs(m) < 0.5) {
+    m *= 2;
+    e -= 1;
+  }
+  return { m, e };
+}
+
+function useExtendedScale(scale) {
+  return scale > 0 && scale < EXTENDED_SCALE_THRESHOLD;
+}
 
 async function loadEnvTexture(device) {
   const res = await fetch(ENV_URL);
@@ -57,11 +81,16 @@ export async function createRenderer(canvas) {
 
   device.pushErrorScope('validation');
   const computeModule = device.createShaderModule({ code: COMPUTE_SHADER });
+  const computeModuleExt = device.createShaderModule({ code: COMPUTE_SHADER_EXT });
   const presentModule = device.createShaderModule({ code: PRESENT_SHADER });
 
   const computePipeline = await device.createComputePipelineAsync({
     layout: 'auto',
     compute: { module: computeModule, entryPoint: 'cs_main' },
+  });
+  const computePipelineExt = await device.createComputePipelineAsync({
+    layout: 'auto',
+    compute: { module: computeModuleExt, entryPoint: 'cs_main' },
   });
 
   const presentPipeline = await device.createRenderPipelineAsync({
@@ -75,11 +104,16 @@ export async function createRenderer(canvas) {
     primitive: { topology: 'triangle-list' },
   });
   const pipelineErr = await device.popErrorScope();
-  const [computeInfo, presentInfo] = await Promise.all([
+  const [computeInfo, computeExtInfo, presentInfo] = await Promise.all([
     computeModule.getCompilationInfo(),
+    computeModuleExt.getCompilationInfo(),
     presentModule.getCompilationInfo(),
   ]);
-  const shaderMsgs = [...computeInfo.messages, ...presentInfo.messages]
+  const shaderMsgs = [
+    ...computeInfo.messages,
+    ...computeExtInfo.messages,
+    ...presentInfo.messages,
+  ]
     .filter((m) => m.type !== 'info')
     .map((m) => `${m.type}: ${m.message} @${m.lineNum}:${m.linePos}`)
     .join('\n');
@@ -106,6 +140,7 @@ export async function createRenderer(canvas) {
   const computeUniformBytes = new ArrayBuffer(COMPUTE_UNIFORM_SIZE);
   const computeUniformF32 = new Float32Array(computeUniformBytes);
   const computeUniformU32 = new Uint32Array(computeUniformBytes);
+  const computeUniformI32 = new Int32Array(computeUniformBytes);
   const presentUniformBytes = new ArrayBuffer(PRESENT_UNIFORM_SIZE);
   const presentUniformF32 = new Float32Array(presentUniformBytes);
   const presentUniformU32 = new Uint32Array(presentUniformBytes);
@@ -132,6 +167,7 @@ export async function createRenderer(canvas) {
   let configuredW = 0;
   let configuredH = 0;
   let computeBindGroup = null;
+  let computeBindGroupExt = null;
   let presentBindGroup = null;
   let hasGbuffer = false;
   /** Last uploaded CPU arrays — skip writeBuffer when identical references. */
@@ -189,6 +225,7 @@ export async function createRenderer(canvas) {
     });
     gbufferView = gbuffer.createView();
     computeBindGroup = null;
+    computeBindGroupExt = null;
     presentBindGroup = null;
     hasGbuffer = false;
   }
@@ -230,6 +267,7 @@ export async function createRenderer(canvas) {
     });
     uploadedOrbit = null;
     computeBindGroup = null;
+    computeBindGroupExt = null;
   }
 
   function ensureBlaBuffer(byteLength) {
@@ -250,14 +288,16 @@ export async function createRenderer(canvas) {
     });
     uploadedBla = null;
     computeBindGroup = null;
+    computeBindGroupExt = null;
   }
 
   function writeComputeUniforms({
     rotor, center, size, imax, orbitLen, squareRadius, width, height, blaEnabled,
-    pixelScale,
+    pixelScale, extended,
   }) {
     const f32 = computeUniformF32;
     const u32 = computeUniformU32;
+    const i32 = computeUniformI32;
     f32[0] = rotor[0];
     f32[1] = rotor[1];
     f32[2] = center[0];
@@ -270,8 +310,15 @@ export async function createRenderer(canvas) {
     u32[9] = width >>> 0;
     u32[10] = height >>> 0;
     u32[11] = blaEnabled ? 1 : 0;
-    f32[12] = pixelScale != null ? pixelScale : 1;
-    f32[13] = 0;
+    const scale = pixelScale != null ? pixelScale : 1;
+    if (extended) {
+      const { m, e } = frexp64(scale);
+      f32[12] = m;
+      i32[13] = e;
+    } else {
+      f32[12] = scale;
+      i32[13] = 0;
+    }
     f32[14] = 0;
     f32[15] = 0;
     device.queue.writeBuffer(computeUniformBuffer, 0, computeUniformBytes);
@@ -285,16 +332,26 @@ export async function createRenderer(canvas) {
     device.queue.writeBuffer(presentUniformBuffer, 0, presentUniformBytes);
   }
 
-  function getComputeBindGroup() {
+  function getComputeBindGroup(extended) {
+    const entries = [
+      { binding: 0, resource: { buffer: computeUniformBuffer } },
+      { binding: 1, resource: { buffer: orbitBuffer } },
+      { binding: 2, resource: gbufferView },
+      { binding: 3, resource: { buffer: blaBuffer } },
+    ];
+    if (extended) {
+      if (!computeBindGroupExt) {
+        computeBindGroupExt = device.createBindGroup({
+          layout: computePipelineExt.getBindGroupLayout(0),
+          entries,
+        });
+      }
+      return computeBindGroupExt;
+    }
     if (!computeBindGroup) {
       computeBindGroup = device.createBindGroup({
         layout: computePipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: computeUniformBuffer } },
-          { binding: 1, resource: { buffer: orbitBuffer } },
-          { binding: 2, resource: gbufferView },
-          { binding: 3, resource: { buffer: blaBuffer } },
-        ],
+        entries,
       });
     }
     return computeBindGroup;
@@ -370,6 +427,7 @@ export async function createRenderer(canvas) {
       ? frame.pixelScale
       : Math.max(Math.abs(hx), Math.abs(hy), 1e-300);
     const inv = 1 / scale;
+    const extended = useExtendedScale(scale);
 
     const imax = Math.max(1, frame.imax | 0);
     const centerS = [frame.center[0] * inv, frame.center[1] * inv];
@@ -386,12 +444,13 @@ export async function createRenderer(canvas) {
       height,
       blaEnabled,
       pixelScale: scale,
+      extended,
     });
 
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();
-    pass.setPipeline(computePipeline);
-    pass.setBindGroup(0, getComputeBindGroup());
+    pass.setPipeline(extended ? computePipelineExt : computePipeline);
+    pass.setBindGroup(0, getComputeBindGroup(extended));
     pass.dispatchWorkgroups(
       Math.ceil(width / WORKGROUP),
       Math.ceil(height / WORKGROUP),
@@ -491,6 +550,7 @@ export async function createRenderer(canvas) {
     gbufferView = null;
     gbufferReadBuffer = null;
     computeBindGroup = null;
+    computeBindGroupExt = null;
     presentBindGroup = null;
     uploadedOrbit = null;
     uploadedBla = null;
