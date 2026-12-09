@@ -1,10 +1,7 @@
-# DeepMandelbrot
+# DeepMandelbrot [![WebGPU](https://img.shields.io/badge/Rendering-WebGPU-E5A344?style=flat-square)](https://www.w3.org/TR/webgpu/)
+[![Live demo](https://img.shields.io/badge/Demo-mandelbrot.js.org-249B83?style=flat-square)](https://mandelbrot.js.org/)
 
 **Deep-zoom Mandelbrot explorer that goes past WebGPU float exponent limits (~10⁻³⁸) and uses a fast arbitrary-precision library on the CPU for reference orbits.**
-
-[![WebGPU](https://img.shields.io/badge/Rendering-WebGPU-E5A344?style=flat-square)](https://www.w3.org/TR/webgpu/)
-[![WGSL](https://img.shields.io/badge/Shaders-WGSL-8758C7?style=flat-square)](https://www.w3.org/TR/WGSL/)
-[![Live demo](https://img.shields.io/badge/Demo-mandelbrot.js.org-249B83?style=flat-square)](https://mandelbrot.js.org/)
 
 [Live demo](https://mandelbrot.js.org/) · [Source](https://github.com/munrocket/deep-mandelbrot)
 
@@ -50,9 +47,9 @@ Needs a browser with [WebGPU](https://developer.mozilla.org/en-US/docs/Web/API/W
 ## References
 
 1. Bruce Dawson. *Faster Fractals Through Algebra*. [[url](https://randomascii.wordpress.com/2011/08/13/faster-fractals-through-algebra/)]
-2. Jussi Harkonen. *On Smooth Fractal Coloring Techniques*. [[pdf](https://www.scribd.com/document/91355075/On-Fractal-Coloring-res)]
-3. Javier Barrallo, Damien Jones. *Coloring algorithms for dynamical systems in the complex plane*. [[pdf](http://math.unipa.it/~grim/Jbarrallo.PDF)]
-4. K.I. Martin. *Superfractalthing math.* [[pdf](http://www.superfractalthing.co.nf/sft_maths.pdf)]
-5. Robert Munafo. *Speed Improvements* [[url](https://mrob.com/pub/muency/speedimprovements.html)]
-6. Claude Heiland-Allen. *Adaptive super-sampling using distance estimate.* [[url](http://mathr.co.uk/blog/2014-11-22_adaptive_supersampling_using_distance_estimate.html)]
-7. Arnaud Cheritat. *Mandelbrot set* [[url](https://www.math.univ-toulouse.fr/~cheritat/wiki-draw/index.php/Mandelbrot_set)]
+2. K.I. Martin. *Superfractalthing math.* [[pdf](http://www.superfractalthing.co.nf/sft_maths.pdf)]
+3. Robert Munafo. *Speed Improvements* [[url](https://mrob.com/pub/muency/speedimprovements.html)]
+4. Claude Heiland-Allen. *Adaptive super-sampling using distance estimate.* [[url](http://mathr.co.uk/blog/2014-11-22_adaptive_supersampling_using_distance_estimate.html)]
+5. Arnaud Cheritat. *Mandelbrot set* [[url](https://www.math.univ-toulouse.fr/~cheritat/wiki-draw/index.php/Mandelbrot_set)]
+6. Jussi Harkonen. *On Smooth Fractal Coloring Techniques*. [[pdf](https://www.scribd.com/document/91355075/On-Fractal-Coloring-res)]
+7. Javier Barrallo, Damien Jones. *Coloring algorithms for dynamical systems in the complex plane*. [[pdf](http://math.unipa.it/~grim/Jbarrallo.PDF)]

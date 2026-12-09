@@ -26,10 +26,13 @@ export function preparedCacheKey(origin, maxIters, digits) {
 }
 
 /**
- * BLA validity ε. Between the fast 1e-5 policy and strict float32 2^-24:
- * larger radii → more skips; renorm + Inf guards keep deep zooms stable.
+ * BLA validity ε. Shallow/medium zooms use 1e-6 (fast). Past the f32 scale
+ * cliff, tighter 2^-24 radii keep minibrot edges from going jagged.
  */
-export function blaEpsForScale(_hx) {
+export function blaEpsForScale(hx) {
+  const s = Math.abs(typeof hx === 'number' ? hx : Number(hx));
+  // Deeper than f32 normals: ultra-tight ε; mid-deep: 2^-24; else fast 1e-6.
+  if (s > 0 && s < 1.18e-38) return Math.pow(2, -32);
   return 1e-6;
 }
 
@@ -154,13 +157,15 @@ export function prepareView(aim, maxIters, opts = {}) {
   const cAbs = opts.blaCAbs != null ? opts.blaCAbs : viewCAbs(view);
   const blaEps = opts.blaEps != null ? opts.blaEps : blaEpsForScale(view.hx);
 
-  // BLA is opt-in (PT default). minLevel=2 packs ≥4-step skips (between 1 and 3).
+  // BLA is opt-in (PT default). minLevel=2 (≥4-step) normally; past f32 scale
+  // use minLevel=4 (≥16-step) so short noisy skips do not jagged minibrot edges.
   const useBla = opts.useBla === true && maxIters >= 4096;
+  const deepExt = view.hx > 0 && view.hx < 1.18e-38;
   const bla = useBla
     ? buildBLA(ref, {
         eps: blaEps,
         cAbs,
-        minLevel: opts.blaMinLevel != null ? opts.blaMinLevel : 2,
+        minLevel: opts.blaMinLevel != null ? opts.blaMinLevel : (deepExt ? 4 : 2),
       })
     : null;
   const blaBuffer = bla ? packBLABuffer(bla) : null;

@@ -4,7 +4,7 @@
  * orbit[0] = Z_1 = C (not Z_0 = 0).
  *   Z_0 = 0,  Z_{m+1} = Z_m^2 + C
  *
- * GPU packing is one vec2 per sample: (x, y) as f32.
+ * GPU packing is double-single vec4 per sample: (x_hi, y_hi, x_lo, y_lo).
  * Optional Dx/Dy (dZ/dC) only when opts.derivatives === true.
  */
 import {
@@ -83,17 +83,22 @@ export function computeReference(Cx, Cy, maxIters, opts = {}) {
 }
 
 /**
- * Pack orbit for GPU upload (1×vec2 per sample):
- *   orbit[i] = (x, y)
+ * Pack orbit for GPU upload as double-single (1×vec4 per sample):
+ *   orbit[i] = (x_hi, y_hi, x_lo, y_lo)  with Z ≈ hi + lo
  * orbit[0] = Z_1 = C.
+ * Keeps ~48 bits through 2 Z w on the GPU (plain f32 hi+lo collapses).
  */
 export function packOrbitTexture(ref) {
   const { Zx, Zy, M } = ref;
-  const out = new Float32Array(M * 2);
+  const out = new Float32Array(M * 4);
   for (let i = 0; i < M; i++) {
-    const o = i * 2;
-    out[o] = Zx[i];
-    out[o + 1] = Zy[i];
+    const o = i * 4;
+    const xh = Math.fround(Zx[i]);
+    const yh = Math.fround(Zy[i]);
+    out[o] = xh;
+    out[o + 1] = yh;
+    out[o + 2] = Math.fround(Zx[i] - xh);
+    out[o + 3] = Math.fround(Zy[i] - yh);
   }
   return out;
 }

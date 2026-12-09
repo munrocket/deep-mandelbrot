@@ -34,7 +34,8 @@ struct ComputeUniforms {
 };
 
 @group(0) @binding(0) var<uniform> u: ComputeUniforms;
-@group(0) @binding(1) var<storage, read> orbit: array<vec2f>;
+// Double-single orbit: xy = hi, zw = lo (Z ≈ hi + lo, ~48 bits in 2 Z w).
+@group(0) @binding(1) var<storage, read> orbit: array<vec4f>;
 @group(0) @binding(2) var gbuffer: texture_storage_2d<rgba32float, write>;
 // BLA buffer: u32 L, M, minLevel, entryCount; u32 offsets[64]; f32 entries[N*8]
 @group(0) @binding(3) var<storage, read> bla_raw: array<u32>;
@@ -43,13 +44,18 @@ const BLA_HEADER_U32: u32 = 68u; // 4 + 64
 // Cap BLA applications (between unlimited and strict 1024) for deep high-iter views.
 const BLA_MAX_STEPS: u32 = 8192u;
 
-fn orbit_at(i: u32) -> vec2f {
+fn orbit_ds(i: u32) -> vec4f {
   let j = min(i, u.orbit_len - 1u);
   return orbit[j];
 }
 
 fn cmul(a: vec2f, b: vec2f) -> vec2f {
   return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+// (hi + lo) * w with separate products so lo is not lost in f32(hi+lo).
+fn cmul_ds(hi: vec2f, lo: vec2f, w: vec2f) -> vec2f {
+  return cmul(hi, w) + cmul(lo, w);
 }
 
 fn bla_f32(word: u32) -> f32 {
@@ -65,13 +71,21 @@ struct BlaHit {
   ok: u32,
 };
 
-// |s · w| < R; s_f is to_f32(s) (0 when σ is sub-f32 → treat as tiny).
-fn bla_radius_ok(w_hat: vec2f, r2: f32, s_f: f32) -> bool {
+`;
+
+/** BLA helpers after ARITH so radius can use SCALAR (f32 or f32e). */
+const BLA_FUNCS = /* wgsl */ `
+// |s · w| < R. R==0 must reject (packed merges keep l>0 with R=0).
+fn bla_w_ok(s: SCALAR, w_hat: vec2f, r2: f32) -> bool {
   let R = sqrt(max(r2, 0.0));
-  return length(w_hat) * s_f < R;
+  if (!(R > 0.0)) {
+    return false;
+  }
+  let prod: SCALAR = mul_f(s, length(w_hat));
+  return soft_lt_r(prod, R);
 }
 
-fn lookup_bla(m: u32, w_hat: vec2f, s_f: f32) -> BlaHit {
+fn lookup_bla(m: u32, w_hat: vec2f, s: SCALAR) -> BlaHit {
   var hit: BlaHit;
   hit.ok = 0u;
   hit.l = 0u;
@@ -85,7 +99,6 @@ fn lookup_bla(m: u32, w_hat: vec2f, s_f: f32) -> BlaHit {
     return hit;
   }
 
-  // m is aligned to 2^k for all k ≤ ctz(m); start there instead of scanning L..0.
   var level = i32(min(L, countTrailingZeros(m)));
   let min_l = i32(min_level);
   loop {
@@ -97,8 +110,8 @@ fn lookup_bla(m: u32, w_hat: vec2f, s_f: f32) -> BlaHit {
     let off = bla_raw[4u + lv];
     let base = BLA_HEADER_U32 + (off + idx) * 8u;
     let r2 = bla_f32(base + 4u);
-    let l = bla_raw[base + 5u]; // packed as raw u32
-    if (l > 0u && bla_radius_ok(w_hat, r2, s_f)) {
+    let l = bla_raw[base + 5u];
+    if (l > 0u && bla_w_ok(s, w_hat, r2)) {
       hit.ax = bla_f32(base);
       hit.ay = bla_f32(base + 1u);
       hit.bx = bla_f32(base + 2u);
@@ -110,6 +123,11 @@ fn lookup_bla(m: u32, w_hat: vec2f, s_f: f32) -> BlaHit {
     level = level - 1;
   }
   return hit;
+}
+
+fn bla_band_ok(s: SCALAR, wlen: f32) -> bool {
+  // Early-out above any packed R; ε≤1e-6 → R ≪ 1e-2.
+  return bla_w_ok(s, vec2f(wlen, 0.0), 1.0e-4); // R=1e-2 → r2=1e-4
 }
 `;
 
@@ -124,6 +142,7 @@ fn from_f32(x: f32) -> f32 { return x; }
 fn to_f32(a: f32) -> f32 { return a; }
 fn smax(a: f32, b: f32) -> f32 { return max(a, b); }
 fn sgt(a: f32, thr: f32) -> bool { return a > thr; }
+fn soft_lt_r(prod: f32, R: f32) -> bool { return prod < R; }
 
 fn load_sigma() -> f32 {
   return max(u.pixel_scale, 1e-45);
@@ -152,10 +171,12 @@ fn to_f32(a: f32e) -> f32 {
   if (a.m == 0.0) {
     return 0.0;
   }
-  if (a.e > 128) {
-    return select(-1e38, 1e38, a.m > 0.0);
+  // f32 normals ~[-126,127]; subnormals down to ~-149. Do not flush at -128 —
+  // scales like 1e-43 are subnormal and must survive for BLA radius / rebase.
+  if (a.e > 127) {
+    return select(-3.4e38, 3.4e38, a.m > 0.0);
   }
-  if (a.e < -128) {
+  if (a.e < -149) {
     return 0.0;
   }
   return ldexp(a.m, a.e);
@@ -245,11 +266,26 @@ fn smax(a: f32e, b: f32e) -> f32e {
 fn load_sigma() -> f32e {
   return fnorm(f32e(u.pixel_scale, u.pixel_scale_exp));
 }
+
+// prod < R with full f32e range (σ below f32 true-min still compares).
+fn soft_lt_r(prod: f32e, R: f32) -> bool {
+  if (!(R > 0.0)) {
+    return false;
+  }
+  if (prod.m == 0.0) {
+    return true;
+  }
+  let t = to_f32e(R);
+  if (prod.e != t.e) {
+    return prod.e < t.e;
+  }
+  return prod.m < t.m;
+}
 `;
 
 /**
  * Shared perturbation kernel. SCALAR is replaced with f32 or f32e.
- * Running scale s / σ use SCALAR; orbit Z and delta w stay f32.
+ * Running scale s / σ use SCALAR; delta w is f32; orbit Z is double-single.
  */
 const COMPUTE_BODY = /* wgsl */ `
 @compute @workgroup_size(8, 8)
@@ -300,14 +336,19 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
       wl = wl * inv;
     }
 
-    var Z = orbit_at(m);
+    let Od = orbit_ds(m);
+    var Zhi = vec2f(Od.x, Od.y);
+    var Zlo = vec2f(Od.z, Od.w);
+    var Z = Zhi + Zlo;
     let W = vec2f(uu, vv);
     let s_f = to_f32(s);
     let Wabs = wl * s_f; // |W| = s|w| (0 if s is sub-f32)
 
     // Prefer |Z+W|² when representable (needed for smooth iter). Only fall back
     // to |W| when s·w overflows — never a constant zz (that bands the palette).
-    let z_full = Z + vec2f(to_f32(mul_f(s, uu)), to_f32(mul_f(s, vv)));
+    // Add lo then s·w so tiny corrections are not lost against Zhi.
+    let sw = vec2f(to_f32(mul_f(s, uu)), to_f32(mul_f(s, vv)));
+    let z_full = Zhi + (Zlo + sw);
     zz = dot(z_full, z_full);
     z_esc = z_full;
     if (wl > 1e30 || (Wabs > esc_r && (!(zz == zz) || zz > 1e30))) {
@@ -316,24 +357,40 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
       break;
     }
 
-    // |Z+W|² < |W|²  ⟺  |Z|² + 2 s Re(conj(Z)w) < 0
+    // KF glitch: |Z+W|² < 2 |W|²  ⟺  |Z|² + 2 s Re(Z·w) < s² |w|²
+    // When s_f² underflows, skip the z2 floor trap (it loops at low-|Z| samples).
     var resume_at_z1 = false;
-    if (dot(Z, Z) + 2.0 * s_f * dot(Z, W) < 0.0 || m + 1u >= u.orbit_len) {
-      // W ← z_full. Pick s so w = W/s stays O(1); never force /σ when |z_full| ≫ σ
-      // (orbit-end rebase is O(1) and would overflow ŵ = z_full/σ at deep zoom).
-      // Divide in SCALAR space so sub-f32 s does not Inf/NaN via 1/to_f32(s).
+    let z2 = dot(Z, Z);
+    let cross = dot(Z, W);
+    let sf2 = s_f * s_f;
+    var want_rebase = m + 1u >= u.orbit_len;
+    if (s_f > 0.0 && sf2 > 0.0) {
+      want_rebase = want_rebase || (z2 + 2.0 * s_f * cross < sf2 * wl * wl);
+    }
+    if (want_rebase) {
       let zl = length(z_full);
-      if (zl == 0.0) {
+      if (zl == 0.0 && wl > 0.0 && (s_f == 0.0 || sf2 == 0.0)) {
+        Zhi = vec2f(0.0);
+        Zlo = vec2f(0.0);
+        Z = vec2f(0.0);
+        resume_at_z1 = true;
+      } else if (zl == 0.0) {
         s = sigma;
         uu = 0.0;
         vv = 0.0;
+        Zhi = vec2f(0.0);
+        Zlo = vec2f(0.0);
+        Z = vec2f(0.0);
+        resume_at_z1 = true;
       } else {
         s = smax(from_f32(zl), sigma);
         uu = to_f32(div(from_f32(z_full.x), s));
         vv = to_f32(div(from_f32(z_full.y), s));
+        Zhi = vec2f(0.0);
+        Zlo = vec2f(0.0);
+        Z = vec2f(0.0);
+        resume_at_z1 = true;
       }
-      Z = vec2f(0.0);
-      resume_at_z1 = true;
     }
 
     if (zz > u.square_radius) {
@@ -341,19 +398,17 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     }
 
     // BLA: W ← A W + B c  ⇒  w ← A w + B (σ/s) ĉ. Radius |W|=s|w| < R.
-    let ratio: SCALAR = div(sigma, s); // 1 at start; shrinks as s grows
+    let ratio: SCALAR = div(sigma, s);
     let ratio_f = to_f32(ratio);
-    if (!resume_at_z1 && m > 0u && bla_steps < BLA_MAX_STEPS) {
+    if (!resume_at_z1 && m > 0u && bla_steps < BLA_MAX_STEPS && z2 > 1.0e-8) {
       let Wcur = vec2f(uu, vv);
-      // Early-out above any packed R; ε=1e-6 → R ≪ 1e-2.
-      if (length(Wcur) * s_f < 1.0e-2) {
-        let b = lookup_bla(m, Wcur, s_f);
+      if (bla_band_ok(s, length(Wcur))) {
+        let b = lookup_bla(m, Wcur, s);
         if (b.ok != 0u) {
           let A = vec2f(b.ax, b.ay);
           let B = vec2f(b.bx, b.by);
           let c_term = ratio_f * pixel_delta;
           let nz = cmul(A, Wcur) + cmul(B, c_term);
-          // Reject Inf/NaN skips (f32 A/B blow up on long merges).
           if (nz.x == nz.x && nz.y == nz.y && abs(nz.x) < 1e30 && abs(nz.y) < 1e30) {
             uu = nz.x;
             vv = nz.y;
@@ -366,9 +421,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
       }
     }
 
-    // w ← 2 Z w + s w² + (σ/s) ĉ
+    // w ← 2 Z w + s w² + (σ/s) ĉ  (Z·w via double-single)
     let Wcur = vec2f(uu, vv);
-    let zw = cmul(Z, Wcur);
+    let zw = select(cmul_ds(Zhi, Zlo, Wcur), vec2f(0.0), resume_at_z1);
     let ww = cmul(Wcur, Wcur);
     let c_term = ratio_f * pixel_delta;
     let nuu = to_f32(mul_f(s, ww.x)) + 2.0 * zw.x + c_term.x;
@@ -419,7 +474,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
 
 function buildComputeShader(arith) {
   const scalar = arith === ARITH_F32E ? 'f32e' : 'f32';
-  return COMPUTE_HEAD + arith + COMPUTE_BODY.replaceAll('SCALAR', scalar);
+  const bla = BLA_FUNCS.replaceAll('SCALAR', scalar);
+  return COMPUTE_HEAD + arith + bla + COMPUTE_BODY.replaceAll('SCALAR', scalar);
 }
 
 export const COMPUTE_SHADER = buildComputeShader(ARITH_F32);

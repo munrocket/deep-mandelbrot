@@ -62,15 +62,13 @@ export function buildBLA(ref, opts = {}) {
   let cL = new Uint32Array(M);
 
   // Level 0: A = 2Z, B = 1, R = ε|A| (|c| only enters merges).
-  // Quantize Z to f32 so A matches the GPU orbit texture.
+  // Build A from f64 Z (GPU orbit is double-single; packing still stores A as f32).
   // Keep l=1 even when R=0 so merges still compose A/B (lookup ignores r2=0).
   const Zx = ref.Zx;
   const Zy = ref.Zy;
   for (let i = 0; i < M; i++) {
-    const zx = Math.fround(Zx[i]);
-    const zy = Math.fround(Zy[i]);
-    const ax = 2 * zx;
-    const ay = 2 * zy;
+    const ax = 2 * Zx[i];
+    const ay = 2 * Zy[i];
     const a2 = ax * ax + ay * ay;
     // Near-critical Z≈0 → invalid.
     if (!(a2 > 1e-60)) continue;

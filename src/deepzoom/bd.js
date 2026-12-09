@@ -11,13 +11,13 @@ export function rounding(digits) {
 }
 
 /**
- * Digits for half-view size hx: ceil(-log10(hx)) + 4
- * e.g. scale 1e-14 → 18 digits.
+ * Digits for half-view size hx: ceil(-log10(hx)) + 8
+ * Extra guard helps long orbits near minibrots (scale 1e-14 → 22 digits).
  */
 export function digitsForScale(hx) {
   const s = Math.abs(Number(hx.toString ? hx.toString() : hx));
   if (!(s > 0) || !Number.isFinite(s)) return 64;
-  return Math.max(2, Math.ceil(-Math.log10(s)) + 4);
+  return Math.max(2, Math.ceil(-Math.log10(s)) + 8);
 }
 
 export const BD0 = Big(0);

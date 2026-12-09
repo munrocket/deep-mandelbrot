@@ -400,8 +400,8 @@ export async function createRenderer(canvas) {
     const orbit = frame.orbit instanceof Float32Array
       ? frame.orbit
       : new Float32Array(frame.orbit);
-    // Each sample is 2 floats: (x, y)
-    const M = Math.max(1, (orbit.length / 2) | 0);
+    // Each sample is 4 floats: (x_hi, y_hi, x_lo, y_lo) double-single.
+    const M = Math.max(1, (orbit.length / 4) | 0);
 
     ensureOrbitBuffer(orbit.byteLength);
     if (uploadedOrbit !== orbit) {
