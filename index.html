@@ -7,7 +7,7 @@
     <meta name="robots" content="index, follow">
 
     <title>DeepMandelbrot — WebGPU Mandelbrot Deep Zoom Explorer</title>
-    <meta name="description" content="Zoom into the Mandelbrot set far past ordinary float precision. Free deep-zoom Mandelbrot explorer with WebGPU, BigDecimal reference orbits, perturbation theory and BLA acceleration. Share exact deep-zoom links.">
+    <meta name="description" content="Deep-zoom Mandelbrot explorer that goes past WebGPU float exponent limits (~10⁻³⁸) and uses a fast arbitrary-precision library on the CPU for reference orbits.">
     <meta name="keywords" content="Mandelbrot set, deep zoom, WebGPU, fractal explorer, perturbation theory, BLA, BigDecimal, WGSL, GPU Mandelbrot">
     <meta name="author" content="munrocket">
 
@@ -36,7 +36,7 @@
     <meta property="og:locale" content="en_US">
     <meta property="og:site_name" content="DeepMandelbrot">
     <meta property="og:title" content="DeepMandelbrot — WebGPU Mandelbrot Deep Zoom Explorer">
-    <meta property="og:description" content="Zoom into the Mandelbrot set far past ordinary float precision. Free deep-zoom Mandelbrot explorer with WebGPU, perturbation theory and BLA acceleration. Shareable deep zooms in the browser.">
+    <meta property="og:description" content="Deep-zoom Mandelbrot explorer that goes past WebGPU float exponent limits (~10⁻³⁸) and uses a fast arbitrary-precision library on the CPU for reference orbits.">
     <meta property="og:url" content="https://mandelbrot.js.org/">
     <meta property="og:image" content="https://mandelbrot.js.org/images/icons/og-image.jpg?v=20261209">
     <meta property="og:image:secure_url" content="https://mandelbrot.js.org/images/icons/og-image.jpg?v=20261209">
@@ -46,7 +46,7 @@
     <meta property="og:image:alt" content="DeepMandelbrot — WebGPU Mandelbrot deep zoom explorer">
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:title" content="DeepMandelbrot — WebGPU Mandelbrot Deep Zoom Explorer">
-    <meta name="twitter:description" content="Zoom into the Mandelbrot set far past ordinary float precision. Free deep-zoom Mandelbrot explorer with WebGPU, perturbation theory and BLA acceleration.">
+    <meta name="twitter:description" content="Deep-zoom Mandelbrot explorer that goes past WebGPU float exponent limits (~10⁻³⁸) and uses a fast arbitrary-precision library on the CPU for reference orbits.">
     <meta name="twitter:image" content="https://mandelbrot.js.org/images/icons/og-image.jpg?v=20261209">
     <meta name="twitter:image:alt" content="DeepMandelbrot — WebGPU Mandelbrot deep zoom explorer">
 
@@ -56,7 +56,7 @@
       "@type": "WebApplication",
       "name": "DeepMandelbrot",
       "alternateName": "Deep Mandelbrot",
-      "description": "Zoom into the Mandelbrot set far past ordinary float precision. Free deep-zoom Mandelbrot explorer with WebGPU, BigDecimal reference orbits, perturbation theory and BLA acceleration.",
+      "description": "Deep-zoom Mandelbrot explorer that goes past WebGPU float exponent limits (~10⁻³⁸) and uses a fast arbitrary-precision library on the CPU for reference orbits.",
       "url": "https://mandelbrot.js.org/",
       "image": "https://mandelbrot.js.org/images/icons/og-image.jpg?v=20261209",
       "applicationCategory": "EducationalApplication",
@@ -95,7 +95,7 @@
       "@context": "https://schema.org",
       "@type": "SoftwareSourceCode",
       "name": "deep-mandelbrot",
-      "description": "Open-source WebGPU Mandelbrot deep-zoom explorer with BigDecimal reference orbits, perturbation rendering, and optional BLA skips.",
+      "description": "Open-source WebGPU Mandelbrot deep zoom that goes past float exponent limits (~10⁻³⁸) and uses a fast arbitrary-precision library on the CPU for reference orbits, with perturbation rendering and optional BLA.",
       "url": "https://github.com/munrocket/deep-mandelbrot",
       "codeRepository": "https://github.com/munrocket/deep-mandelbrot",
       "programmingLanguage": ["JavaScript", "WGSL", "Svelte"],
@@ -128,28 +128,18 @@
     <article class="seo-copy">
       <h1>DeepMandelbrot — WebGPU Mandelbrot Deep Zoom Explorer</h1>
       <p>
-        DeepMandelbrot is a free Mandelbrot set explorer that runs in the browser.
-        It uses WebGPU compute shaders, a high-precision BigDecimal reference orbit,
-        perturbation theory for per-pixel deltas, and optional bivariate linear
-        approximation (BLA) skips so deep zooms stay interactive past ordinary
-        64-bit floating-point limits.
+        DeepMandelbrot is a free Mandelbrot set explorer in the browser. It goes
+        past WebGPU float exponent limits (~10⁻³⁸) and uses a fast
+        arbitrary-precision library on the CPU for reference orbits, with
+        WebGPU perturbation rendering and optional BLA.
       </p>
       <h2>How deep zoom works here</h2>
       <p>
         Ordinary float64 runs out of precision around 10¹⁴× magnification.
         DeepMandelbrot keeps exact decimal camera coordinates, computes one
-        high-precision reference trajectory on the CPU, then evaluates nearby
-        pixels on the GPU as small displacements. Shareable URL hashes preserve
-        centre, scale, iteration budget, and algorithm mode (perturbation or BLA).
-      </p>
-      <h2>Related WebGPU Mandelbrot projects</h2>
-      <p>
-        For real-world examples of this approach in action, check out
-        <a href="https://synapticspiral.nz/mandelbrot-gpu-deep-zoom-performance.html">Synaptic Spiral's Mandelbrot GPU Deep Zoom Performance notes</a>,
-        <a href="https://github.com/LeandroSQ/js-mandelbrot">LeandroSQ's js-mandelbrot repository on GitHub</a>,
-        and a discussion on
-        <a href="https://www.reddit.com/r/webgpu/comments/1wxax4v/deepgpu_zoomer_possibly_the_fastest_deepest/">Reddit's r/webgpu community</a>
-        where DeepGPU Zoomer's perturbation and wide GPU arithmetic setup for deep zooms is highlighted.
+        high-precision reference orbit on the CPU, then evaluates nearby pixels
+        on the GPU as perturbation deltas. Shareable URL hashes preserve
+        centre, scale, iteration budget, and mode (perturbation or BLA).
       </p>
       <p>
         Source code:
@@ -162,8 +152,10 @@
       <div>
         <h1>DeepMandelbrot</h1>
         <p>
-          JavaScript and WebGPU are required. This is a free deep-zoom Mandelbrot
-          explorer with WebGPU, perturbation theory and BLA acceleration.
+          JavaScript and WebGPU are required. DeepMandelbrot is a free deep-zoom
+          Mandelbrot explorer that goes past WebGPU float exponent limits
+          (~10⁻³⁸) and uses a fast arbitrary-precision library on the CPU for
+          reference orbits.
           See the <a href="https://github.com/munrocket/deep-mandelbrot">GitHub repository</a>
           for source and setup.
         </p>
