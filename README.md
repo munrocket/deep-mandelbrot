@@ -1,6 +1,8 @@
 # deep-mandelbrot
 
-Deep mandelbrot fractal explorer with WebGPU and perturbation acceleration.
+Deep-zoom Mandelbrot explorer in the browser using WebGPU and perturbation theory.
+
+**[Live demo](https://mandelbrot.js.org/)**
 
 ### 2do
 
