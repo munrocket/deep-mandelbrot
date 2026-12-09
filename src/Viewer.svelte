@@ -8,6 +8,8 @@
   import { readAimFromLocation, writeAimToLocation, parseAim } from './deepzoom/urlAim.js';
 
   const MAX_ITERS = 10000000;
+  /** Auto-switch PT → BLA when iteration budget exceeds this. */
+  const AUTO_BLA_ITERS = 80000;
   const MIN_DIGITS = 2; // allow very low precision for testing
   const MAX_DIGITS = 256;
   const DEFAULT_AIM = () => ({
@@ -40,9 +42,9 @@
   coloring = aim.coloring || coloring || 'smooth';
   const loadedIters = loadedAim && loadedAim.iters != null ? loadedAim.iters : null;
   if (loadedIters != null) showIters = loadedIters;
-  // URL with iters > 55k uses the same auto-BLA rule as zoom/bump.
+  // URL with iters > 80k (or mode=bla) uses the same auto-BLA rule as zoom/bump.
   showMode = (loadedAim && loadedAim.mode === 'BLA')
-      || (loadedIters != null && loadedIters > 55000)
+      || (loadedIters != null && loadedIters > AUTO_BLA_ITERS)
     ? 'BLA'
     : 'PT';
 
@@ -268,8 +270,8 @@
       }
       if (itersOverride != null) imax = Math.max(imax, itersOverride);
       imax = Math.min(MAX_ITERS, imax);
-      // Crossing 55k upward (zoom auto-iters) → BLA once; manual PT/BLA still wins after.
-      if (itersBefore <= 55000 && imax > 55000 && showMode !== 'BLA') {
+      // Crossing 80k upward (zoom auto-iters / first load) → BLA; manual PT/BLA still wins after.
+      if (itersBefore <= AUTO_BLA_ITERS && imax > AUTO_BLA_ITERS && showMode !== 'BLA') {
         showMode = 'BLA';
         preparedCache.key = null;
         preparedCache.entry = null;
@@ -501,7 +503,7 @@
       } else {
         itersOverride = null;
       }
-      showMode = next.mode === 'BLA' || (next.iters != null && next.iters > 55000)
+      showMode = next.mode === 'BLA' || (next.iters != null && next.iters > AUTO_BLA_ITERS)
         ? 'BLA'
         : 'PT';
       prevPhi = null;
@@ -522,8 +524,8 @@
       } else {
         itersOverride = Math.max(2048, Math.floor(base / 1.5));
       }
-      // Crossing 55k upward via +/- only; decreasing iters does not force PT.
-      if (base <= 55000 && itersOverride > 55000 && showMode !== 'BLA') {
+      // Crossing 80k upward via +/- → BLA; decreasing iters does not force PT.
+      if (base <= AUTO_BLA_ITERS && itersOverride > AUTO_BLA_ITERS && showMode !== 'BLA') {
         showMode = 'BLA';
         preparedCache.key = null;
         preparedCache.entry = null;

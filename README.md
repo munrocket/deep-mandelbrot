@@ -7,7 +7,7 @@ Deep mandelbrot fractal explorer with WebGPU and perturbation acceleration.
 - [x] BigDecimal reference orbit
 - [x] WebGPU rendering
 - [x] Optimizing
-- [ ] Proper iter count
+- [x] Auto iter count
 - [ ] New coloring
 
 ### Develop & Deploy

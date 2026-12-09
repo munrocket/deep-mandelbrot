@@ -11,6 +11,7 @@ export {
   searchOriginFromPrevImage,
   autoIterations,
   probeIterStats,
+  probeDEGrid,
 } from './search.js';
 export { serializeAim, parseAim, readAimFromLocation, writeAimToLocation } from './urlAim.js';
 
