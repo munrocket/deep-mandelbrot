@@ -1,6 +1,7 @@
 {
-  "name": "DeepMandelbrot",
-  "short_name": "DeepMandel",
+  "name": "DeepMandelbrot — WebGPU Mandelbrot Deep Zoom",
+  "short_name": "Mandelbrot",
+  "description": "Deep-zoom Mandelbrot explorer with WebGPU, perturbation theory and BLA acceleration.",
   "start_url": "/",
   "display": "standalone",
   "icons": [

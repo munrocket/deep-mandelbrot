@@ -1,25 +1,53 @@
-# deep-mandelbrot
+# DeepMandelbrot
 
-Deep-zoom Mandelbrot explorer in the browser using WebGPU and perturbation theory.
+**Deep-zoom Mandelbrot explorer with WebGPU, perturbation theory and BLA acceleration.**
 
-**[Live demo](https://mandelbrot.js.org/)**
+[![WebGPU](https://img.shields.io/badge/Rendering-WebGPU-E5A344?style=flat-square)](https://www.w3.org/TR/webgpu/)
+[![WGSL](https://img.shields.io/badge/Shaders-WGSL-8758C7?style=flat-square)](https://www.w3.org/TR/WGSL/)
+[![Live demo](https://img.shields.io/badge/Demo-mandelbrot.js.org-249B83?style=flat-square)](https://mandelbrot.js.org/)
 
-### 2do
+[Live demo](https://mandelbrot.js.org/) · [Source](https://github.com/munrocket/deep-mandelbrot)
+
+<!-- ![DeepMandelbrot WebGPU Mandelbrot deep zoom explorer](public/images/icons/og-image.jpg) -->
+
+## Features
+
+- **Deep zoom past float64** — BigDecimal reference orbits keep exact centres while the GPU evaluates nearby pixels
+- **WebGPU compute** — WGSL shaders for perturbation rendering (PT) with optional **BLA** skips at high iteration counts
+- **Shareable views** — URL hashes encode centre, scale, iterations, and mode
+- **Interactive controls** — pan/zoom, iteration and digit budgets, smooth / lolipop colouring
+- **Installable PWA** — runs locally in a WebGPU-capable browser
+
+## How it works
+
+At shallow scales the explorer behaves like a normal Mandelbrot viewer. At deeper scales it:
+
+1. Builds a high-precision **reference orbit** for one centre point (BigDecimal on the CPU)
+2. Renders the rest of the frame as **perturbation deltas** on the GPU
+3. Optionally uses **bivariate linear approximation (BLA)** to skip long stretches of the iteration when the budget is large
+
+That is the same family of techniques used by modern deep-zoom fractal software, adapted for the browser and WebGPU.
+
+## Develop & deploy
+
+```bash
+npm run dev      # local HTTPS + live reload
+npm run build    # rollup → public/build
+npm run deploy   # build + gh-pages
+```
+
+Needs a browser with [WebGPU](https://developer.mozilla.org/en-US/docs/Web/API/WebGPU_API) support.
+
+## Roadmap
 
 - [x] BigDecimal reference orbit
 - [x] WebGPU rendering
 - [x] Optimizing
 - [x] Auto iter count
+
 - [ ] New coloring
 
-### Develop & Deploy
-
-```bash
-npm run dev
-npm run deploy
-```
-
-### References
+## References
 
 1. Bruce Dawson. *Faster Fractals Through Algebra*. [[url](https://randomascii.wordpress.com/2011/08/13/faster-fractals-through-algebra/)]
 2. Jussi Harkonen. *On Smooth Fractal Coloring Techniques*. [[pdf](https://www.scribd.com/document/91355075/On-Fractal-Coloring-res)]
