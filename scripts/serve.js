@@ -17,7 +17,6 @@ const CERT_DIR = path.join(ROOT, '.certs');
 const KEY_PATH = path.join(CERT_DIR, 'key.pem');
 const CERT_PATH = path.join(CERT_DIR, 'cert.pem');
 const HOSTS_PATH = path.join(CERT_DIR, 'hosts.txt');
-// 8443 avoids macOS AirPlay Receiver on 5000
 const PREFERRED_PORT = Number(process.env.PORT) || 8443;
 const HOST = '0.0.0.0';
 const DEV = process.argv.includes('--dev');

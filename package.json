@@ -8,7 +8,7 @@
     "deploy": "npm run build && gh-pages -d public"
   },
   "dependencies": {
-    "@yaffle/bigdecimal": "^2.0.2",
+    "bigdecimal.js": "^1.7.2",
     "sirv-cli": "^0.4.4"
   },
   "devDependencies": {
