@@ -4,12 +4,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
     <meta http-equiv="X-UA-Compatible" content="ie=edge">
+    <meta name="robots" content="index, follow">
 
-    <title>DeepMandelbrot</title>
-    <meta name="description" content="Mandelbrot deep viewer in webapp. It uses WebGPU and perturbation theory acceleration.">
-    <meta name="keywords" content="mandelbrot,julia,fractal,deep,webgpu,perturbation">
-    <meta name="author" content="munsocket">
-    
+    <title>DeepMandelbrot — WebGPU Mandelbrot Deep Zoom Explorer</title>
+    <meta name="description" content="Zoom into the Mandelbrot set far past ordinary float precision. Free deep-zoom Mandelbrot explorer with WebGPU, BigDecimal reference orbits, perturbation theory and BLA acceleration. Share exact deep-zoom links.">
+    <meta name="keywords" content="Mandelbrot set, deep zoom, WebGPU, fractal explorer, perturbation theory, BLA, BigDecimal, WGSL, GPU Mandelbrot">
+    <meta name="author" content="munrocket">
+
     <!-- PWA -->
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -34,31 +35,138 @@
     <meta property="og:type" content="website">
     <meta property="og:locale" content="en_US">
     <meta property="og:site_name" content="DeepMandelbrot">
-    <meta property="og:title" content="DeepMandelbrot">
-    <meta property="og:description" content="Deep Mandelbrot fractal explorer with WebGPU and perturbation acceleration.">
+    <meta property="og:title" content="DeepMandelbrot — WebGPU Mandelbrot Deep Zoom Explorer">
+    <meta property="og:description" content="Zoom into the Mandelbrot set far past ordinary float precision. Free deep-zoom Mandelbrot explorer with WebGPU, perturbation theory and BLA acceleration. Shareable deep zooms in the browser.">
     <meta property="og:url" content="https://mandelbrot.js.org/">
     <meta property="og:image" content="https://mandelbrot.js.org/images/icons/og-image.jpg?v=20261209">
     <meta property="og:image:secure_url" content="https://mandelbrot.js.org/images/icons/og-image.jpg?v=20261209">
     <meta property="og:image:type" content="image/jpeg">
     <meta property="og:image:width" content="1200">
     <meta property="og:image:height" content="630">
-    <meta property="og:image:alt" content="DeepMandelbrot — WebGPU fractal explorer">
+    <meta property="og:image:alt" content="DeepMandelbrot — WebGPU Mandelbrot deep zoom explorer">
     <meta name="twitter:card" content="summary_large_image">
-    <meta name="twitter:title" content="DeepMandelbrot">
-    <meta name="twitter:description" content="Deep Mandelbrot fractal explorer with WebGPU and perturbation acceleration.">
+    <meta name="twitter:title" content="DeepMandelbrot — WebGPU Mandelbrot Deep Zoom Explorer">
+    <meta name="twitter:description" content="Zoom into the Mandelbrot set far past ordinary float precision. Free deep-zoom Mandelbrot explorer with WebGPU, perturbation theory and BLA acceleration.">
     <meta name="twitter:image" content="https://mandelbrot.js.org/images/icons/og-image.jpg?v=20261209">
-    <meta name="twitter:image:alt" content="DeepMandelbrot — WebGPU fractal explorer">
+    <meta name="twitter:image:alt" content="DeepMandelbrot — WebGPU Mandelbrot deep zoom explorer">
+
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "WebApplication",
+      "name": "DeepMandelbrot",
+      "alternateName": "Deep Mandelbrot",
+      "description": "Zoom into the Mandelbrot set far past ordinary float precision. Free deep-zoom Mandelbrot explorer with WebGPU, BigDecimal reference orbits, perturbation theory and BLA acceleration.",
+      "url": "https://mandelbrot.js.org/",
+      "image": "https://mandelbrot.js.org/images/icons/og-image.jpg?v=20261209",
+      "applicationCategory": "EducationalApplication",
+      "operatingSystem": "Any modern web browser with WebGPU",
+      "browserRequirements": "requires WebGPU support",
+      "isAccessibleForFree": true,
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
+      "author": {
+        "@type": "Person",
+        "name": "munrocket",
+        "url": "https://github.com/munrocket"
+      },
+      "codeRepository": "https://github.com/munrocket/deep-mandelbrot",
+      "inLanguage": "en",
+      "about": {
+        "@type": "Thing",
+        "name": "Mandelbrot set",
+        "sameAs": "https://en.wikipedia.org/wiki/Mandelbrot_set"
+      },
+      "keywords": [
+        "Mandelbrot set",
+        "deep zoom",
+        "WebGPU",
+        "perturbation theory",
+        "BLA",
+        "fractal explorer"
+      ]
+    }
+    </script>
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareSourceCode",
+      "name": "deep-mandelbrot",
+      "description": "Open-source WebGPU Mandelbrot deep-zoom explorer with BigDecimal reference orbits, perturbation rendering, and optional BLA skips.",
+      "url": "https://github.com/munrocket/deep-mandelbrot",
+      "codeRepository": "https://github.com/munrocket/deep-mandelbrot",
+      "programmingLanguage": ["JavaScript", "WGSL", "Svelte"],
+      "runtimePlatform": "WebGPU",
+      "license": "https://github.com/munrocket/deep-mandelbrot/blob/master/LICENSE"
+    }
+    </script>
 
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/bulma/0.7.2/css/bulma.min.css">
     <link rel="stylesheet" href="/build/bundle.css">
     <script defer src="/build/bundle.js"></script>
+    <style>
+      /* Crawlable copy for search engines; clipped so the fullscreen explorer stays the UI. */
+      .seo-copy {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+      }
+    </style>
   </head>
 
   <body>
 
+    <article class="seo-copy">
+      <h1>DeepMandelbrot — WebGPU Mandelbrot Deep Zoom Explorer</h1>
+      <p>
+        DeepMandelbrot is a free Mandelbrot set explorer that runs in the browser.
+        It uses WebGPU compute shaders, a high-precision BigDecimal reference orbit,
+        perturbation theory for per-pixel deltas, and optional bivariate linear
+        approximation (BLA) skips so deep zooms stay interactive past ordinary
+        64-bit floating-point limits.
+      </p>
+      <h2>How deep zoom works here</h2>
+      <p>
+        Ordinary float64 runs out of precision around 10¹⁴× magnification.
+        DeepMandelbrot keeps exact decimal camera coordinates, computes one
+        high-precision reference trajectory on the CPU, then evaluates nearby
+        pixels on the GPU as small displacements. Shareable URL hashes preserve
+        centre, scale, iteration budget, and algorithm mode (perturbation or BLA).
+      </p>
+      <h2>Related WebGPU Mandelbrot projects</h2>
+      <p>
+        For real-world examples of this approach in action, check out
+        <a href="https://synapticspiral.nz/mandelbrot-gpu-deep-zoom-performance.html">Synaptic Spiral's Mandelbrot GPU Deep Zoom Performance notes</a>,
+        <a href="https://github.com/LeandroSQ/js-mandelbrot">LeandroSQ's js-mandelbrot repository on GitHub</a>,
+        and a discussion on
+        <a href="https://www.reddit.com/r/webgpu/comments/1wxax4v/deepgpu_zoomer_possibly_the_fastest_deepest/">Reddit's r/webgpu community</a>
+        where DeepGPU Zoomer's perturbation and wide GPU arithmetic setup for deep zooms is highlighted.
+      </p>
+      <p>
+        Source code:
+        <a href="https://github.com/munrocket/deep-mandelbrot">github.com/munrocket/deep-mandelbrot</a>.
+        Live demo: <a href="https://mandelbrot.js.org/">mandelbrot.js.org</a>.
+      </p>
+    </article>
+
     <noscript>
       <div>
-        Oops! Javascript required here! Allow it and try again!
+        <h1>DeepMandelbrot</h1>
+        <p>
+          JavaScript and WebGPU are required. This is a free deep-zoom Mandelbrot
+          explorer with WebGPU, perturbation theory and BLA acceleration.
+          See the <a href="https://github.com/munrocket/deep-mandelbrot">GitHub repository</a>
+          for source and setup.
+        </p>
       </div>
     </noscript>
 
@@ -104,7 +212,7 @@
     <script>
       window.dataLayer = window.dataLayer || [];
       function gtag(){dataLayer.push(arguments);}
-      gtag('js', new Date()); 
+      gtag('js', new Date());
       gtag('config', 'UA-132550679-1');
     </script> -->
 
