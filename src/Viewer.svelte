@@ -660,7 +660,7 @@
       e.preventDefault();
       // Apply zoom live; full-res recompute after wheel idle.
       const pos = getPos(e);
-      const factor = Math.pow(2, -e.deltaY / 200);
+      const factor = Math.pow(2, e.deltaY / 200);
       applyZoomToward(pos, factor);
       clearTimeout(wheelTimer);
       clearTimeout(redrawTimer);
