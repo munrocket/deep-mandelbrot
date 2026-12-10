@@ -10,12 +10,12 @@
 	let showMode = 'PT';
 	let showTiming = '…';
 	let coloring = 'smooth';
-	let useScout = true;
+	let searchMethod = 'scouts';
 	let onBumpIters = (_dir) => {};
 	let onBumpDigits = (_dir) => {};
 	let onColoringChange = () => {};
 	let onModeChange = () => {};
-	let onScoutChange = () => {};
+	let onSearchChange = () => {};
 </script>
 
 <main>
@@ -28,12 +28,12 @@
 		bind:showMode
 		bind:showTiming
 		bind:coloring
-		bind:useScout
+		bind:searchMethod
 		bind:onBumpIters
 		bind:onBumpDigits
 		bind:onColoringChange
 		bind:onModeChange
-		bind:onScoutChange
+		bind:onSearchChange
 	/>
 	<Footer
 		{showIters}
@@ -41,12 +41,12 @@
 		bind:showMode
 		{showTiming}
 		bind:coloring
-		bind:useScout
+		bind:searchMethod
 		{onBumpIters}
 		{onBumpDigits}
 		{onColoringChange}
 		{onModeChange}
-		{onScoutChange}
+		{onSearchChange}
 	/>
 </main>
 

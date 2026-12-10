@@ -101,10 +101,6 @@ fn smax(a: f32e, b: f32e) -> f32e {
   return b;
 }
 
-fn load_sigma() -> f32e {
-  return fnorm(f32e(u.pixel_scale, u.pixel_scale_exp));
-}
-
 fn mag2_e(x: f32e, y: f32e) -> f32e {
   return add(mul(x, x), mul(y, y));
 }
@@ -159,5 +155,9 @@ fn soft_lt_s(a: f32e, b: f32e) -> bool {
     return a.e < b.e;
   }
   return a.m < b.m;
+}
+
+fn load_sigma() -> f32e {
+  return fnorm(f32e(u.pixel_scale, u.pixel_scale_exp));
 }
 `;

@@ -3,4 +3,4 @@ public/build
 reference
 .certs
 .DS_Store
-/test/screenshots
+test/e2e/screenshots

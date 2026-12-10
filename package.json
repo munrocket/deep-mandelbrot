@@ -13,7 +13,7 @@
     "test:bla-eps": "node --experimental-detect-module test/cpu/sweep-bla-eps.mjs"
   },
   "dependencies": {
-    "bigdecimal.js": "^1.7.2",
+    "@naviary/bigdecimal": "^1.0.1",
     "sirv-cli": "^0.4.4"
   },
   "devDependencies": {
@@ -24,7 +24,7 @@
     "rollup": "^1.20.0",
     "rollup-plugin-livereload": "^1.0.0",
     "rollup-plugin-svelte": "^5.0.3",
-    "rollup-plugin-terser": "^7.0.1",
+    "rollup-plugin-terser": "^5.3.1",
     "svelte": "^3.0.0"
   }
 }

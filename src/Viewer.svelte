@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import {
     bd, prepareView, add, sub, mul, div, rounding, digitsForScale, toNumber,
-    autoIterations, searchOriginFromPrevImage,
+    autoIterations, searchOriginFromPrevImage, searchOriginNewtonRaphson,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep,
   } from './deepzoom/index.js';
   import { createRenderer } from './deepzoom/webgpu.js';
@@ -31,13 +31,13 @@
   export let showMode = 'PT';
   export let showTiming = '…';
   export let coloring = 'smooth';
-  /** Optional low-res GPU scout for reference picking (default on; off = prev-image/center). */
-  export let useScout = true;
+  /** Reference search: scouts, then previous image, then Newton–Raphson. */
+  export let searchMethod = 'scouts';
   export let onBumpIters = (_dir) => {};
   export let onBumpDigits = (_dir) => {};
   export let onColoringChange = () => {};
   export let onModeChange = () => {};
-  export let onScoutChange = () => {};
+  export let onSearchChange = () => {};
 
   let gpuCanvas;
   let controlCanvas;
@@ -50,9 +50,17 @@
     : null;
   const exportLognu = !!(searchParams && searchParams.get('export') === 'lognu');
   const lockMode = exportLognu;
-  // Default on; ?scout=0 (or footer) opts out. Export/fixtures force off.
-  if (searchParams && searchParams.get('scout') === '0') useScout = false;
-  if (exportLognu) useScout = false;
+  // Default scouts. ?search=image|newton|scouts selects a method.
+  // ?scout=0 keeps the old opt-out and starts from previous image.
+  // Export/fixtures stay on the deterministic image/center path.
+  const searchParam = searchParams && searchParams.get('search');
+  if (searchParam === 'image' || searchParam === 'newton' || searchParam === 'scouts') {
+    searchMethod = searchParam;
+  } else if (searchParam === 'newtone') {
+    searchMethod = 'newton';
+  }
+  if (searchParams && searchParams.get('scout') === '0') searchMethod = 'image';
+  if (exportLognu) searchMethod = 'image';
 
   const loadedAim = readAimFromLocation();
   let aim = loadedAim || DEFAULT_AIM();
@@ -192,18 +200,14 @@
     }
 
     /** 10×10 probes into previous G-buffer (interior 2×2, else max-lognu) — no Mandelbrot. */
-    function searchFromPrevImage() {
-      if (!prevGbuffer || !prevGbufferAim) {
-        return { origin: { x: aim.x, y: aim.y }, method: 'center', probes: [] };
-      }
-      const found = searchOriginFromPrevImage(prevGbufferAim, prevGbuffer, aim, {
+    function searchFromPrevImage(viewAim = aim) {
+      if (!prevGbuffer || !prevGbufferAim) return null;
+      const found = searchOriginFromPrevImage(prevGbufferAim, prevGbuffer, viewAim, {
         probes: 10,
         repeats: 4,
         shrink: 3,
       });
-      if (!found) {
-        return { origin: { x: aim.x, y: aim.y }, method: 'center', probes: [] };
-      }
+      if (!found) return null;
       return {
         origin: { x: found.x, y: found.y },
         method: found.method,
@@ -211,12 +215,29 @@
       };
     }
 
-    function pickOrigin() {
-      const key = aimKey(aim);
+    function searchFromNewton(viewAim = aim, imax = prevIters, dig = currentDigits()) {
+      const found = searchOriginNewtonRaphson(viewAim, { maxIters: imax, digits: dig });
+      return {
+        origin: { x: found.x, y: found.y },
+        method: found.method || 'newton',
+        probes: found.probes || [],
+        peakIters: found.peakIters || 0,
+      };
+    }
+
+    /** Previous image when available, otherwise Newton–Raphson. */
+    function searchFromImageOrNewton(viewAim = aim, imax = prevIters, dig = currentDigits()) {
+      return searchFromPrevImage(viewAim) || searchFromNewton(viewAim, imax, dig);
+    }
+
+    function pickOrigin(viewAim = aim) {
+      const key = aimKey(viewAim);
       if (cachedOrigin && cachedAimKey === key) {
         return { origin: cachedOrigin, method: 'cached', probes: searchProbes };
       }
-      return searchFromPrevImage();
+      const img = searchFromPrevImage(viewAim);
+      if (img) return img;
+      return { origin: { x: viewAim.x, y: viewAim.y }, method: 'center', probes: [] };
     }
 
     /**
@@ -257,7 +278,8 @@
       } else if (cachedOrigin) {
         seedOrigin = cachedOrigin;
       } else {
-        seedOrigin = searchFromPrevImage().origin;
+        const seed = searchFromPrevImage(viewAim);
+        seedOrigin = seed ? seed.origin : centerOrigin;
       }
 
       // Orbit only needs scoutImax for the low-res pass (full-res re-prepares later).
@@ -278,11 +300,8 @@
       const scoutMs = performance.now() - t0;
 
       if (!winner || !(winner.maxIter > 0)) {
-        if (zoomIn) {
-          return { origin: centerOrigin, method: 'center', probes: [], scoutMs };
-        }
-        const fb = searchFromPrevImage();
-        return { origin: fb.origin, method: fb.method || 'center', probes: fb.probes || [], scoutMs };
+        const fb = searchFromImageOrNewton(viewAim, imax, dig);
+        return { origin: fb.origin, method: fb.method || 'newton', probes: fb.probes || [], scoutMs };
       }
 
       const found = originFromScoutPixel(
@@ -418,17 +437,21 @@
       let scoutMs = 0;
       if (sameView) {
         originInfo = { origin: cachedOrigin, method: 'cached', probes: searchProbes };
-      } else if (useScout && !exportLognu) {
+      } else if (exportLognu) {
+        // Fixtures keep prev-image, then view center, so goldens stay deterministic.
+        originInfo = pickOrigin(snap);
+      } else if (searchMethod === 'newton') {
+        originInfo = searchFromNewton(snap, imax, dig);
+      } else if (searchMethod === 'image') {
+        originInfo = searchFromImageOrNewton(snap, imax, dig);
+      } else {
         try {
           originInfo = await pickOriginViaScout(imax, dig, snap);
           scoutMs = originInfo.scoutMs || 0;
         } catch (scoutErr) {
           console.warn('GPU scout failed, falling back:', scoutErr);
-          originInfo = searchFromPrevImage();
+          originInfo = searchFromImageOrNewton(snap, imax, dig);
         }
-      } else {
-        // Ordinary path: center / prev-image only. Full-res compute never tracks winners.
-        originInfo = pickOrigin();
       }
       if (!sameView) {
         searchProbes = originInfo.probes || [];
@@ -768,9 +791,13 @@
       scheduleDraw();
     };
 
-    onScoutChange = () => {
+    onSearchChange = () => {
       pendingWinner = null;
-      if (exportLognu) useScout = false;
+      cachedOrigin = null;
+      cachedAimKey = null;
+      preparedCache.key = null;
+      preparedCache.entry = null;
+      if (exportLognu) searchMethod = 'image';
       scheduleDraw();
     };
 

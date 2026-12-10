@@ -4,12 +4,12 @@
   export let showMode = 'PT';
   export let showTiming = '…';
   export let coloring = 'smooth';
-  export let useScout = true;
+  export let searchMethod = 'scouts';
   export let onBumpIters = (_dir) => {};
   export let onBumpDigits = (_dir) => {};
   export let onColoringChange = () => {};
   export let onModeChange = () => {};
-  export let onScoutChange = () => {};
+  export let onSearchChange = () => {};
 </script>
 
 <!-- Avoid Bulma's .footer (huge padding); keep a flat status bar. -->
@@ -54,19 +54,17 @@
     </select>
   </div>
 
-  <div class="tweak" title="Optional 128×128 GPU scout for reference origin (off = prev-image/center)">
-    <span class="tweak-label">scout</span>
+  <div class="tweak" title="Reference search: scouts, previous image, or Newton–Raphson">
+    <span class="tweak-label">search</span>
     <select
       class="tweak-select"
-      value={useScout ? 'on' : 'off'}
-      on:change={(e) => {
-        useScout = e.currentTarget.value === 'on';
-        onScoutChange();
-      }}
-      aria-label="GPU scout reference"
+      bind:value={searchMethod}
+      on:change={() => onSearchChange()}
+      aria-label="Reference search method"
     >
-      <option value="off">off</option>
-      <option value="on">on</option>
+      <option value="scouts">scouts</option>
+      <option value="image">image</option>
+      <option value="newton">newton</option>
     </select>
   </div>
 
@@ -81,7 +79,9 @@
     flex-shrink: 0;
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 0.6rem;
+    row-gap: 0.25rem;
     padding: 0.35rem 0.65rem;
     padding-bottom: max(0.35rem, env(safe-area-inset-bottom));
     background: #000;

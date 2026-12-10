@@ -3,7 +3,7 @@
  * perturbation + BLA (GPU). Series approximation is intentionally omitted.
  */
 export { bd, rounding, digitsForScale, toNumber, add, sub, mul, div } from './bd.js';
-export { searchOriginFromPrevImage, autoIterations } from './search.js';
+export { searchOriginFromPrevImage, searchOriginNewtonRaphson, autoIterations } from './search.js';
 export {
   originFromScoutPixel,
   shouldUpgradeOrigin,

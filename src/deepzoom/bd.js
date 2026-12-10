@@ -1,13 +1,291 @@
 /**
- * BigDecimal helpers for deep zoom (bigdecimal.js).
+ * BigDecimal helpers for deep zoom (@naviary/bigdecimal).
  * Floating-point style: round to significant digits with half-even.
  */
-import { Big, BigDecimal, MC, RoundingMode } from 'bigdecimal.js';
+import {
+  add as bdAdd,
+  subtract as bdSub,
+  multiplyFloating,
+  divideFloating,
+  compare,
+  fromNumber,
+  fromBigInt,
+  setPrecision,
+  toExactString,
+  log10,
+  abs,
+} from '@naviary/bigdecimal';
 
-export { BigDecimal };
+const LOG2_10 = Math.log2(10);
+
+function isBD(v) {
+  return v != null && typeof v === 'object' && typeof v.bigint === 'bigint' && typeof v.divex === 'number';
+}
+
+function wrap(raw, sig) {
+  const o = { bigint: raw.bigint, divex: raw.divex };
+  if (sig != null) o.sig = sig;
+  o.toString = function toString() {
+    return formatBD(this);
+  };
+  return o;
+}
+
+function withDivex(x, divex) {
+  const c = { bigint: x.bigint, divex: x.divex };
+  if (c.divex !== divex) setPrecision(c, divex);
+  return c;
+}
+
+function mantissaBits(digits) {
+  return Math.ceil(Math.max(2, digits | 0) * LOG2_10) + 16;
+}
+
+function pow10(n) {
+  return 10n ** BigInt(n);
+}
+
+function divRoundHalfEven(num, den) {
+  if (den < 0n) {
+    num = -num;
+    den = -den;
+  }
+  let q = num / den;
+  let r = num % den;
+  if (r === 0n) return q;
+  const neg = num < 0n;
+  const ar = neg ? -r : r;
+  const twice = ar * 2n;
+  if (twice > den) return neg ? q - 1n : q + 1n;
+  if (twice < den) return q;
+  if ((q & 1n) === 0n) return q;
+  return neg ? q - 1n : q + 1n;
+}
+
+function significantDigitsOf(str) {
+  let s = String(str).trim().replace(/^[+-]/, '');
+  s = s.replace(/[eE][+-]?\d+$/, '');
+  s = s.replace('.', '').replace(/^0+/, '');
+  return Math.max(1, s.length || 1);
+}
+
+function fromDecimalString(input, bits) {
+  let str = String(input).trim();
+  if (!str) throw new Error(`Invalid decimal: ${input}`);
+  let sign = 1n;
+  if (str[0] === '+') str = str.slice(1);
+  else if (str[0] === '-') {
+    sign = -1n;
+    str = str.slice(1);
+  }
+  let exp = 0;
+  const em = str.match(/[eE]([+-]?\d+)$/);
+  if (em) {
+    exp = parseInt(em[1], 10);
+    str = str.slice(0, em.index);
+  }
+  if (!/^\d*\.?\d+$/.test(str) && !/^\d+\.$/.test(str) && !/^\d+$/.test(str)) {
+    throw new Error(`Invalid decimal: ${input}`);
+  }
+  if (str === '.' || str === '') throw new Error(`Invalid decimal: ${input}`);
+  const parts = str.split('.');
+  if (parts.length > 2) throw new Error(`Invalid decimal: ${input}`);
+  const ip = parts[0] || '0';
+  const fp = parts[1] || '';
+  if (!/^\d*$/.test(ip) || !/^\d*$/.test(fp)) throw new Error(`Invalid decimal: ${input}`);
+  const digits = (ip + fp).replace(/^0+/, '') || '0';
+  const mant = BigInt(digits);
+  const e10 = exp - fp.length;
+  const needed = bitsForDecimal(significantDigitsOf(input), e10, digits.length);
+  const useBits = bits != null ? Math.max(bits, needed) : needed;
+  let scaled;
+  if (mant === 0n) {
+    scaled = 0n;
+  } else if (e10 >= 0) {
+    scaled = (mant * pow10(e10)) << BigInt(useBits);
+  } else {
+    scaled = divRoundHalfEven(mant << BigInt(useBits), pow10(-e10));
+  }
+  return wrap({ bigint: sign * scaled, divex: useBits }, significantDigitsOf(input));
+}
+
+function bitsForDecimal(sigDigits, e10, mantDigits = sigDigits) {
+  const digits = Math.max(1, sigDigits | 0, mantDigits | 0);
+  // Keep extra relative precision so later significant-digit rounding stays stable.
+  const keep = Math.max(digits + 32, 288);
+  const sigBits = Math.ceil(keep * LOG2_10) + 32;
+  const log10mag = (mantDigits > 0 ? mantDigits - 1 : 0) + e10;
+  const fracForMag = log10mag < 0 ? Math.ceil(-log10mag * LOG2_10) : 0;
+  return Math.max(96, sigBits + fracForMag);
+}
+
+function fromJsNumber(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n)) {
+    throw new Error(`Invalid number: ${n}`);
+  }
+  const a = Math.abs(n);
+  const magPlaces = a > 0 ? Math.max(0, Math.ceil(-Math.log10(a))) : 0;
+  const bits = Math.max(96, Math.ceil((magPlaces + 24) * LOG2_10) + 32);
+  const raw = fromNumber(n, bits);
+  const sig = n === 0 ? 1 : Math.max(1, significantDigitsOf(String(n)));
+  return wrap(raw, sig);
+}
+
+/**
+ * Round a plain decimal string to `digits` significant digits, half-even.
+ * @returns {string}
+ */
+function roundSigString(raw, digits) {
+  const sig = Math.max(1, digits | 0);
+  let s = String(raw).trim();
+  let neg = false;
+  if (s[0] === '-') {
+    neg = true;
+    s = s.slice(1);
+  } else if (s[0] === '+') {
+    s = s.slice(1);
+  }
+  if (/[eE]/.test(s)) {
+    // Exact strings from the library are plain decimals; scientific input is normalized first.
+    s = fromDecimalString((neg ? '-' : '') + s).toString();
+    if (s[0] === '-') {
+      neg = true;
+      s = s.slice(1);
+    } else {
+      neg = false;
+    }
+  }
+  const dot = s.indexOf('.');
+  const ip = (dot < 0 ? s : s.slice(0, dot)).replace(/^0+/, '') || '0';
+  const fp = dot < 0 ? '' : s.slice(dot + 1);
+  const point = (dot < 0 ? s : s.slice(0, dot)).length;
+  const all = (dot < 0 ? s : s.slice(0, dot) + fp) || '0';
+  const lead = all.search(/[1-9]/);
+  if (lead < 0) return '0';
+  let exp = point - lead - 1;
+  let body = all.slice(lead);
+  if (body.length < sig) body = body.padEnd(sig, '0');
+  let keep = body.slice(0, sig);
+  const rest = body.slice(sig);
+  if (rest.length) {
+    const next = rest[0];
+    const tail = rest.slice(1);
+    const tailNonZero = /[1-9]/.test(tail);
+    let roundUp = false;
+    if (next > '5' || (next === '5' && tailNonZero)) roundUp = true;
+    else if (next === '5' && !tailNonZero) {
+      const last = keep.charCodeAt(keep.length - 1) - 48;
+      roundUp = (last & 1) === 1;
+    } else if (next > '5') roundUp = true;
+    if (roundUp) {
+      const arr = keep.split('');
+      let i = arr.length - 1;
+      while (i >= 0) {
+        if (arr[i] !== '9') {
+          arr[i] = String(Number(arr[i]) + 1);
+          break;
+        }
+        arr[i] = '0';
+        i--;
+      }
+      keep = arr.join('');
+      if (i < 0) {
+        keep = '1' + keep.slice(0, sig - 1);
+        exp += 1;
+      }
+    }
+  }
+  keep = keep.replace(/0+$/, '') || '0';
+  if (keep === '0') return '0';
+  let out;
+  if (exp >= 0) {
+    const intDigits = exp + 1;
+    if (keep.length <= intDigits) out = keep.padEnd(intDigits, '0');
+    else out = `${keep.slice(0, intDigits)}.${keep.slice(intDigits)}`;
+  } else {
+    out = `0.${'0'.repeat(-exp - 1)}${keep}`;
+  }
+  if (out.includes('.')) out = out.replace(/\.?0+$/, '');
+  if (out === '' || out === '-0') return '0';
+  return neg ? `-${out}` : out;
+}
+
+function formatPlaces(x, places) {
+  const exact = toExactString(x);
+  if (places <= 0) return roundSigString(exact, Math.max(1, significantDigitsOf(exact)));
+  // Round to a fixed number of decimal places, then trim.
+  let s = exact;
+  let neg = false;
+  if (s[0] === '-') {
+    neg = true;
+    s = s.slice(1);
+  }
+  const dot = s.indexOf('.');
+  const ip = dot < 0 ? s : s.slice(0, dot);
+  let fp = dot < 0 ? '' : s.slice(dot + 1);
+  if (fp.length <= places) {
+    let out = places > 0 && fp.length ? `${ip}.${fp}`.replace(/\.?0+$/, '') : ip;
+    if (out.includes('.')) out = out.replace(/0+$/, '').replace(/\.$/, '');
+    return (neg && out !== '0' ? '-' : '') + (out || '0');
+  }
+  const head = fp.slice(0, places);
+  const rest = fp.slice(places);
+  let digits = (ip + head).split('');
+  const next = rest[0] || '0';
+  const tailNonZero = /[1-9]/.test(rest.slice(1));
+  let roundUp = next > '5' || (next === '5' && tailNonZero);
+  if (next === '5' && !tailNonZero) {
+    const last = digits[digits.length - 1];
+    roundUp = ((last.charCodeAt(0) - 48) & 1) === 1;
+  }
+  if (roundUp) {
+    let i = digits.length - 1;
+    while (i >= 0) {
+      if (digits[i] !== '9') {
+        digits[i] = String(Number(digits[i]) + 1);
+        break;
+      }
+      digits[i] = '0';
+      i--;
+    }
+    if (i < 0) digits.unshift('1');
+  }
+  const joined = digits.join('');
+  const fracLen = places;
+  const intPart = joined.length > fracLen ? joined.slice(0, joined.length - fracLen) : '0';
+  let fracPart = joined.length > fracLen ? joined.slice(joined.length - fracLen) : joined.padStart(fracLen, '0');
+  fracPart = fracPart.replace(/0+$/, '');
+  const intNorm = intPart.replace(/^0+/, '') || '0';
+  let out = fracPart ? `${intNorm}.${fracPart}` : intNorm;
+  return (neg && out !== '0' ? '-' : '') + out;
+}
+
+function formatBD(x) {
+  if (x.bigint === 0n) return '0';
+  const exact = toExactString(x);
+  if (x.sig != null) return roundSigString(exact, x.sig);
+  const places = Math.max(0, Math.floor(x.divex * Math.log10(2)));
+  return formatPlaces(x, places);
+}
+
+function roundSignificant(x, digits) {
+  const sig = Math.max(2, digits | 0);
+  if (x.bigint === 0n) return wrap({ bigint: 0n, divex: x.divex }, sig);
+  const rounded = roundSigString(toExactString(x), sig);
+  const parsed = fromDecimalString(rounded, mantissaBits(sig));
+  parsed.sig = sig;
+  return parsed;
+}
+
+function digitsOf(r) {
+  if (r && typeof r === 'object' && r.digits != null) return r.digits;
+  if (typeof r === 'number') return r;
+  return 16;
+}
 
 export function rounding(digits) {
-  return MC(Math.max(2, digits | 0), RoundingMode.HALF_EVEN);
+  const d = Math.max(2, digits | 0);
+  return { digits: d, bits: mantissaBits(d) };
 }
 
 /**
@@ -15,47 +293,99 @@ export function rounding(digits) {
  * Extra guard helps long orbits near minibrots (scale 1e-14 → 22 digits).
  */
 export function digitsForScale(hx) {
-  const s = Math.abs(Number(hx.toString ? hx.toString() : hx));
-  if (!(s > 0) || !Number.isFinite(s)) return 64;
-  return Math.max(2, Math.ceil(-Math.log10(s)) + 8);
+  const x = bd(hx);
+  const s = Math.abs(bdToNumberSafe(x));
+  let lg;
+  if (s > 0 && Number.isFinite(s)) lg = -Math.log10(s);
+  else {
+    if (x.bigint === 0n) return 64;
+    const ax = x.bigint < 0n ? abs(x) : x;
+    const raw = log10(ax);
+    if (!Number.isFinite(raw)) return 64;
+    lg = -raw;
+  }
+  const nearest = Math.round(lg);
+  const use = Math.abs(lg - nearest) < 1e-9 ? nearest : lg;
+  return Math.max(2, Math.ceil(use - 1e-12) + 8);
 }
 
-export const BD0 = Big(0);
-export const BD1 = Big(1);
-export const BD2 = Big(2);
+export const BD0 = fromDecimalString('0');
+export const BD1 = fromDecimalString('1');
+export const BD2 = fromDecimalString('2');
 
 export function bd(v) {
-  if (v instanceof BigDecimal) return v;
-  return Big(v);
+  if (isBD(v)) return v;
+  if (typeof v === 'bigint') return wrap(fromBigInt(v, 80), significantDigitsOf(v.toString()));
+  if (typeof v === 'number') return fromJsNumber(v);
+  if (typeof v === 'string') return fromDecimalString(v);
+  if (v != null && typeof v.toString === 'function') return fromDecimalString(v.toString());
+  throw new Error(`Cannot convert to BigDecimal: ${v}`);
 }
 
 export function add(a, b, r) {
-  return a.add(b, r);
+  const d = digitsOf(r);
+  const bits = Math.max(a.divex, b.divex, mantissaBits(d) + 8);
+  const aa = withDivex(a, bits);
+  const bb = withDivex(b, bits);
+  return roundSignificant(bdAdd(aa, bb), d);
 }
 
 export function sub(a, b, r) {
-  return a.subtract(b, r);
+  const d = digitsOf(r);
+  const bits = Math.max(a.divex, b.divex, mantissaBits(d) + 8);
+  const aa = withDivex(a, bits);
+  const bb = withDivex(b, bits);
+  return roundSignificant(bdSub(aa, bb), d);
 }
 
 export function mul(a, b, r) {
-  return a.multiply(b, r);
+  const d = digitsOf(r);
+  if (a.bigint === 0n || b.bigint === 0n) return wrap({ bigint: 0n, divex: a.divex }, Math.max(2, d | 0));
+  const bits = mantissaBits(d);
+  const aa = withDivex(a, Math.max(a.divex, bits));
+  const bb = withDivex(b, Math.max(b.divex, bits));
+  return roundSignificant(multiplyFloating(aa, bb, bits), d);
 }
 
 export function div(a, b, r) {
-  return a.divideWithMathContext(b, r);
+  const d = digitsOf(r);
+  if (b.bigint === 0n) throw new Error('Division by zero');
+  if (a.bigint === 0n) return wrap({ bigint: 0n, divex: a.divex }, Math.max(2, d | 0));
+  const bits = mantissaBits(d);
+  const aa = withDivex(a, Math.max(a.divex, bits));
+  const bb = withDivex(b, Math.max(b.divex, bits));
+  return roundSignificant(divideFloating(aa, bb, bits), d);
 }
 
 export function cmp(a, b) {
-  return a.compareTo(b);
+  return compare(a, b);
+}
+
+function bdToNumberSafe(x) {
+  if (x.bigint === 0n) return 0;
+  const neg = x.bigint < 0n;
+  const mag = neg ? -x.bigint : x.bigint;
+  const bl = mag.toString(2).length;
+  const drop = bl > 53 ? bl - 53 : 0;
+  const sig = drop ? mag >> BigInt(drop) : mag;
+  const exp2 = drop - x.divex;
+  let n = Number(sig) * 2 ** exp2;
+  if (!Number.isFinite(n)) {
+    // 2 ** exp2 overflows outside the f64 exponent range; scale in two steps.
+    n = Number(sig) * 2 ** Math.max(-1074, Math.min(1023, exp2));
+    const rest = exp2 - Math.max(-1074, Math.min(1023, exp2));
+    if (rest) n *= 2 ** rest;
+  }
+  if (Number.isFinite(n)) return neg ? -n : n;
+  if (n === 0 || Math.abs(n) < Number.MIN_VALUE) return neg ? -0 : 0;
+  return neg ? -Infinity : Infinity;
 }
 
 export function toNumber(a) {
-  try {
-    const n = a.numberValue();
-    return Number.isFinite(n) ? n : (cmp(a, BD0) < 0 ? -Infinity : Infinity);
-  } catch {
-    return cmp(a, BD0) < 0 ? -Infinity : Infinity;
-  }
+  const x = isBD(a) ? a : bd(a);
+  const n = bdToNumberSafe(x);
+  if (Number.isFinite(n)) return n;
+  return compare(x, BD0) < 0 ? -Infinity : Infinity;
 }
 
 /** Complex number with BigDecimal components. */

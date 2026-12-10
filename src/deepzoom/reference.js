@@ -22,25 +22,27 @@ function pow10(n) {
 
 /**
  * Convert BigDecimal (or numeric) to decimal fixed-point bigint: value ≈ k / 10^digits.
- * Uses unscaledValue/scale when available; falls back to plain string parse.
+ * Binary values use bigint · 2^(-divex); falls back to plain string parse.
  */
 function toDecFixed(v, digits) {
   const x = bd(v);
   try {
-    const u = x.unscaledValue();
-    const s = x.scale();
-    const mant = typeof u === 'bigint' ? u : BigInt(u.toString());
-    const shift = digits - (s | 0);
-    if (shift === 0) return mant;
-    if (shift > 0) return mant * pow10(shift);
-    const div = pow10(-shift);
-    const q = mant / div;
-    const r = mant % div;
-    const ad = r < 0n ? -r : r;
-    const half = div / 2n;
-    if (ad > half) return r < 0n ? q - 1n : q + 1n;
-    if (ad < half) return q;
-    return (q & 1n) === 0n ? q : (r < 0n ? q - 1n : q + 1n);
+    if (typeof x.bigint === 'bigint') {
+      const scale = pow10(digits);
+      let num = x.bigint * scale;
+      if (x.divex < 0) return num << BigInt(-x.divex);
+      if (x.divex === 0) return num;
+      const den = 1n << BigInt(x.divex);
+      let q = num / den;
+      let r = num % den;
+      if (r === 0n) return q;
+      const neg = num < 0n;
+      const ad = neg ? -r : r;
+      const half = den / 2n;
+      if (ad > half) return neg ? q - 1n : q + 1n;
+      if (ad < half) return q;
+      return (q & 1n) === 0n ? q : (neg ? q - 1n : q + 1n);
+    }
   } catch {
     /* fall through */
   }

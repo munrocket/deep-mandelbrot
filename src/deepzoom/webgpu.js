@@ -299,43 +299,69 @@ export async function createRenderer(canvas) {
     });
   }
 
-  function grownStorage(buffer, capacity, byteLength) {
-    const bytes = Math.max(16, (byteLength + 15) & ~15);
-    // Keep capacity if it fits; shrink only when >4× oversized to reclaim
-    // deep-zoom memory without thrashing on small size changes.
-    if (buffer && capacity >= bytes && capacity <= bytes * 4) {
-      return { buffer, capacity, reused: true };
-    }
-    if (buffer) buffer.destroy();
-    let cap = bytes;
-    if (capacity > 0 && bytes > capacity) {
-      cap = Math.max(bytes, Math.min(capacity * 2, bytes * 2));
-      cap = (cap + 15) & ~15;
-    }
-    return {
-      buffer: device.createBuffer({
-        size: cap,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      }),
-      capacity: cap,
-      reused: false,
-    };
+  /** Next power of two: 2^ceil(log2(n)). Nearby lengths share one allocation. */
+  function nextPow2(n) {
+    let v = Math.max(1, n >>> 0);
+    if ((v & (v - 1)) === 0) return v;
+    v -= 1;
+    v |= v >>> 1;
+    v |= v >>> 2;
+    v |= v >>> 4;
+    v |= v >>> 8;
+    v |= v >>> 16;
+    return (v + 1) >>> 0;
   }
 
+  function storageLimit() {
+    const limits = device.limits || {};
+    const a = limits.maxStorageBufferBindingSize || 0;
+    const b = limits.maxBufferSize || 0;
+    if (a > 0 && b > 0) return Math.min(a, b);
+    return a || b || 0;
+  }
+
+  function pow2Capacity(bytes, unit) {
+    const need = Math.max(unit, bytes);
+    const count = Math.max(1, Math.ceil(need / unit));
+    let cap = nextPow2(count) * unit;
+    const limit = storageLimit();
+    if (limit > 0 && cap > limit) {
+      cap = Math.min(limit, (need + 15) & ~15);
+    }
+    return Math.max(need, cap);
+  }
+
+  /**
+   * Orbit storage stays at one size while it still fits the upload.
+   * New allocations round sample count up to 2^ceil(log2(n)) so probe
+   * origins that escape early do not shrink and rebuild the buffer.
+   */
   function ensureOrbitBuffer(byteLength) {
-    const next = grownStorage(orbitBuffer, orbitCapacity, byteLength);
-    if (next.reused) return;
-    orbitBuffer = next.buffer;
-    orbitCapacity = next.capacity;
+    const bytes = Math.max(16, (byteLength + 15) & ~15);
+    if (orbitBuffer && orbitCapacity >= bytes) return;
+    const cap = pow2Capacity(bytes, 16);
+    if (orbitBuffer) orbitBuffer.destroy();
+    orbitBuffer = device.createBuffer({
+      size: cap,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    orbitCapacity = cap;
     uploadedOrbit = null;
     invalidateComputeGroups();
   }
 
   function ensureBlaBuffer(byteLength) {
-    const next = grownStorage(blaBuffer, blaCapacity, byteLength);
-    if (next.reused) return;
-    blaBuffer = next.buffer;
-    blaCapacity = next.capacity;
+    const bytes = Math.max(16, (byteLength + 15) & ~15);
+    // BLA tables grow and shrink with the orbit. Keep the allocation while
+    // it fits so probe redraws do not destroy and recreate the buffer.
+    if (blaBuffer && blaCapacity >= bytes) return;
+    const cap = pow2Capacity(bytes, 16);
+    if (blaBuffer) blaBuffer.destroy();
+    blaBuffer = device.createBuffer({
+      size: cap,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    blaCapacity = cap;
     uploadedBla = null;
     invalidateComputeGroups();
   }

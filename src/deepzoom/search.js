@@ -2,10 +2,11 @@
  * Reference-point search and auto iteration budget for deep-zoom Mandelbrot.
  *
  * searchOriginFromPrevImage: 10×10 probes into prior G-buffer (interior then max-lognu).
+ * searchOriginNewtonRaphson: nucleus of a nearby hyperbolic component via Newton–Raphson.
  * autoIterations: Distance Estimation Hybrid (scale floor + DE probes + local double).
  */
 import {
-  BD0, add, sub, mul, bd, rounding, digitsForScale, cmp, toNumber,
+  BD0, add, sub, mul, div, bd, rounding, digitsForScale, cmp, toNumber,
 } from './bd.js';
 import { itersForScale } from './reference.js';
 
@@ -480,4 +481,390 @@ function probeDE_BD(Cx, Cy, maxIters, r) {
     dy = ndy;
   }
   return { n: maxIters, escaped: false, dist: 0 };
+}
+
+/**
+ * Periods where the critical orbit comes closest to 0.
+ * Prefer the earliest local minima near the global minimum (fundamental period).
+ */
+function periodsFromRadii(r2s, nDone, best, bestN) {
+  const thresh = best * 16 + 1e-30;
+  const found = [];
+  for (let n = 1; n <= nDone; n++) {
+    const r2 = r2s[n];
+    if (!Number.isFinite(r2)) continue;
+    const prev = n > 1 ? r2s[n - 1] : Infinity;
+    const next = n < nDone ? r2s[n + 1] : Infinity;
+    if (r2 <= prev && r2 <= next && r2 <= thresh) {
+      found.push(n);
+      if (found.length >= 3) break;
+    }
+  }
+  if (bestN >= 1 && !found.includes(bestN)) found.push(bestN);
+  if (found.length === 0) found.push(Math.max(1, bestN | 0));
+  return found.slice(0, 3);
+}
+
+function estimatePeriodF(cx, cy, maxIters) {
+  let zx = 0;
+  let zy = 0;
+  const r2s = new Float64Array(maxIters + 1);
+  let best = Infinity;
+  let bestN = 1;
+  let nDone = 0;
+  for (let n = 1; n <= maxIters; n++) {
+    const xx = zx * zx;
+    const yy = zy * zy;
+    zy = 2 * zx * zy + cy;
+    zx = xx - yy + cx;
+    const r2 = zx * zx + zy * zy;
+    r2s[n] = r2;
+    nDone = n;
+    if (r2 < best) {
+      best = r2;
+      bestN = n;
+    }
+    if (!(r2 <= 256) || !Number.isFinite(r2)) break;
+  }
+  return {
+    periods: periodsFromRadii(r2s, nDone, best, bestN),
+    iters: nDone,
+    escaped: nDone < maxIters || !(r2s[nDone] <= 256),
+  };
+}
+
+function dwellF(cx, cy, maxIters) {
+  let zx = 0;
+  let zy = 0;
+  for (let n = 1; n <= maxIters; n++) {
+    const xx = zx * zx;
+    const yy = zy * zy;
+    zy = 2 * zx * zy + cy;
+    zx = xx - yy + cx;
+    const r2 = zx * zx + zy * zy;
+    if (!(r2 <= 256) || !Number.isFinite(r2)) return n;
+  }
+  return maxIters;
+}
+
+/**
+ * Newton–Raphson on f_c^p(0) = 0.
+ * z ← z² + c, dz/dc ← 2 z dz/dc + 1, then c ← c − z_p / z_p′.
+ */
+function newtonNucleusF(cx, cy, period, maxSteps, stepTol) {
+  let x = cx;
+  let y = cy;
+  for (let s = 0; s < maxSteps; s++) {
+    let zx = 0;
+    let zy = 0;
+    let dx = 0;
+    let dy = 0;
+    let diverged = false;
+    for (let i = 0; i < period; i++) {
+      const ndx = 2 * (zx * dx - zy * dy) + 1;
+      const ndy = 2 * (zx * dy + zy * dx);
+      const nzx = zx * zx - zy * zy + x;
+      const nzy = 2 * zx * zy + y;
+      zx = nzx;
+      zy = nzy;
+      dx = ndx;
+      dy = ndy;
+      const mag = zx * zx + zy * zy;
+      if (!Number.isFinite(mag) || mag > 1e12) {
+        diverged = true;
+        break;
+      }
+    }
+    if (diverged) return null;
+    const denom = dx * dx + dy * dy;
+    if (!(denom > 0) || !Number.isFinite(denom)) return null;
+    const sx = (zx * dx + zy * dy) / denom;
+    const sy = (zy * dx - zx * dy) / denom;
+    const step = Math.hypot(sx, sy);
+    if (!Number.isFinite(step) || step > 64) return null;
+    x -= sx;
+    y -= sy;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    if (step <= stepTol) break;
+  }
+
+  let zx = 0;
+  let zy = 0;
+  for (let i = 0; i < period; i++) {
+    const nzx = zx * zx - zy * zy + x;
+    zy = 2 * zx * zy + y;
+    zx = nzx;
+  }
+  const residual = Math.hypot(zx, zy);
+  if (!(residual < 1e-3)) return null;
+  return { x, y, period, residual };
+}
+
+function estimatePeriodBD(Cx, Cy, maxIters, r) {
+  let zx = BD0;
+  let zy = BD0;
+  const two = bd(2);
+  const r2s = new Float64Array(maxIters + 1);
+  let best = Infinity;
+  let bestN = 1;
+  let nDone = 0;
+  for (let n = 1; n <= maxIters; n++) {
+    const xx = mul(zx, zx, r);
+    const yy = mul(zy, zy, r);
+    const xy2 = mul(mul(zx, zy, r), two, r);
+    zx = add(sub(xx, yy, r), Cx, r);
+    zy = add(xy2, Cy, r);
+    const fx = toNumber(zx);
+    const fy = toNumber(zy);
+    const r2 = fx * fx + fy * fy;
+    r2s[n] = r2;
+    nDone = n;
+    if (r2 < best) {
+      best = r2;
+      bestN = n;
+    }
+    if (!(r2 <= 256) || !Number.isFinite(r2)) break;
+  }
+  return {
+    periods: periodsFromRadii(r2s, nDone, best, bestN),
+    iters: nDone,
+    escaped: nDone < maxIters || !(r2s[nDone] <= 256),
+  };
+}
+
+function dwellBD(Cx, Cy, maxIters, r) {
+  let zx = BD0;
+  let zy = BD0;
+  const two = bd(2);
+  for (let n = 1; n <= maxIters; n++) {
+    const xx = mul(zx, zx, r);
+    const yy = mul(zy, zy, r);
+    const xy2 = mul(mul(zx, zy, r), two, r);
+    zx = add(sub(xx, yy, r), Cx, r);
+    zy = add(xy2, Cy, r);
+    const fx = toNumber(zx);
+    const fy = toNumber(zy);
+    const r2 = fx * fx + fy * fy;
+    if (!(r2 <= 256) || !Number.isFinite(r2)) return n;
+  }
+  return maxIters;
+}
+
+function orbitResidualBD(x, y, period, r) {
+  let zx = BD0;
+  let zy = BD0;
+  const two = bd(2);
+  for (let i = 0; i < period; i++) {
+    const xx = mul(zx, zx, r);
+    const yy = mul(zy, zy, r);
+    const xy2 = mul(mul(zx, zy, r), two, r);
+    zx = add(sub(xx, yy, r), x, r);
+    zy = add(xy2, y, r);
+  }
+  return Math.hypot(toNumber(zx), toNumber(zy));
+}
+
+function newtonNucleusBD(Cx, Cy, period, r, maxSteps, stepTol) {
+  let x = bd(Cx);
+  let y = bd(Cy);
+  const two = bd(2);
+  const one = bd(1);
+  for (let s = 0; s < maxSteps; s++) {
+    let zx = BD0;
+    let zy = BD0;
+    let dx = BD0;
+    let dy = BD0;
+    let diverged = false;
+    for (let i = 0; i < period; i++) {
+      const ndx = add(mul(two, sub(mul(zx, dx, r), mul(zy, dy, r), r), r), one, r);
+      const ndy = mul(two, add(mul(zx, dy, r), mul(zy, dx, r), r), r);
+      const xx = mul(zx, zx, r);
+      const yy = mul(zy, zy, r);
+      const xy2 = mul(mul(zx, zy, r), two, r);
+      zx = add(sub(xx, yy, r), x, r);
+      zy = add(xy2, y, r);
+      dx = ndx;
+      dy = ndy;
+      const mag = toNumber(add(mul(zx, zx, r), mul(zy, zy, r), r));
+      if (!Number.isFinite(mag) || mag > 1e12) {
+        diverged = true;
+        break;
+      }
+    }
+    if (diverged) return null;
+    const denom = add(mul(dx, dx, r), mul(dy, dy, r), r);
+    if (cmp(denom, BD0) === 0) return null;
+    const sx = div(add(mul(zx, dx, r), mul(zy, dy, r), r), denom, r);
+    const sy = div(sub(mul(zy, dx, r), mul(zx, dy, r), r), denom, r);
+    const step = Math.hypot(toNumber(sx), toNumber(sy));
+    if (!Number.isFinite(step) || step > 64) return null;
+    x = sub(x, sx, r);
+    y = sub(y, sy, r);
+    if (step <= stepTol) break;
+  }
+  const residual = orbitResidualBD(x, y, period, r);
+  if (!(residual < 1e-3)) return null;
+  return { x, y, period, residual };
+}
+
+function viewUnitOffset(aim, x, y, r) {
+  const hx = bd(aim.hx);
+  const hy = bd(aim.hy != null ? aim.hy : aim.hx);
+  const dx = toNumber(div(sub(bd(x), bd(aim.x), r), hx, r));
+  const dy = toNumber(div(sub(bd(y), bd(aim.y), r), hy, r));
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return Infinity;
+  const phi = aim.phi || 0;
+  const cos = Math.cos(phi);
+  const sin = Math.sin(phi);
+  const fx = dx * cos + dy * sin;
+  const fy = -dx * sin + dy * cos;
+  return Math.hypot(fx, fy);
+}
+
+function pickNucleus(candidates, aim, r) {
+  if (!candidates.length) return null;
+  let bestInside = null;
+  let bestNear = null;
+  let bestAny = null;
+  for (const c of candidates) {
+    const d = viewUnitOffset(aim, c.x, c.y, r);
+    const item = { ...c, dist: d };
+    if (!bestAny || d < bestAny.dist || (d === bestAny.dist && c.residual < bestAny.residual)) {
+      bestAny = item;
+    }
+    if (d <= 1.35 && (!bestInside || d < bestInside.dist)) bestInside = item;
+    if (d <= 8 && (!bestNear || d < bestNear.dist)) bestNear = item;
+  }
+  // Prefer a nucleus in or near the view; otherwise keep the closest converged one.
+  return bestInside || bestNear || bestAny;
+}
+
+function sampleViewPoint(aim, fx, fy, useFloat, r) {
+  const phi = aim.phi || 0;
+  const cos = Math.cos(phi);
+  const sin = Math.sin(phi);
+  if (useFloat) {
+    const cx0 = toNumber(bd(aim.x));
+    const cy0 = toNumber(bd(aim.y));
+    const hx = toNumber(bd(aim.hx));
+    const hy = toNumber(bd(aim.hy != null ? aim.hy : aim.hx));
+    const zx = hx * fx;
+    const zy = hy * fy;
+    return {
+      cx: cx0 + zx * cos - zy * sin,
+      cy: cy0 + zx * sin + zy * cos,
+    };
+  }
+  const win = {
+    x: bd(aim.x),
+    y: bd(aim.y),
+    hx: bd(aim.hx),
+    hy: bd(aim.hy != null ? aim.hy : aim.hx),
+  };
+  const p = viewToComplex(win, fx, fy, cos, sin, r);
+  return { Cx: p.x, Cy: p.y };
+}
+
+/**
+ * Find a reference point by Newton–Raphson on a nearby Mandelbrot nucleus.
+ * Seeds are ranked by dwell, then each candidate period is refined until
+ * the critical orbit returns to 0.
+ *
+ * @param {{ x, y, hx, hy, phi?: number }} aim
+ * @param {{ maxIters?: number, digits?: number }} [opts]
+ * @returns {{ x: any, y: any, method: string, peakIters: number, probes: {x:any,y:any}[] }}
+ */
+export function searchOriginNewtonRaphson(aim, opts = {}) {
+  const maxIters = Math.max(32, (opts.maxIters != null ? opts.maxIters : 2048) | 0);
+  const digits = opts.digits != null ? opts.digits : digitsForScale(aim.hx);
+  const hxN = Math.abs(toNumber(bd(aim.hx)));
+  const useFloat = Number.isFinite(hxN) && hxN > 1e-10;
+  const workDigits = Math.max(16, (digits | 0) + 8);
+  const r = rounding(workDigits);
+  const probes = [];
+  const found = [];
+
+  if (useFloat) {
+    const grid = 5;
+    const rankCap = Math.min(maxIters, 4096);
+    const periodCap = Math.min(maxIters, 50000);
+    const seeds = [];
+    for (let j = 0; j < grid; j++) {
+      const fy = 1 - 2 * j / (grid - 1);
+      for (let i = 0; i < grid; i++) {
+        const fx = 2 * i / (grid - 1) - 1;
+        const p = sampleViewPoint(aim, fx, fy, true, r);
+        probes.push({ x: bd(p.cx), y: bd(p.cy) });
+        seeds.push({
+          cx: p.cx,
+          cy: p.cy,
+          dwell: dwellF(p.cx, p.cy, rankCap),
+          center: i === ((grid / 2) | 0) && j === ((grid / 2) | 0),
+        });
+      }
+    }
+    seeds.sort((a, b) => (b.dwell - a.dwell) || (b.center - a.center));
+    const stepTol = Math.max(1e-14, hxN * 1e-8);
+    const tried = Math.min(4, seeds.length);
+    for (let s = 0; s < tried; s++) {
+      const seed = seeds[s];
+      const est = estimatePeriodF(seed.cx, seed.cy, periodCap);
+      for (const period of est.periods) {
+        if (!(period >= 1)) continue;
+        const nuc = newtonNucleusF(seed.cx, seed.cy, period, 32, stepTol);
+        if (nuc) found.push({ x: bd(nuc.x), y: bd(nuc.y), period: nuc.period, residual: nuc.residual });
+      }
+      if (found.length >= 3) break;
+    }
+  } else {
+    const grid = 3;
+    const rankCap = Math.min(maxIters, 2048);
+    const periodCap = Math.min(maxIters, 20000);
+    const seeds = [];
+    for (let j = 0; j < grid; j++) {
+      const fy = 1 - 2 * j / (grid - 1);
+      for (let i = 0; i < grid; i++) {
+        const fx = 2 * i / (grid - 1) - 1;
+        const p = sampleViewPoint(aim, fx, fy, false, r);
+        probes.push({ x: p.Cx, y: p.Cy });
+        seeds.push({
+          Cx: p.Cx,
+          Cy: p.Cy,
+          dwell: dwellBD(p.Cx, p.Cy, rankCap, r),
+          center: i === 1 && j === 1,
+        });
+      }
+    }
+    seeds.sort((a, b) => (b.dwell - a.dwell) || (b.center - a.center));
+    const stepTol = Number.isFinite(hxN) ? Math.max(0, hxN * 1e-6) : 0;
+    const tried = Math.min(3, seeds.length);
+    for (let s = 0; s < tried; s++) {
+      const seed = seeds[s];
+      const est = estimatePeriodBD(seed.Cx, seed.Cy, periodCap, r);
+      for (const period of est.periods) {
+        if (!(period >= 1)) continue;
+        const nuc = newtonNucleusBD(seed.Cx, seed.Cy, period, r, 16, stepTol);
+        if (nuc) found.push({ x: nuc.x, y: nuc.y, period: nuc.period, residual: nuc.residual });
+      }
+      if (found.length >= 2) break;
+    }
+  }
+
+  const picked = pickNucleus(found, aim, r);
+  if (picked) {
+    return {
+      x: picked.x,
+      y: picked.y,
+      method: 'newton',
+      peakIters: picked.period | 0,
+      probes,
+    };
+  }
+  return {
+    x: bd(aim.x),
+    y: bd(aim.y),
+    method: 'newton',
+    peakIters: 0,
+    probes,
+  };
 }

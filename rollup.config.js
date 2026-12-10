@@ -7,13 +7,13 @@ import { terser } from 'rollup-plugin-terser';
 
 const production = !process.env.ROLLUP_WATCH;
 
-/** Resolve bigdecimal.js before svelte plugin (its package.json is not in exports). */
-function resolveBigdecimal() {
-	const entry = path.resolve(__dirname, 'node_modules/bigdecimal.js/lib/bigdecimal.mjs');
+/** Resolve @naviary/bigdecimal before the svelte plugin, which probes package.json. */
+function resolveNaviaryBigdecimal() {
+	const entry = path.resolve(__dirname, 'node_modules/@naviary/bigdecimal/dist/index.js');
 	return {
-		name: 'resolve-bigdecimal',
+		name: 'resolve-naviary-bigdecimal',
 		resolveId(id) {
-			if (id === 'bigdecimal.js') return entry;
+			if (id === '@naviary/bigdecimal') return entry;
 			return null;
 		}
 	};
@@ -28,7 +28,7 @@ export default {
 		file: 'public/build/bundle.js'
 	},
 	plugins: [
-		resolveBigdecimal(),
+		resolveNaviaryBigdecimal(),
 
 		svelte({
 			dev: !production,
