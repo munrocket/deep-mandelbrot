@@ -111,12 +111,13 @@ function fromDecimalString(input, bits) {
 
 function bitsForDecimal(sigDigits, e10, mantDigits = sigDigits) {
   const digits = Math.max(1, sigDigits | 0, mantDigits | 0);
-  // Keep extra relative precision so later significant-digit rounding stays stable.
-  const keep = Math.max(digits + 32, 288);
-  const sigBits = Math.ceil(keep * LOG2_10) + 32;
+  // Keep working precision at the supplied digits plus a modest guard so
+  // later significant-digit rounding stays stable, plus bits for tiny magnitudes.
+  const keep = digits + 16;
+  const sigBits = Math.ceil(keep * LOG2_10) + 16;
   const log10mag = (mantDigits > 0 ? mantDigits - 1 : 0) + e10;
   const fracForMag = log10mag < 0 ? Math.ceil(-log10mag * LOG2_10) : 0;
-  return Math.max(96, sigBits + fracForMag);
+  return Math.max(64, sigBits + fracForMag);
 }
 
 function fromJsNumber(n) {
@@ -275,6 +276,11 @@ function roundSignificant(x, digits) {
   const parsed = fromDecimalString(rounded, mantissaBits(sig));
   parsed.sig = sig;
   return parsed;
+}
+
+/** Round a coordinate to the working significant-digit budget and drop excess bits. */
+export function trimToDigits(v, digits) {
+  return roundSignificant(bd(v), digits);
 }
 
 function digitsOf(r) {

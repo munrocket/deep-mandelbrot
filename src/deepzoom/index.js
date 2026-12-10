@@ -2,7 +2,7 @@
  * Deep zoom Mandelbrot: BigDecimal reference → WebGPU storage buffer,
  * perturbation + BLA (GPU). Series approximation is intentionally omitted.
  */
-export { bd, rounding, digitsForScale, toNumber, add, sub, mul, div } from './bd.js';
+export { bd, rounding, digitsForScale, toNumber, add, sub, mul, div, trimToDigits } from './bd.js';
 export { searchOriginFromPrevImage, searchOriginNewtonRaphson, autoIterations } from './search.js';
 export {
   originFromScoutPixel,
@@ -10,7 +10,7 @@ export {
   pendingWinnerStillDeep,
 } from './scout.js';
 
-import { bd, sub, div, rounding, digitsForScale, toNumber } from './bd.js';
+import { bd, sub, div, rounding, digitsForScale, toNumber, trimToDigits } from './bd.js';
 import { computeReference, packOrbitArray, itersForScale } from './reference.js';
 import { buildBLA, packBLABuffer } from './bla.js';
 
@@ -83,9 +83,9 @@ export function prepareView(aim, maxIters, opts = {}) {
 
   let origin;
   if (opts.origin) {
-    origin = { x: bd(opts.origin.x), y: bd(opts.origin.y) };
+    origin = { x: trimToDigits(opts.origin.x, digits), y: trimToDigits(opts.origin.y, digits) };
   } else {
-    origin = { x: bd(aim.x), y: bd(aim.y) };
+    origin = { x: trimToDigits(aim.x, digits), y: trimToDigits(aim.y, digits) };
   }
 
   const key = preparedCacheKey(origin, maxIters, digits);

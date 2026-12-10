@@ -5,7 +5,7 @@
     "build": "rollup -c",
     "dev": "rollup -cw",
     "start": "node scripts/serve.js",
-    "kill": "kill $(lsof -t -i:3000)",
+    "kill": "kill $(lsof -t -i:8443)",
     "deploy": "npm run build && gh-pages -d public",
     "deploy:commit": "node scripts/deploy-commit.js",
     "make-screenshots": "node test/e2e/make-screenshots.mjs",

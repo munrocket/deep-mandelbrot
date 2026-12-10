@@ -4,7 +4,7 @@
  * scale is half-width. Aspect (hy) is fixed on draw.
  * Default view (-0.75, 0, scale=3, smooth, PT, no iters override) → empty hash.
  */
-import { bd, BD0, add, rounding, digitsForScale } from './bd.js';
+import { bd, BD0, add, rounding, digitsForScale, toNumber } from './bd.js';
 
 const DEFAULT_COLORING = 'smooth';
 const DEFAULT_MODE = 'PT';
@@ -21,9 +21,48 @@ function normalizeMode(v) {
   return s === 'BLA' ? 'BLA' : DEFAULT_MODE;
 }
 
+/** Compact scientific form that keeps the rounded significant digits. */
+function formatScientific(plain) {
+  let s = String(plain);
+  let neg = false;
+  if (s[0] === '-') {
+    neg = true;
+    s = s.slice(1);
+  } else if (s[0] === '+') {
+    s = s.slice(1);
+  }
+  if (s === '0' || s === '') return '0';
+  const parts = s.split('.');
+  const ip = parts[0] || '0';
+  const fp = parts[1] || '';
+  let exp;
+  let mantDigits;
+  const ipSig = ip.replace(/^0+/, '');
+  if (ipSig) {
+    exp = ipSig.length - 1;
+    mantDigits = (ipSig + fp).replace(/0+$/, '') || '0';
+  } else {
+    const lead = fp.search(/[1-9]/);
+    if (lead < 0) return '0';
+    exp = -(lead + 1);
+    mantDigits = fp.slice(lead).replace(/0+$/, '') || '0';
+  }
+  const mant = mantDigits.length > 1
+    ? `${mantDigits[0]}.${mantDigits.slice(1)}`
+    : mantDigits;
+  return `${neg ? '-' : ''}${mant}e${exp}`;
+}
+
 /** x/y at the active significant-digit budget. */
 export function formatXY(v, digits) {
-  return add(bd(v), BD0, rounding(digits)).toString();
+  const rounded = add(bd(v), BD0, rounding(digits));
+  const plain = rounded.toString();
+  const n = toNumber(rounded);
+  // Small ordinates (this view's Y ~ 3e-22) otherwise print a long run of leading zeros.
+  if (n !== 0 && Number.isFinite(n) && Math.abs(n) < 1e-4) {
+    return formatScientific(plain);
+  }
+  return plain;
 }
 
 /** scale / phi: at most 3 digits after the decimal (incl. scientific mantissa). */
