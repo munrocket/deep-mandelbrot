@@ -6,15 +6,15 @@
  * BLA A,B are scale-invariant; radius uses |W| = s|w|.
  *
  * Two compute variants share one body (SCALAR → f32 | f32e):
- *   COMPUTE_SHADER      — f32 scales (zoom ≥ ~1.18e-38)
- *   COMPUTE_SHADER_EXT  — f32e mantissa+exp (deeper zoom)
+ *   COMPUTE_SHADER      — f32 scales (zoom ≥ ~1e-18)
+ *   COMPUTE_SHADER_EXT  — f32e mantissa+exp (mid-deep and deeper)
  *
  * Compute writes rgba32float G-buffer: (lognu, N.x, N.y, mask).
  * Present samples that buffer and colors with lognu+time (+ HDRI in lolipop).
  */
 
-/** FLT_MIN — below this, σ cannot be a normal f32; use COMPUTE_SHADER_EXT. */
-export const EXTENDED_SCALE_THRESHOLD = 1.18e-38;
+/** Below ~1e-18, f32 cannot add σ·ĉ into O(1) w terms after renorm — use f32e. */
+export const EXTENDED_SCALE_THRESHOLD = 1e-18;
 
 const COMPUTE_HEAD = /* wgsl */ `
 struct ComputeUniforms {
@@ -469,8 +469,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     // BLA: W ← A W + B c  ⇒  w ← A w + B (σ/s) ĉ. Radius |W|=s|w| < R.
     // Skip BLA while s is below f32 range — |s·w| always passes the radius
     // test and wrongly accepts every skip (flat / glitched frames).
+    // Add B·(σ/s)ĉ in SCALAR so mid-deep δc is not flushed by f32 add.
     let ratio: SCALAR = div(sigma, s);
-    let ratio_f = to_f32(ratio);
     if (!soft && !resume_at_z1 && m > 0u && bla_steps < BLA_MAX_STEPS && z2 > 1.0e-8) {
       let Wcur = vec2f(uu, vv);
       if (bla_band_ok(s, length(Wcur))) {
@@ -478,11 +478,18 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
         if (b.ok != 0u) {
           let A = vec2f(b.ax, b.ay);
           let B = vec2f(b.bx, b.by);
-          let c_term = ratio_f * pixel_delta;
-          let nz = cmul(A, Wcur) + cmul(B, c_term);
-          if (nz.x == nz.x && nz.y == nz.y && abs(nz.x) < 1e30 && abs(nz.y) < 1e30) {
-            uu = nz.x;
-            vv = nz.y;
+          let cx: SCALAR = mul_f(ratio, pixel_delta.x);
+          let cy: SCALAR = mul_f(ratio, pixel_delta.y);
+          let bcx: SCALAR = sub(mul_f(cx, B.x), mul_f(cy, B.y));
+          let bcy: SCALAR = add(mul_f(cx, B.y), mul_f(cy, B.x));
+          let aw = cmul(A, Wcur);
+          let nx: SCALAR = add(from_f32(aw.x), bcx);
+          let ny: SCALAR = add(from_f32(aw.y), bcy);
+          let nzx = to_f32(nx);
+          let nzy = to_f32(ny);
+          if (nzx == nzx && nzy == nzy && abs(nzx) < 1e30 && abs(nzy) < 1e30) {
+            uu = nzx;
+            vv = nzy;
             n += f32(b.l);
             m += b.l;
             bla_steps = bla_steps + 1u;
@@ -539,13 +546,19 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
       continue;
     }
 
-    // Fast path: w ← 2 Z w + s w² + (σ/s) ĉ  (Z·w via double-single)
+    // Fast path: w ← 2 Z w + s w² + (σ/s) ĉ  (Z·w via double-single).
+    // Accumulate (σ/s)ĉ in SCALAR before to_f32 — bare f32 add flushes mid-deep δc.
     let Wcur = vec2f(uu, vv);
     let zw = cmul_ds(Zhi, Zlo, Wcur);
     let ww = cmul(Wcur, Wcur);
-    let c_term = ratio_f * pixel_delta;
-    let nuu = to_f32(mul_f(s, ww.x)) + 2.0 * zw.x + c_term.x;
-    let nvv = to_f32(mul_f(s, ww.y)) + 2.0 * zw.y + c_term.y;
+    let sw2x: SCALAR = mul_f(s, ww.x);
+    let sw2y: SCALAR = mul_f(s, ww.y);
+    let cx: SCALAR = mul_f(ratio, pixel_delta.x);
+    let cy: SCALAR = mul_f(ratio, pixel_delta.y);
+    let nux: SCALAR = add(add(from_f32(2.0 * zw.x), sw2x), cx);
+    let nuy: SCALAR = add(add(from_f32(2.0 * zw.y), sw2y), cy);
+    let nuu = to_f32(nux);
+    let nvv = to_f32(nuy);
     if (nuu != nuu || nvv != nvv) {
       zz = max(Wabs * Wabs, u.square_radius * 4.0);
       z_esc = Wcur;

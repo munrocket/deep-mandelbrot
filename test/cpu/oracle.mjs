@@ -26,8 +26,10 @@ export function pixelClip(px, py, width, height) {
 }
 
 /**
- * Map pixel → complex C with BigDecimal (φ = 0; fixtures ignore rotation).
- * @param {{ x: string|number, y: string|number, hx: string|number, hy?: string|number, scale?: number }} aim
+ * Map pixel → complex C with BigDecimal.
+ * Rotation matches the shader: rotor=(sin φ, cos φ),
+ *   δ = (zx·cos − zy·sin, zx·sin + zy·cos).
+ * @param {{ x: string|number, y: string|number, hx: string|number, hy?: string|number, scale?: number, phi?: number }} aim
  */
 export function pixelToComplex(aim, px, py, width = EXPORT_W, height = EXPORT_H) {
   const hx = bd(aim.hx != null ? aim.hx : aim.scale);
@@ -37,9 +39,18 @@ export function pixelToComplex(aim, px, py, width = EXPORT_W, height = EXPORT_H)
   const { fx, fy } = pixelClip(px, py, width, height);
   const zx = mul(hx, bd(fx), r);
   const zy = mul(hy, bd(fy), r);
+  const phi = Number(aim.phi) || 0;
+  let dx = zx;
+  let dy = zy;
+  if (phi !== 0) {
+    const cos = bd(Math.cos(phi));
+    const sin = bd(Math.sin(phi));
+    dx = sub(mul(zx, cos, r), mul(zy, sin, r), r);
+    dy = add(mul(zx, sin, r), mul(zy, cos, r), r);
+  }
   return {
-    Cx: add(bd(aim.x), zx, r),
-    Cy: add(bd(aim.y), zy, r),
+    Cx: add(bd(aim.x), dx, r),
+    Cy: add(bd(aim.y), dy, r),
     digits: dig,
     rounding: r,
   };
@@ -194,6 +205,7 @@ export function aimFromFixture(fixture, width = EXPORT_W, height = EXPORT_H) {
     hx,
     hy: hx * (height / width),
     scale: hx,
+    phi: Number(fixture.phi) || 0,
   };
 }
 

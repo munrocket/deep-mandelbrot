@@ -68,6 +68,13 @@ export async function createRenderer(canvas) {
   }
 
   const device = await adapter.requestDevice();
+  let lost = false;
+  let lostReason = '';
+  device.lost.then((info) => {
+    lost = true;
+    lostReason = (info && info.message) || 'GPU device lost';
+    console.error('WebGPU device lost:', lostReason);
+  });
   device.addEventListener('uncapturederror', (e) => {
     console.error('WebGPU error:', e.error);
   });
@@ -517,6 +524,7 @@ export async function createRenderer(canvas) {
    * @returns {Promise<{ width: number, height: number, data: Float32Array }|null>}
    */
   async function readGbuffer() {
+    if (lost) throw new Error(lostReason || 'GPU device lost');
     if (!gbuffer || !hasGbuffer || gbufferW < 1 || gbufferH < 1) return null;
     const width = gbufferW;
     const height = gbufferH;
@@ -531,7 +539,17 @@ export async function createRenderer(canvas) {
       { width, height },
     );
     device.queue.submit([encoder.finish()]);
-    await gbufferReadBuffer.mapAsync(GPUMapMode.READ);
+    try {
+      await gbufferReadBuffer.mapAsync(GPUMapMode.READ);
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      if (/is lost|DeviceLost|device lost/i.test(msg)) {
+        lost = true;
+        lostReason = msg;
+        throw new Error(msg);
+      }
+      throw err;
+    }
 
     const mapped = new Uint8Array(gbufferReadBuffer.getMappedRange());
     const data = new Float32Array(width * height * 4);
@@ -590,6 +608,12 @@ export async function createRenderer(canvas) {
     configureDisplay,
     setForceSize,
     destroy,
+    get lost() {
+      return lost;
+    },
+    get lostReason() {
+      return lostReason;
+    },
     limits: device.limits,
   };
 }

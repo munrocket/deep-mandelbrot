@@ -225,6 +225,14 @@
       return searchFromPrevImage();
     }
 
+    function markDeviceLost(reason) {
+      const msg = String(reason || 'GPU device lost');
+      try {
+        window.__gpuDeviceLost = { reason: msg };
+      } catch { /* ignore */ }
+      console.error('GPU device lost:', msg);
+    }
+
     async function storeGbuffer(forAim) {
       const buf = await renderer.readGbuffer();
       if (!buf) return null;
@@ -281,7 +289,12 @@
       if (!sameView) {
         imax = autoIterations(aim, prevIters, { maxIters: MAX_ITERS, minIters: 2048, grid: 8 });
       }
-      if (itersOverride != null) imax = Math.max(imax, itersOverride);
+      // Interactive: hash iters is a floor. Export (`?export=lognu`): use the
+      // hash value exactly so fixtures are reproducible and L5/L6 stay at 8192
+      // instead of auto-inflating into Metal stalls.
+      if (itersOverride != null) {
+        imax = exportLognu ? itersOverride : Math.max(imax, itersOverride);
+      }
       imax = Math.min(MAX_ITERS, imax);
       // Crossing 60k upward (zoom auto-iters / first load) → BLA; skipped when export locks mode.
       if (!lockMode && itersBefore <= AUTO_BLA_ITERS && imax > AUTO_BLA_ITERS && showMode !== 'BLA') {
@@ -303,32 +316,42 @@
       const prepared = prepareForOrigin(originInfo.origin, imax, dig);
       const cpuMs = (performance.now() - tCpu0) | 0;
 
-      const gpuMs = await gpuRecompute(prepared, imax);
-      if (dead || gen !== drawGen) return;
-
-      cachedOrigin = { x: bd(prepared.origin.x), y: bd(prepared.origin.y) };
-      cachedAimKey = key;
-      syncLocLabels(aim);
-      clearOverlay();
-
-      if (!sameView || exportLognu) {
-        const buf = await storeGbuffer(aim);
+      let gpuMs = 0;
+      try {
+        gpuMs = await gpuRecompute(prepared, imax);
         if (dead || gen !== drawGen) return;
-        if (exportLognu && buf) {
-          // Raw capture for console tests (PNG/stats live under test/e2e).
-          window.__gbufferCapture = {
-            rgba: buf.data,
-            width: buf.width,
-            height: buf.height,
-            maxIters: imax,
-            mode: showMode,
-            cpuMs,
-            gpuMs: gpuMs | 0,
-          };
+
+        cachedOrigin = { x: bd(prepared.origin.x), y: bd(prepared.origin.y) };
+        cachedAimKey = key;
+        syncLocLabels(aim);
+        clearOverlay();
+
+        if (!sameView || exportLognu) {
+          const buf = await storeGbuffer(aim);
+          if (dead || gen !== drawGen) return;
+          if (exportLognu && buf) {
+            // Raw capture for console tests (PNG/stats live under test/e2e).
+            window.__gbufferCapture = {
+              rgba: buf.data,
+              width: buf.width,
+              height: buf.height,
+              maxIters: imax,
+              mode: showMode,
+              cpuMs,
+              gpuMs: gpuMs | 0,
+            };
+          }
         }
+        showTiming = `${cpuMs}ms + ${gpuMs | 0}ms`;
+        persistUrl();
+      } catch (err) {
+        const msg = String(err && err.message ? err.message : err);
+        if (/is lost|DeviceLost|device lost/i.test(msg) || (renderer && renderer.lost)) {
+          markDeviceLost(renderer && renderer.lostReason ? renderer.lostReason : msg);
+          return;
+        }
+        console.error(err);
       }
-      showTiming = `${cpuMs}ms + ${gpuMs | 0}ms`;
-      persistUrl();
     }
 
     function presentLoop(now) {
@@ -600,6 +623,10 @@
           renderer.destroy();
           return;
         }
+        renderer.device.lost.then((info) => {
+          if (dead) return;
+          markDeviceLost((info && info.message) || 'GPU device lost');
+        });
         presentRaf = requestAnimationFrame(presentLoop);
         scheduleDraw();
       } catch (err) {
@@ -622,6 +649,7 @@
       clearTimeout(redrawTimer);
       clearTimeout(wheelTimer);
       try { delete window.__gbufferCapture; } catch { /* ignore */ }
+      try { delete window.__gpuDeviceLost; } catch { /* ignore */ }
       if (renderer) renderer.destroy();
     };
   });

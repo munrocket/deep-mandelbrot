@@ -27,16 +27,16 @@ export function preparedCacheKey(origin, maxIters, digits) {
 }
 
 /**
- * BLA validity ε ladder:
+ * BLA validity ε ladder (mid cliff matches EXTENDED_SCALE_THRESHOLD):
  *   shallow:            1e-6
- *   mid (hx < ~1e-20):  2^-24
+ *   mid (hx < ~1e-18):  2^-24
  *   EXT (hx < 1.18e-38): 2^-32
  */
 export function blaEpsForScale(hx) {
   const s = Math.abs(typeof hx === 'number' ? hx : Number(hx));
   if (!(s > 0) || !Number.isFinite(s)) return 1e-6;
   if (s < 1.18e-38) return Math.pow(2, -32);
-  if (s < 1e-20) return Math.pow(2, -24);
+  if (s < 1e-18) return Math.pow(2, -24);
   return 1e-6;
 }
 
@@ -45,7 +45,7 @@ export function blaMinLevelForScale(hx) {
   const s = Math.abs(typeof hx === 'number' ? hx : Number(hx));
   if (!(s > 0) || !Number.isFinite(s)) return 2;
   if (s < 1.18e-38) return 4;
-  if (s < 1e-20) return 3;
+  if (s < 1e-18) return 3;
   return 2;
 }
 

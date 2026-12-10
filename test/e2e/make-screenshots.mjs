@@ -12,6 +12,7 @@
  *   --modes=BLA,PT          (default: both for normal fixtures; BLA-only if expectedBlack)
  *   --browser=chrome|safari (default: chrome; safari uses system Safari + safaridriver)
  *   --headed
+ *   --timeout-ms=N          (override all fixture waits; else L1–L4 60s, L5–L6 5m)
  */
 import fs from 'fs';
 import path from 'path';
@@ -42,7 +43,7 @@ function formatScale(v) {
   return String(+n.toFixed(3));
 }
 
-/** `?export=lognu#x=&y=&scale=&iters=&mode=` — no in-app fixture table. */
+/** `?export=lognu#x=&y=&scale=&phi=&iters=&mode=` — no in-app fixture table. */
 function captureUrl(base, f, mode) {
   const root = String(base || '').replace(/\/$/, '');
   const q = new URLSearchParams();
@@ -52,6 +53,8 @@ function captureUrl(base, f, mode) {
   hash.set('x', String(f.x));
   hash.set('y', String(f.y));
   hash.set('scale', formatScale(f.scale));
+  const phi = Number(f.phi);
+  if (Number.isFinite(phi) && phi !== 0) hash.set('phi', formatScale(phi));
   if (f.iters != null) hash.set('iters', String(f.iters | 0));
   hash.set('mode', String(mode).toUpperCase() === 'PT' ? 'pt' : 'bla');
   return `${root}/?${q.toString()}#${hash.toString()}`;
@@ -71,8 +74,22 @@ if (BROWSER_RAW !== 'chrome' && BROWSER !== 'safari') {
   console.error(`Invalid --browser=${BROWSER_RAW} (use chrome or safari)`);
   process.exit(1);
 }
-/** Safety cap only — ready signal is footer `.hud` showing `Nms + Mms`. */
-const EXPORT_TIMEOUT_MS = 60_000;
+/** Safety caps — ready signal is footer `.hud` showing `Nms + Mms`. */
+const TIMEOUT_OVERRIDE_MS = arg('timeout-ms', null);
+const TIMEOUT_DEFAULT_MS = 60_000;  // L1–L4
+const TIMEOUT_DEEP_MS = 300_000;    // L5–L6 soft path
+
+function timeoutForFixture(f) {
+  if (TIMEOUT_OVERRIDE_MS != null) {
+    return Math.max(1, Number(TIMEOUT_OVERRIDE_MS) || TIMEOUT_DEFAULT_MS);
+  }
+  if (f.timeoutMs != null) {
+    return Math.max(1, Number(f.timeoutMs) || TIMEOUT_DEFAULT_MS);
+  }
+  const band = String(f.band || '').toUpperCase();
+  if (band === 'L5' || band === 'L6') return TIMEOUT_DEEP_MS;
+  return TIMEOUT_DEFAULT_MS;
+}
 
 const ladder = JSON.parse(
   fs.readFileSync(path.join(ROOT, 'test/e2e/fixtures.json'), 'utf8'),
@@ -111,16 +128,25 @@ function modesForFixture(f) {
   return ['BLA', 'PT'];
 }
 
-function attachPageLogging(page) {
+function isDeviceLostMessage(text) {
+  return /\[Device\] is lost|GPU device lost|DeviceLost|device lost/i.test(String(text || ''));
+}
+
+function attachPageLogging(page, state = {}) {
   page.on('console', (msg) => {
     if (msg.type() !== 'error') return;
     const text = msg.text();
     // Dev livereload is HTTP-only; HTTPS pages log SSL noise that is not a capture failure.
     if (text.includes('ERR_SSL_PROTOCOL_ERROR') && text.includes('35729')) return;
     if (text === 'Failed to load resource: net::ERR_SSL_PROTOCOL_ERROR') return;
+    if (isDeviceLostMessage(text)) state.deviceLost = text;
     console.error('  console:', text);
   });
-  page.on('pageerror', (err) => console.error('  pageerror:', err.message));
+  page.on('pageerror', (err) => {
+    const msg = err && err.message ? err.message : String(err);
+    if (isDeviceLostMessage(msg)) state.deviceLost = msg;
+    console.error('  pageerror:', msg);
+  });
 }
 
 async function launchChrome() {
@@ -148,7 +174,7 @@ async function launchChrome() {
 }
 
 /** Playwright page → capture session. */
-function chromeSession(page) {
+function chromeSession(page, state = {}) {
   return {
     async goto(url) {
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 120000 });
@@ -156,16 +182,29 @@ function chromeSession(page) {
     async waitForCapture(timeoutMs) {
       await page.waitForFunction(
         () => {
+          if (window.__gpuDeviceLost) return true;
           const hud = document.querySelector('footer.statusbar .hud');
           const ready = hud && /^\d+ms\s*\+\s*\d+ms$/.test(hud.textContent.trim());
           const cap = window.__gbufferCapture;
-          return ready && cap && cap.rgba && cap.width > 0 && cap.height > 0;
+          return !!(ready && cap && cap.rgba && cap.width > 0 && cap.height > 0);
         },
         null,
         { timeout: timeoutMs },
       );
+      const lost = await page.evaluate(() => window.__gpuDeviceLost || null);
+      if (lost || state.deviceLost) {
+        const reason =
+          (lost && lost.reason) || state.deviceLost || 'GPU device lost';
+        throw new Error(`GPU device lost: ${reason}`);
+      }
     },
     async readCapture() {
+      const lost = await page.evaluate(() => window.__gpuDeviceLost || null);
+      if (lost || state.deviceLost) {
+        const reason =
+          (lost && lost.reason) || state.deviceLost || 'GPU device lost';
+        throw new Error(`GPU device lost: ${reason}`);
+      }
       return page.evaluate(() => {
         const c = window.__gbufferCapture;
         if (!(c && c.rgba && c.width > 0 && c.height > 0)) {
@@ -192,8 +231,9 @@ async function captureOne(session, fixture, mode) {
   console.log(`  ${url}`);
 
   const t0 = Date.now();
+  const timeoutMs = timeoutForFixture(fixture);
   await session.goto(url);
-  await session.waitForCapture(EXPORT_TIMEOUT_MS);
+  await session.waitForCapture(timeoutMs);
   const raw = await session.readCapture();
 
   const rgba = new Float32Array(raw.rgba);
@@ -202,29 +242,51 @@ async function captureOne(session, fixture, mode) {
   const modeTag = String(mode || raw.mode).toUpperCase() === 'BLA' ? 'BLA' : 'PT';
   const filename = `${id}-${modeTag}.png`;
   const outPath = path.join(OUT_DIR, filename);
-  fs.writeFileSync(outPath, gray8ToPngBuffer(gray, raw.width, raw.height));
-
-  const cpuMs = raw.cpuMs | 0;
-  const gpuMs = raw.gpuMs | 0;
-  const timing = `${cpuMs}ms + ${gpuMs}ms`;
-  const wall = ((Date.now() - t0) / 1000).toFixed(1);
-  console.log(
-    `  wrote ${path.relative(ROOT, outPath)}  ${raw.width}×${raw.height}  ` +
-      `unique=${stats.unique} exterior=${exterior} zeroFrac=${Number(stats.zeroFrac).toFixed(3)}  ` +
-      `${timing}  (${wall}s wall)`,
-  );
 
   const expectedBlack = Boolean(byId.get(id)?.expectedBlack);
   const flat = stats.unique <= 1 && exterior > 0;
   const black = exterior === 0;
+  const cpuMs = raw.cpuMs | 0;
+  const gpuMs = raw.gpuMs | 0;
+  const timing = `${cpuMs}ms + ${gpuMs}ms`;
+  const wall = ((Date.now() - t0) / 1000).toFixed(1);
+  const meta =
+    `${raw.width}×${raw.height}  unique=${stats.unique} exterior=${exterior} ` +
+    `zeroFrac=${Number(stats.zeroFrac).toFixed(3)}  ${timing}  (${wall}s wall)`;
+
+  // Never overwrite goldens with an unexpected black dump (device-loss / soft-fail).
+  if (black && !expectedBlack) {
+    console.warn(`  skip write (unexpected black): ${filename}  ${meta}`);
+    return {
+      id,
+      filename,
+      width: raw.width,
+      height: raw.height,
+      maxIters: raw.maxIters,
+      mode: modeTag,
+      lognuMin,
+      lognuMax,
+      exterior,
+      stats,
+      timing,
+      outPath,
+      flat,
+      black,
+      expectedBlack,
+      cpuMs,
+      gpuMs,
+      error: 'unexpected black screen (not written)',
+    };
+  }
+
+  fs.writeFileSync(outPath, gray8ToPngBuffer(gray, raw.width, raw.height));
+  console.log(`  wrote ${path.relative(ROOT, outPath)}  ${meta}`);
 
   if (flat) {
     console.warn('  warn: flat exterior (unique≤1) — not a useful golden');
   }
   if (black && expectedBlack) {
     console.log('  note: expected all-interior soft-step marker');
-  } else if (black) {
-    console.warn('  warn: all-interior / black — soft-step limit or bad POI');
   }
 
   return {
@@ -278,41 +340,42 @@ async function runChrome(jobs) {
     ignoreHTTPSErrors: true,
     viewport: { width: 960, height: 720 },
   });
-  const probe = await context.newPage();
-  attachPageLogging(probe);
+  const page = await context.newPage();
+  const state = {};
+  attachPageLogging(page, state);
+  const session = chromeSession(page, state);
+
+  const results = [];
   try {
-    const gpuOk = await probe.evaluate(() => !!navigator.gpu).catch(() => false);
+    const gpuOk = await page.evaluate(() => !!navigator.gpu).catch(() => false);
     if (!gpuOk) {
-      await probe.goto(BASE + '/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+      await page.goto(BASE + '/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
     }
-    const gpu = await probe.evaluate(() => !!navigator.gpu);
+    const gpu = await page.evaluate(() => !!navigator.gpu);
     if (!gpu) {
       console.error('navigator.gpu is missing — install Chrome and use a GPU-capable session.');
       process.exit(1);
     }
-  } finally {
-    await context.close();
-  }
 
-  const results = [];
-  for (const job of jobs) {
-    const fixture = byId.get(job.id);
-    const ctx = await browser.newContext({
-      ignoreHTTPSErrors: true,
-      viewport: { width: 960, height: 720 },
-    });
-    const page = await ctx.newPage();
-    attachPageLogging(page);
-    try {
-      results.push(await captureOne(chromeSession(page), fixture, job.mode));
-    } catch (err) {
-      console.error(`  FAIL ${job.id}[${job.mode}]:`, err.message || err);
-      results.push({ id: job.id, mode: job.mode, error: String(err.message || err) });
-    } finally {
-      await ctx.close();
+    for (const job of jobs) {
+      const fixture = byId.get(job.id);
+      state.deviceLost = null;
+      try {
+        results.push(await captureOne(session, fixture, job.mode));
+      } catch (err) {
+        const msg = String(err.message || err);
+        console.error(`  FAIL ${job.id}[${job.mode}]:`, msg);
+        results.push({ id: job.id, mode: job.mode, error: msg });
+        if (isDeviceLostMessage(msg) || state.deviceLost) {
+          console.error('  aborting: GPU device lost — closing Playwright (no black dump)');
+          break;
+        }
+      }
     }
+  } finally {
+    await context.close().catch(() => {});
+    await browser.close().catch(() => {});
   }
-  await browser.close();
   return results;
 }
 
@@ -327,10 +390,10 @@ async function runSafari(jobs) {
   }
 
   const results = [];
+  let session;
   try {
-    let probe;
     try {
-      probe = await openSafariSession(driver);
+      session = await openSafariSession(driver);
     } catch (err) {
       const msg = String(err.message || err);
       console.error(msg);
@@ -340,30 +403,30 @@ async function runSafari(jobs) {
       }
       process.exit(1);
     }
-    try {
-      await probe.goto(BASE + '/');
-      const gpu = await probe.evaluate(() => !!navigator.gpu);
-      if (!gpu) {
-        console.error('navigator.gpu is missing in Safari — need Safari 26+ with WebGPU on this Mac.');
-        process.exit(1);
-      }
-    } finally {
-      await probe.close();
+
+    await session.goto(BASE + '/');
+    const gpu = await session.evaluate(() => !!navigator.gpu);
+    if (!gpu) {
+      console.error('navigator.gpu is missing in Safari — need Safari 26+ with WebGPU on this Mac.');
+      process.exit(1);
     }
 
     for (const job of jobs) {
       const fixture = byId.get(job.id);
-      const session = await openSafariSession(driver);
       try {
         results.push(await captureOne(session, fixture, job.mode));
       } catch (err) {
-        console.error(`  FAIL ${job.id}[${job.mode}]:`, err.message || err);
-        results.push({ id: job.id, mode: job.mode, error: String(err.message || err) });
-      } finally {
-        await session.close();
+        const msg = String(err.message || err);
+        console.error(`  FAIL ${job.id}[${job.mode}]:`, msg);
+        results.push({ id: job.id, mode: job.mode, error: msg });
+        if (isDeviceLostMessage(msg)) {
+          console.error('  aborting: GPU device lost — closing Safari session (no black dump)');
+          break;
+        }
       }
     }
   } finally {
+    if (session) await session.close().catch(() => {});
     await driver.stop();
   }
   return results;

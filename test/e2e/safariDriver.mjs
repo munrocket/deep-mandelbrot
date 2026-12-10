@@ -137,13 +137,25 @@ export async function openSafariSession(driver, opts = {}) {
     async waitForCapture(timeoutMs) {
       const t0 = Date.now();
       while (Date.now() - t0 < timeoutMs) {
-        const ready = await this.evaluate(() => {
+        const state = await this.evaluate(() => {
+          if (window.__gpuDeviceLost) {
+            return {
+              lost: true,
+              reason: (window.__gpuDeviceLost && window.__gpuDeviceLost.reason) || 'GPU device lost',
+            };
+          }
           const hud = document.querySelector('footer.statusbar .hud');
           const hudReady = hud && /^\d+ms\s*\+\s*\d+ms$/.test(hud.textContent.trim());
           const cap = window.__gbufferCapture;
-          return !!(hudReady && cap && cap.rgba && cap.width > 0 && cap.height > 0);
+          return {
+            lost: false,
+            ready: !!(hudReady && cap && cap.rgba && cap.width > 0 && cap.height > 0),
+          };
         });
-        if (ready) return;
+        if (state && state.lost) {
+          throw new Error(`GPU device lost: ${state.reason || 'GPU device lost'}`);
+        }
+        if (state && state.ready) return;
         await sleep(200);
       }
       throw new Error(`Safari waitForCapture: Timeout ${timeoutMs}ms exceeded.`);
@@ -151,6 +163,11 @@ export async function openSafariSession(driver, opts = {}) {
 
     async readCapture() {
       return this.evaluate(() => {
+        if (window.__gpuDeviceLost) {
+          throw new Error(
+            `GPU device lost: ${(window.__gpuDeviceLost && window.__gpuDeviceLost.reason) || 'GPU device lost'}`,
+          );
+        }
         const c = window.__gbufferCapture;
         if (!(c && c.rgba && c.width > 0 && c.height > 0)) {
           throw new Error('footer timing ready but window.__gbufferCapture missing');
