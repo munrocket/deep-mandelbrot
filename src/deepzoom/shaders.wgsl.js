@@ -42,7 +42,7 @@ struct ComputeUniforms {
 
 const BLA_HEADER_U32: u32 = 68u; // 4 + 64
 // Cap BLA applications (between unlimited and strict 1024) for deep high-iter views.
-const BLA_MAX_STEPS: u32 = 8192u;
+const BLA_MAX_STEPS: u32 = 1024u; // Fraktaler-3 default
 
 fn orbit_ds(i: u32) -> vec4f {
   let j = min(i, u.orbit_len - 1u);
@@ -126,7 +126,7 @@ fn lookup_bla(m: u32, w_hat: vec2f, s: SCALAR) -> BlaHit {
 }
 
 fn bla_band_ok(s: SCALAR, wlen: f32) -> bool {
-  // Early-out above any packed R; ε≤1e-6 → R ≪ 1e-2.
+  // Early-out above any packed R; ε=2^-24 → R ≪ 1e-2.
   return bla_w_ok(s, vec2f(wlen, 0.0), 1.0e-4); // R=1e-2 → r2=1e-4
 }
 `;
@@ -421,7 +421,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
       break;
     }
 
-    // KF glitch: |Z+W|² < 2 |W|²  ⟺  |Z|² + 2 Re(Z·W) < |W|²
+    // Glitch: |Z+W|² < 2 |W|²  ⟺  |Z|² + 2 Re(Z·W) < |W|²
     // Evaluate in SCALAR so sf2==0 (s subnormal) still rebases.
     var resume_at_z1 = false;
     let z2 = dot(Z, Z);
@@ -505,7 +505,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     if (tiny_z) {
       let cx: SCALAR = mul_f(sigma, pixel_delta.x);
       let cy: SCALAR = mul_f(sigma, pixel_delta.y);
-      // After KF rebase, perturbation holds full Z+W and local Z is 0 → square zx_s.
+      // After rebase, perturbation holds full Z+W and local Z is 0 → square zx_s.
       // Otherwise W' = 2 Z W + W² + σ ĉ with live Z.
       var Ux: SCALAR = Wx;
       var Uy: SCALAR = Wy;

@@ -48,12 +48,12 @@ export function perturbPixel(ref, c, opts = {}) {
     }
 
     if (Zz2 >= escapeR2) {
-      return { n, zx: Zzx, zy: Zzy, escaped: true };
+      return { n, zx: Zzx, zy: Zzy, escaped: true, blaSteps };
     }
 
-    // Try BLA skip (not across a rebase). ε=1e-6 → r2 ≪ 1e-2.
+    // Try BLA skip (not across a rebase). ε=2^-24 → r2 ≪ 1e-2.
     let usedBla = false;
-    if (bla && m > 0 && !rebased && blaSteps < (opts.maxBlaSteps ?? 8192)) {
+    if (bla && m > 0 && !rebased && blaSteps < (opts.maxBlaSteps ?? 1024)) {
       const z2bla = zx * zx + zy * zy;
       if (z2bla < 1e-2) {
         const b = lookupBLA(bla, m, z2bla);
@@ -87,7 +87,7 @@ export function perturbPixel(ref, c, opts = {}) {
 
   const Zmx = m < M ? Zx[m] : 0;
   const Zmy = m < M ? Zy[m] : 0;
-  return { n, zx: Zmx + zx, zy: Zmy + zy, escaped: false };
+  return { n, zx: Zmx + zx, zy: Zmy + zy, escaped: false, blaSteps };
 }
 
 /**

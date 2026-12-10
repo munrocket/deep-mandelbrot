@@ -12,14 +12,14 @@
  * Orbit layout is Z_1..Z_M at indices 0..M-1 (no Z_0), so alignment is
  * m ≡ 0 (mod 2^level).
  *
- * Levels below minLevel (default 2) are merged through then dropped from the
- * GPU pack. Default ε = 1e-6 (between fast 1e-5 and strict 2^-24).
+ * Levels below minLevel (default 0) are merged through then dropped from the
+ * GPU pack. Default ε = 2^-24 (Fraktaler-3 / f32 mantissa).
  */
 
 /** @typedef {{ Ax: number, Ay: number, Bx: number, By: number, r2: number, l: number }} BlaEntry */
 
 export function buildBLA(ref, opts = {}) {
-  const eps = opts.eps ?? 1e-6;
+  const eps = opts.eps ?? Math.pow(2, -24);
   const cAbs = opts.cAbs ?? 0;
   const M = ref.M;
   if (M < 1) {
@@ -61,7 +61,7 @@ export function buildBLA(ref, opts = {}) {
   let cR = new Float64Array(M);
   let cL = new Uint32Array(M);
 
-  // Level 0: A = 2Z, B = 1, R = ε|A| (|c| only enters merges).
+  // Level 0: A = 2Z, B = 1, R = max(0, ε|A| − |c|/|A|) (Fraktaler-3).
   // Build A from f64 Z (GPU orbit is double-single; packing still stores A as f32).
   // Keep l=1 even when R=0 so merges still compose A/B (lookup ignores r2=0).
   const Zx = ref.Zx;
@@ -77,7 +77,7 @@ export function buildBLA(ref, opts = {}) {
     pAy[i] = ay;
     pBx[i] = 1;
     pBy[i] = 0;
-    pR[i] = eps * Aabs;
+    pR[i] = Math.max(0, eps * Aabs - cAbs / Aabs);
     pL[i] = 1;
   }
 

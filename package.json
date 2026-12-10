@@ -8,7 +8,8 @@
     "deploy": "npm run build && gh-pages -d public",
     "make-screenshots": "node test/e2e/make-screenshots.mjs",
     "test:e2e": "node --experimental-detect-module test/e2e/compare-bla-pt.mjs",
-    "test:cpu": "node --experimental-detect-module test/cpu/check-screenshots.mjs"
+    "test:cpu": "node --experimental-detect-module test/cpu/check-screenshots.mjs",
+    "test:bla-eps": "node --experimental-detect-module test/cpu/sweep-bla-eps.mjs"
   },
   "dependencies": {
     "bigdecimal.js": "^1.7.2",

@@ -27,26 +27,16 @@ export function preparedCacheKey(origin, maxIters, digits) {
 }
 
 /**
- * BLA validity ε ladder (mid cliff matches EXTENDED_SCALE_THRESHOLD):
- *   shallow:            1e-6
- *   mid (hx < ~1e-18):  2^-24
- *   EXT (hx < 1.18e-38): 2^-32
+ * BLA validity ε — community / Fraktaler-3 / f32 mantissa: 2^-24.
+ * (No depth ladder; number-type ε, not zoom-dependent.)
  */
-export function blaEpsForScale(hx) {
-  const s = Math.abs(typeof hx === 'number' ? hx : Number(hx));
-  if (!(s > 0) || !Number.isFinite(s)) return 1e-6;
-  if (s < 1.18e-38) return Math.pow(2, -32);
-  if (s < 1e-18) return Math.pow(2, -24);
-  return 1e-6;
+export function blaEpsForScale(_hx) {
+  return Math.pow(2, -24);
 }
 
-/** BLA minLevel: 2 (≥4-step) → 3 (≥8) mid → 4 (≥16) EXT. */
-export function blaMinLevelForScale(hx) {
-  const s = Math.abs(typeof hx === 'number' ? hx : Number(hx));
-  if (!(s > 0) || !Number.isFinite(s)) return 2;
-  if (s < 1.18e-38) return 4;
-  if (s < 1e-18) return 3;
-  return 2;
+/** BLA minLevel: pack from level 0 (1-step) like Fraktaler table construction. */
+export function blaMinLevelForScale(_hx) {
+  return 0;
 }
 
 function viewFromAim(aim, origin, digits) {
@@ -180,8 +170,7 @@ export function prepareView(aim, maxIters, opts = {}) {
   const cAbs = opts.blaCAbs != null ? opts.blaCAbs : viewCAbs(view);
   const blaEps = opts.blaEps != null ? opts.blaEps : blaEpsForScale(view.hx);
 
-  // BLA is opt-in (PT default). minLevel climbs 2→3→4 with depth so short
-  // noisy skips do not jagged minibrot edges while speed survives shallow zooms.
+  // BLA is opt-in (PT default). ε / minLevel follow Fraktaler-3 (2^-24, level 0).
   const useBla = opts.useBla === true && maxIters >= 4096;
   const blaMinLevel = opts.blaMinLevel != null
     ? opts.blaMinLevel

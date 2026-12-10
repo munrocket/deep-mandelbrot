@@ -44,8 +44,11 @@ npm run test:cpu -- --only=l3-spine --max-iters=8000
 
 Decision tree:
 
-1. BLA ugly, PT OK → tune ε / minLevel / BLA gates.
-2. Both ugly → soft rebase / soft step / view BD offsets; confirm with `test:cpu`.
+1. Both ugly → soft rebase / soft step / view BD offsets / `EXTENDED_SCALE_THRESHOLD`; confirm with `test:cpu`. **Do not touch ε.**
+2. BLA ugly, PT OK → ε / `minLevel` / BLA gates may be in play. **Prove before tighten:**
+   - Sweep candidates: `npm run test:bla-eps -- --only=<id>` (defaults `{1e-5,1e-6,2^-24,2^-32}` × current `minLevel` ±1).
+   - Tighten only when **two signals** agree: looser ε fails CPU PT↔BLA (mask/MAE) while tighter passes, **and** the printed R / skip-opportunity cost is acceptable.
+   - Default matches Fraktaler-3: ε=`2^-24`, minLevel=`0`, `BLA_MAX_STEPS=1024`. Do not reintroduce a depth ladder without sweep proof.
 3. Pass both → next deeper fixture on the same spine, then one alternate spine.
 
 Pass criteria:
@@ -54,6 +57,18 @@ Pass criteria:
 - BLA↔PT mask disagree ≤ 2%, exterior MAE ≤ 16
 - BLA GPU ≪ PT on L3+ bands (`timings.json`; L1/L2 often PT-faster)
 - CPU: GPU gray matches BD on 10×10 grid; `expectedBlack` stays all-interior
+
+## BLA ε sweep (prove before tighten)
+
+```bash
+npm run test:bla-eps -- --only=l2-spine,l3-spine
+```
+
+Builds one BD reference per fixture, then for each `(eps, minLevel)` candidate
+reports packed-`R` stats (skip opportunity) and a small-grid CPU PT↔BLA mask/MAE.
+Options: `--only=`, `--eps=1e-5,1e-6,5.96e-8`, `--grid=4`, `--max-iters=N`,
+`--tol=16`, `--mask-max=0.02`. Defaults cover `{1e-5,1e-6,2^-24,2^-32}` ×
+community `minLevel` ±1 (ladder default is `0`).
 
 ## CPU test (BigDecimal oracle)
 
