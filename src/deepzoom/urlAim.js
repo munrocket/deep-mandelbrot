@@ -28,13 +28,25 @@ function formatXY(v, digits) {
 
 /** scale / phi: at most 3 digits after the decimal (incl. scientific mantissa). */
 function formatScalePhi(v) {
-  const n = Number(v != null && v.toString ? v.toString() : v);
-  if (!Number.isFinite(n)) return String(v);
-  const a = Math.abs(n);
-  if (a !== 0 && (a < 1e-2 || a >= 1e4)) {
-    return n.toExponential(3).replace(/e\+/i, 'e');
+  const raw = v != null && v.toString ? v.toString() : String(v);
+  const n = Number(raw);
+  // Number underflows to 0 below ~1e-324 — keep BD scientific form instead of "0".
+  if (Number.isFinite(n) && n !== 0) {
+    const a = Math.abs(n);
+    if (a < 1e-2 || a >= 1e4) {
+      return n.toExponential(3).replace(/e\+/i, 'e');
+    }
+    return String(+n.toFixed(3));
   }
-  return String(+n.toFixed(3));
+  const m = String(raw).trim().match(/^([+-]?\d+(?:\.\d+)?)[eE]([+-]?\d+)$/i);
+  if (m) {
+    const mant = Number(m[1]);
+    const exp = m[2].replace(/^\+/, '');
+    if (Number.isFinite(mant) && mant !== 0) {
+      return `${mant.toExponential(3).split('e')[0]}e${exp}`;
+    }
+  }
+  return String(raw);
 }
 
 function parseIters(raw) {

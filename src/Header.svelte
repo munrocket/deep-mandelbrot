@@ -4,6 +4,11 @@
 
   const SITE = 'https://mandelbrot.js.org/';
 
+  // Split so scale stays visible when x/y ellipsis on narrow / deep-zoom strings.
+  $: scaleMatch = String(showLoc || '').match(/^(.*?)\s+(scale\s+\S+)\s*$/i);
+  $: locXy = scaleMatch ? scaleMatch[1] : showLoc;
+  $: locScale = scaleMatch ? scaleMatch[2] : '';
+
   function shareTwitter(e) {
     e.preventDefault();
     // Keep fractal coords in the tweet body (intent `url` can drop hash).
@@ -45,7 +50,8 @@
         </svg>
       </a>
       <div class="loc" title={showLoc}>
-        <span>{showLoc}</span>
+        <span class="loc-xy">{locXy}</span>
+        {#if locScale}<span class="loc-scale">{locScale}</span>{/if}
       </div>
       <button
         id="zoomOut"
@@ -161,10 +167,12 @@
   .loc {
     margin-left: auto;
     min-width: 0;
-    max-width: calc(100% - 12rem);
+    flex: 1 1 auto;
+    max-width: none;
     display: flex;
     align-items: center;
     justify-content: flex-end;
+    gap: 0.35rem;
     overflow: hidden;
     white-space: nowrap;
     font: 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -172,18 +180,29 @@
     text-align: right;
   }
 
-  .loc span {
+  .loc-xy {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
+  .loc-scale {
+    flex-shrink: 0;
+    color: #eee;
+  }
+
   @media screen and (max-width: 720px) {
-    .loc {
-      display: none;
+    .row {
+      gap: 0.4rem;
+      padding: 0 0.45rem;
     }
 
-    #zoomOut {
-      margin-left: auto;
+    .title {
+      font-size: 0.85rem;
+    }
+
+    .loc {
+      font-size: 10px;
     }
   }
 </style>

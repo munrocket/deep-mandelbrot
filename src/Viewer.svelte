@@ -3,6 +3,7 @@
   import {
     bd, prepareView, add, sub, mul, div, rounding, digitsForScale, toNumber,
     autoIterations, searchOriginFromPrevImage,
+    originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep,
   } from './deepzoom/index.js';
   import { createRenderer } from './deepzoom/webgpu.js';
   import { readAimFromLocation, writeAimToLocation, parseAim } from './deepzoom/urlAim.js';
@@ -30,10 +31,13 @@
   export let showMode = 'PT';
   export let showTiming = '…';
   export let coloring = 'smooth';
+  /** Optional low-res GPU scout for reference picking (default on; off = prev-image/center). */
+  export let useScout = true;
   export let onBumpIters = (_dir) => {};
   export let onBumpDigits = (_dir) => {};
   export let onColoringChange = () => {};
   export let onModeChange = () => {};
+  export let onScoutChange = () => {};
 
   let gpuCanvas;
   let controlCanvas;
@@ -46,6 +50,9 @@
     : null;
   const exportLognu = !!(searchParams && searchParams.get('export') === 'lognu');
   const lockMode = exportLognu;
+  // Default on; ?scout=0 (or footer) opts out. Export/fixtures force off.
+  if (searchParams && searchParams.get('scout') === '0') useScout = false;
+  if (exportLognu) useScout = false;
 
   const loadedAim = readAimFromLocation();
   let aim = loadedAim || DEFAULT_AIM();
@@ -70,13 +77,25 @@
 
   /** Scale / phi: at most 3 digits after the decimal (incl. scientific). */
   function fmtScalePhi(v) {
+    const raw = v != null && v.toString ? v.toString() : String(v);
     const n = toNumber(v);
-    if (!Number.isFinite(n)) return String(v);
-    const a = Math.abs(n);
-    if (a !== 0 && (a < 1e-2 || a >= 1e4)) {
-      return n.toExponential(3).replace(/e\+/i, 'e');
+    // Number/toNumber underflow → 0 below ~1e-324; keep BD scientific form.
+    if (Number.isFinite(n) && n !== 0) {
+      const a = Math.abs(n);
+      if (a < 1e-2 || a >= 1e4) {
+        return n.toExponential(3).replace(/e\+/i, 'e');
+      }
+      return String(+n.toFixed(3));
     }
-    return String(+n.toFixed(3));
+    const m = String(raw).trim().match(/^([+-]?\d+(?:\.\d+)?)[eE]([+-]?\d+)$/i);
+    if (m) {
+      const mant = Number(m[1]);
+      const exp = m[2].replace(/^\+/, '');
+      if (Number.isFinite(mant) && mant !== 0) {
+        return `${mant.toExponential(3).split('e')[0]}e${exp}`;
+      }
+    }
+    return String(raw);
   }
 
   function syncLocLabels(a = aim) {
@@ -105,16 +124,23 @@
     let prevCos = 1;
     let prevSin = 0;
 
-    // Reference-point cache + previous G-buffer for image probes.
+    // Reference-point cache + previous G-buffer for image probes (fallback).
     let cachedOrigin = null;
     let cachedAimKey = null;
     let prevGbuffer = null;
     let prevGbufferAim = null;
+    /** Last GPU-scout winner for temporal reuse on the next aim change. */
+    let pendingWinner = null;
     /** Reuse orbit+BLA across pans when origin/imax/digits match. */
     const preparedCache = { key: null, entry: null };
     /** @type {{x:any,y:any}[]} probe sites from last image search */
     let searchProbes = [];
     let drawGen = 0;
+    let lastOriginMethod = 'center';
+    /** Previous committed |hx| for zoom-in detection (NaN until first draw). */
+    let prevHx = NaN;
+    /** Scale ratio below this ⇒ zoom-in: seed scout from view center (match reload). */
+    const ZOOM_IN_RATIO = 0.85;
 
     const control = controlCanvas;
     const ctx = control.getContext('2d');
@@ -182,9 +208,12 @@
       cachedAimKey = null;
       prevGbuffer = null;
       prevGbufferAim = null;
+      pendingWinner = null;
       preparedCache.key = null;
       preparedCache.entry = null;
       searchProbes = [];
+      lastOriginMethod = 'center';
+      prevHx = NaN;
     }
 
     function snapshotAim(a) {
@@ -225,6 +254,118 @@
       return searchFromPrevImage();
     }
 
+    /**
+     * Seed → GPU scout → optional origin upgrade.
+     * Export/fixtures skip this and keep pickOrigin() for determinism.
+     * Zoom-in seeds from view center (reload quality); pan keeps temporal/cached seed.
+     * @param viewAim aim snapshot for this pass (live `aim` may move during awaits)
+     */
+    async function pickOriginViaScout(imax, dig, viewAim = aim) {
+      // Match webgpu scout ceiling (packed 18-bit iter + interactive budget).
+      const scoutImax = Math.min(imax | 0, 65535);
+      const hxNow = Math.abs(toNumber(bd(viewAim.hx)));
+      const zoomIn = Number.isFinite(prevHx) && prevHx > 0 && Number.isFinite(hxNow)
+        && hxNow > 0 && (hxNow / prevHx) < ZOOM_IN_RATIO;
+      const centerOrigin = { x: bd(viewAim.x), y: bd(viewAim.y) };
+
+      // Temporal reuse: previous scout winner still deep → use directly (not on zoom-in).
+      if (
+        !zoomIn
+        && pendingWinner
+        && pendingWinner.origin
+        && pendingWinnerStillDeep(pendingWinner, scoutImax, viewAim)
+        && pendingWinner.maxIter >= scoutImax - 1
+      ) {
+        return {
+          origin: pendingWinner.origin,
+          method: 'scout-temporal',
+          probes: [],
+          scoutMs: 0,
+        };
+      }
+
+      let seedOrigin;
+      if (zoomIn) {
+        seedOrigin = centerOrigin;
+      } else if (pendingWinner && pendingWinner.origin && pendingWinnerStillDeep(pendingWinner, scoutImax, viewAim)) {
+        seedOrigin = pendingWinner.origin;
+      } else if (cachedOrigin) {
+        seedOrigin = cachedOrigin;
+      } else {
+        seedOrigin = searchFromPrevImage().origin;
+      }
+
+      // Orbit only needs scoutImax for the low-res pass (full-res re-prepares later).
+      const seedPrepared = prepareForOrigin(seedOrigin, scoutImax, dig, viewAim);
+      const rotor = [Math.sin(viewAim.phi || 0), Math.cos(viewAim.phi || 0)];
+      const t0 = performance.now();
+      renderer.scout({
+        rotor,
+        center: [seedPrepared.view.offsetX, seedPrepared.view.offsetY],
+        size: [seedPrepared.view.hx, seedPrepared.view.hy],
+        imax: scoutImax,
+        orbit: seedPrepared.orbit,
+        blaBuffer: seedPrepared.blaBuffer,
+        squareRadius: 65536.0,
+      });
+      await renderer.device.queue.onSubmittedWorkDone();
+      const winner = await renderer.readWinner();
+      const scoutMs = performance.now() - t0;
+
+      if (!winner || !(winner.maxIter > 0)) {
+        if (zoomIn) {
+          return { origin: centerOrigin, method: 'center', probes: [], scoutMs };
+        }
+        const fb = searchFromPrevImage();
+        return { origin: fb.origin, method: fb.method || 'center', probes: fb.probes || [], scoutMs };
+      }
+
+      const found = originFromScoutPixel(
+        winner.pixelIndex,
+        winner.width,
+        winner.height,
+        seedPrepared.origin,
+        seedPrepared.view,
+        viewAim.phi || 0,
+        dig,
+        winner.maxIter,
+      );
+
+      pendingWinner = {
+        origin: { x: bd(found.x), y: bd(found.y) },
+        maxIter: winner.maxIter,
+        pixelIndex: winner.pixelIndex,
+      };
+
+      // Keep seed (center on zoom-in) when upgrade is unsafe or gated out.
+      const keepSeed = () => ({
+        origin: zoomIn ? centerOrigin : seedPrepared.origin,
+        method: zoomIn ? 'center' : 'scout-seed',
+        probes: [{ x: found.x, y: found.y }],
+        scoutMs,
+        peakIters: winner.maxIter,
+      });
+
+      // Gate against scoutImax (not full-frame imax) so ceiling hits still upgrade.
+      // When the full frame needs more iters than the scout budget, a ceiling hit
+      // is ambiguous (many exterior pixels may not have escaped yet) — keep seed.
+      const hitScoutCeil = winner.maxIter >= scoutImax - 1;
+      if (imax > scoutImax && hitScoutCeil) {
+        return { ...keepSeed(), method: 'scout-seed-cap' };
+      }
+      if (shouldUpgradeOrigin(winner, scoutImax)) {
+        return {
+          origin: pendingWinner.origin,
+          method: 'scout',
+          probes: [{ x: found.x, y: found.y }],
+          scoutMs,
+          peakIters: winner.maxIter,
+        };
+      }
+
+      return keepSeed();
+    }
+
     function markDeviceLost(reason) {
       const msg = String(reason || 'GPU device lost');
       try {
@@ -241,8 +382,8 @@
       return buf;
     }
 
-    function prepareForOrigin(origin, imax, dig) {
-      return prepareView(aim, imax, {
+    function prepareForOrigin(origin, imax, dig, viewAim = aim) {
+      return prepareView(viewAim, imax, {
         digits: dig,
         origin,
         cache: preparedCache,
@@ -250,10 +391,10 @@
       });
     }
 
-    async function gpuRecompute(prepared, imax) {
+    async function gpuRecompute(prepared, imax, viewAim = aim) {
       const tGpu0 = performance.now();
       renderer.recompute({
-        rotor: [Math.sin(aim.phi), Math.cos(aim.phi)],
+        rotor: [Math.sin(viewAim.phi || 0), Math.cos(viewAim.phi || 0)],
         center: [prepared.view.offsetX, prepared.view.offsetY],
         size: [prepared.view.hx, prepared.view.hy],
         imax,
@@ -274,12 +415,14 @@
       }
       const { width, height } = renderer.configureDisplay();
       const ratio = width / Math.max(1, height);
+      // Snapshot aim for this pass — wheel can mutate live aim during long BLA prep.
       const dig = currentDigits();
-      // URL `scale` is horizontal half-width (hx). Always derive hy from it —
-      // never rewrite hx from hy, or reloads multiply scale by aspect.
-      aim.hy = div(aim.hx, bd(ratio), rounding(dig));
+      const rDig = rounding(dig);
+      aim.hy = div(aim.hx, bd(ratio), rDig);
+      const snap = snapshotAim(aim);
+      snap.hy = div(snap.hx, bd(ratio), rDig);
 
-      const key = aimKey(aim);
+      const key = aimKey(snap);
       const sameView = cachedOrigin && cachedAimKey === key;
 
       // CPU: search + orbit + BLA pack. GPU: upload + compute + wait.
@@ -287,7 +430,7 @@
       const itersBefore = prevIters;
       let imax = prevIters;
       if (!sameView) {
-        imax = autoIterations(aim, prevIters, { maxIters: MAX_ITERS, minIters: 2048, grid: 8 });
+        imax = autoIterations(snap, prevIters, { maxIters: MAX_ITERS, minIters: 2048, grid: 8 });
       }
       // Interactive: hash iters is a floor. Export (`?export=lognu`): use the
       // hash value exactly so fixtures are reproducible and L5/L6 stay at 8192
@@ -306,29 +449,63 @@
       showIters = imax;
       showDigits = dig;
 
-      const originInfo = sameView
-        ? { origin: cachedOrigin, method: 'cached', probes: searchProbes }
-        : pickOrigin();
+      let originInfo;
+      let scoutMs = 0;
+      if (sameView) {
+        originInfo = { origin: cachedOrigin, method: 'cached', probes: searchProbes };
+      } else if (useScout && !exportLognu) {
+        try {
+          originInfo = await pickOriginViaScout(imax, dig, snap);
+          scoutMs = originInfo.scoutMs || 0;
+        } catch (scoutErr) {
+          console.warn('GPU scout failed, falling back:', scoutErr);
+          originInfo = searchFromPrevImage();
+        }
+      } else {
+        // Ordinary path: center / prev-image only. Full-res compute never tracks winners.
+        originInfo = pickOrigin();
+      }
       if (!sameView) {
         searchProbes = originInfo.probes || [];
+        lastOriginMethod = originInfo.method || 'center';
       }
 
-      const prepared = prepareForOrigin(originInfo.origin, imax, dig);
-      const cpuMs = (performance.now() - tCpu0) | 0;
+      if (dead || gen !== drawGen) return;
 
       let gpuMs = 0;
       try {
-        gpuMs = await gpuRecompute(prepared, imax);
-        if (dead || gen !== drawGen) return;
+        // Full-res prep against the snap (not live aim — wheel may have moved).
+        const preparedSnap = prepareForOrigin(originInfo.origin, imax, dig, snap);
+        // Scout GPU time is reported separately — exclude it from cpuMs.
+        const cpuMs = Math.max(0, ((performance.now() - tCpu0) - scoutMs) | 0);
+        gpuMs = await gpuRecompute(preparedSnap, imax, snap);
+        if (dead || gen !== drawGen) {
+          // Zoom moved on: keep chrome in sync and schedule the latest aim.
+          commitAimChrome();
+          scheduleDraw();
+          return;
+        }
 
-        cachedOrigin = { x: bd(prepared.origin.x), y: bd(prepared.origin.y) };
-        cachedAimKey = key;
+        cachedOrigin = { x: bd(preparedSnap.origin.x), y: bd(preparedSnap.origin.y) };
+        const liveKey = aimKey(aim);
+        if (liveKey === key) {
+          cachedAimKey = key;
+        } else {
+          cachedAimKey = null;
+          scheduleDraw();
+        }
+        const hxCommitted = Math.abs(toNumber(bd(snap.hx)));
+        if (Number.isFinite(hxCommitted) && hxCommitted > 0) prevHx = hxCommitted;
         syncLocLabels(aim);
         clearOverlay();
 
         if (!sameView || exportLognu) {
-          const buf = await storeGbuffer(aim);
-          if (dead || gen !== drawGen) return;
+          const buf = await storeGbuffer(snap);
+          if (dead || gen !== drawGen) {
+            commitAimChrome();
+            scheduleDraw();
+            return;
+          }
           if (exportLognu && buf) {
             // Raw capture for console tests (PNG/stats live under test/e2e).
             window.__gbufferCapture = {
@@ -339,10 +516,18 @@
               mode: showMode,
               cpuMs,
               gpuMs: gpuMs | 0,
+              refMs: preparedSnap.refMs | 0,
+              blaMs: preparedSnap.blaMs | 0,
+              cacheHit: !!preparedSnap.cacheHit,
             };
           }
         }
-        showTiming = `${cpuMs}ms + ${gpuMs | 0}ms`;
+        // Spend order: optional scout → CPU BD prep → full-res GPU (no method tags).
+        const s = scoutMs | 0;
+        const g = gpuMs | 0;
+        showTiming = s > 0
+          ? `${s}ms scout + ${cpuMs}ms cpu + ${g}ms gpu`
+          : `${cpuMs}ms cpu + ${g}ms gpu`;
         persistUrl();
       } catch (err) {
         const msg = String(err && err.message ? err.message : err);
@@ -364,6 +549,15 @@
       });
     }
 
+    /** Push scale/center to header+URL immediately (deep BLA draws can take seconds). */
+    function commitAimChrome() {
+      showDigits = currentDigits();
+      syncLocLabels(aim);
+      persistUrl();
+      // Stale cache key would make the next draw look like sameView incorrectly.
+      cachedAimKey = null;
+    }
+
     function applyZoomToward(pos, factor) {
       const dig = currentDigits(mul(aim.hx, bd(Math.min(factor, 1 / factor))));
       const r = rounding(dig);
@@ -371,6 +565,7 @@
       aim.y = add(pos.y, mul(sub(aim.y, pos.y, r), bd(factor), r), r);
       aim.hx = mul(aim.hx, bd(factor), r);
       aim.hy = mul(aim.hy, bd(factor), r);
+      commitAimChrome();
     }
 
     function simpleZoom(pos, factor) {
@@ -381,6 +576,7 @@
       aim.y = pos.y;
       aim.hx = mul(aim.hx, bd(factor), r);
       aim.hy = mul(aim.hy, bd(factor), r);
+      commitAimChrome();
       scheduleDraw();
     }
 
@@ -399,6 +595,7 @@
           hy: proposed.hy,
           phi: proposed.phi,
         };
+        commitAimChrome();
         scheduleDraw();
       }
     }
@@ -604,6 +801,12 @@
       preparedCache.key = null;
       preparedCache.entry = null;
       persistUrl();
+      scheduleDraw();
+    };
+
+    onScoutChange = () => {
+      pendingWinner = null;
+      if (exportLognu) useScout = false;
       scheduleDraw();
     };
 

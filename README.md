@@ -29,8 +29,17 @@ That is the same family of techniques used by modern deep-zoom fractal software,
 ```bash
 npm run dev      # local HTTPS + live reload
 npm run build    # rollup → public/build
-npm run start     # HTTPS static server (https://localhost:8443)
+npm run start    # HTTPS static server (https://localhost:8443)
 npm run deploy   # build + gh-pages
+```
+
+## CI/AI harness
+
+```bash
+npm run make-screenshots # capture goldens
+npm run test:e2e         # regression test and BLA↔PT compare
+npm run test:bla         # BLA↔PT compare only (no recapture)
+npm run test:cpu         # compare goldens to CPU BD oracle
 ```
 
 Needs a browser with [WebGPU](https://developer.mozilla.org/en-US/docs/Web/API/WebGPU_API) support. Fixture capture and golden checks: [`test/README.md`](test/README.md).

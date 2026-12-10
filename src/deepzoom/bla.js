@@ -8,6 +8,7 @@
  * Merge (y ∘ x):
  *   A_z = A_y A_x,  B_z = A_y B_x + B_y
  *   R_z = max(0, min(R_x, (R_y - |B_x| |c|) / |A_x|))
+ *   |A_z| = |A_y| |A_x|  (complex multiply — saves a sqrt per merge)
  *
  * Orbit layout is Z_1..Z_M at indices 0..M-1 (no Z_0), so alignment is
  * m ≡ 0 (mod 2^level).
@@ -17,6 +18,10 @@
  */
 
 /** @typedef {{ Ax: number, Ay: number, Bx: number, By: number, r2: number, l: number }} BlaEntry */
+
+/** Reused ping-pong slab across builds (grows with max M seen). */
+let _slab = null;
+let _slabM = 0;
 
 export function buildBLA(ref, opts = {}) {
   const eps = opts.eps ?? Math.pow(2, -24);
@@ -29,7 +34,6 @@ export function buildBLA(ref, opts = {}) {
     };
   }
 
-  // L = ilog2(M - 1) + 1
   const L = ilog2(Math.max(M - 1, 1)) + 1;
   const minLevel = Math.max(0, Math.min(opts.minLevel ?? 0, L));
 
@@ -47,99 +51,146 @@ export function buildBLA(ref, opts = {}) {
   const entries = new Float32Array(entryCount * 8);
   const entriesU32 = new Uint32Array(entries.buffer);
 
-  // Ping-pong SoA (store R, not r2, to avoid sqrt in merges).
-  let pAx = new Float64Array(M);
-  let pAy = new Float64Array(M);
-  let pBx = new Float64Array(M);
-  let pBy = new Float64Array(M);
-  let pR = new Float64Array(M);
-  let pL = new Uint32Array(M);
-  let cAx = new Float64Array(M);
-  let cAy = new Float64Array(M);
-  let cBx = new Float64Array(M);
-  let cBy = new Float64Array(M);
-  let cR = new Float64Array(M);
-  let cL = new Uint32Array(M);
+  // 14×f64 channels: p/c × (Ax,Ay,Bx,By,R,Aabs,Babs) + 2×u32 L-skip
+  const channels = 14;
+  const need = M * channels * 8 + M * 2 * 4;
+  if (!_slab || _slabM < M || _slab.byteLength < need) {
+    _slabM = M;
+    _slab = new ArrayBuffer(need);
+  }
+  const cap = _slabM;
+  const f64 = new Float64Array(_slab, 0, cap * channels);
+  const u32 = new Uint32Array(_slab, cap * channels * 8, cap * 2);
+  u32.fill(0, 0, M);
+  u32.fill(0, cap, cap + M);
 
-  // Level 0: A = 2Z, B = 1, R = max(0, ε|A| − |c|/|A|) (Fraktaler-3).
-  // Build A from f64 Z (GPU orbit is double-single; packing still stores A as f32).
-  // Keep l=1 even when R=0 so merges still compose A/B (lookup ignores r2=0).
+  let pAx = f64.subarray(0, M);
+  let pAy = f64.subarray(cap, cap + M);
+  let pBx = f64.subarray(cap * 2, cap * 2 + M);
+  let pBy = f64.subarray(cap * 3, cap * 3 + M);
+  let pR = f64.subarray(cap * 4, cap * 4 + M);
+  let pAabs = f64.subarray(cap * 5, cap * 5 + M);
+  let pBabs = f64.subarray(cap * 6, cap * 6 + M);
+  let cAx = f64.subarray(cap * 7, cap * 7 + M);
+  let cAy = f64.subarray(cap * 8, cap * 8 + M);
+  let cBx = f64.subarray(cap * 9, cap * 9 + M);
+  let cBy = f64.subarray(cap * 10, cap * 10 + M);
+  let cR = f64.subarray(cap * 11, cap * 11 + M);
+  let cAabs = f64.subarray(cap * 12, cap * 12 + M);
+  let cBabs = f64.subarray(cap * 13, cap * 13 + M);
+  let pL = u32.subarray(0, M);
+  let cL = u32.subarray(cap, cap + M);
+
   const Zx = ref.Zx;
   const Zy = ref.Zy;
+  const pack0 = minLevel === 0;
+  const base0 = pack0 ? offsets[0] : 0;
+  const useCAbs = cAbs > 0;
+
   for (let i = 0; i < M; i++) {
     const ax = 2 * Zx[i];
     const ay = 2 * Zy[i];
     const a2 = ax * ax + ay * ay;
-    // Near-critical Z≈0 → invalid.
     if (!(a2 > 1e-60)) continue;
     const Aabs = Math.sqrt(a2);
+    const R = Math.max(0, eps * Aabs - cAbs / Aabs);
     pAx[i] = ax;
     pAy[i] = ay;
     pBx[i] = 1;
     pBy[i] = 0;
-    pR[i] = Math.max(0, eps * Aabs - cAbs / Aabs);
+    pR[i] = R;
+    pAabs[i] = Aabs;
+    pBabs[i] = 1;
     pL[i] = 1;
+    if (pack0) {
+      const o = (base0 + i) * 8;
+      entries[o] = ax;
+      entries[o + 1] = ay;
+      entries[o + 2] = 1;
+      entries[o + 3] = 0;
+      entries[o + 4] = R * R;
+      entriesU32[o + 5] = 1;
+    }
   }
 
   let w = M;
-  if (minLevel === 0) {
-    packLevel(entries, entriesU32, offsets[0], pAx, pAy, pBx, pBy, pR, pL, w);
-  }
 
   for (let level = 1; level <= L; level++) {
     const dstW = levelWidths[level];
     cL.fill(0, 0, dstW);
 
     const shift = level - 1;
+    const doPack = level >= minLevel;
+    const baseIdx = doPack ? offsets[level] : 0;
+
     for (let dst = 0; dst < dstW; dst++) {
       const mx = dst << 1;
       const lx = pL[mx];
       if (!lx) continue;
 
       const my = mx + 1;
-      // Pair with next entry when (my << (level-1)) + 1 < M
-      if (my < w && pL[my] && (my << shift) + 1 < M) {
+      if (my < w && pL[my] !== 0 && (my << shift) + 1 < M) {
         const xAx = pAx[mx], xAy = pAy[mx], xBx = pBx[mx], xBy = pBy[mx], Rx = pR[mx];
         const yAx = pAx[my], yAy = pAy[my], yBx = pBx[my], yBy = pBy[my], Ry = pR[my];
+        const xA = pAabs[mx];
 
-        // A_z = A_y A_x,  B_z = A_y B_x + B_y
         const Ax = yAx * xAx - yAy * xAy;
         const Ay = yAx * xAy + yAy * xAx;
         const Bx = yAx * xBx - yAy * xBy + yBx;
         const By = yAx * xBy + yAy * xBx + yBy;
-        if (!Number.isFinite(Ax) || !Number.isFinite(Ay)
-          || !Number.isFinite(Bx) || !Number.isFinite(By)) {
+        if (!(Ax === Ax && Ay === Ay && Bx === Bx && By === By)) continue;
+        if (Ax === Infinity || Ax === -Infinity || Ay === Infinity || Ay === -Infinity
+          || Bx === Infinity || Bx === -Infinity || By === Infinity || By === -Infinity) {
           continue;
         }
 
-        // R_z = min(R_x, max(0, (R_y - |B_x| |c|) / |A_x|))
-        const xA = Math.sqrt(xAx * xAx + xAy * xAy);
-        const xB = Math.sqrt(xBx * xBx + xBy * xBy);
         let Rz = Rx;
         if (xA > 0) {
-          const cand = (Ry - xB * cAbs) / xA;
+          const cand = useCAbs ? (Ry - pBabs[mx] * cAbs) / xA : Ry / xA;
           if (cand < Rz) Rz = cand;
           if (Rz < 0) Rz = 0;
         }
 
+        const ly = pL[my];
+        const lsum = lx + ly;
         cAx[dst] = Ax;
         cAy[dst] = Ay;
         cBx[dst] = Bx;
         cBy[dst] = By;
         cR[dst] = Rz;
-        cL[dst] = lx + pL[my];
-      } else {
-        cAx[dst] = pAx[mx];
-        cAy[dst] = pAy[mx];
-        cBx[dst] = pBx[mx];
-        cBy[dst] = pBy[mx];
-        cR[dst] = pR[mx];
-        cL[dst] = lx;
-      }
-    }
+        cAabs[dst] = xA * pAabs[my];
+        cBabs[dst] = Math.sqrt(Bx * Bx + By * By);
+        cL[dst] = lsum;
 
-    if (level >= minLevel) {
-      packLevel(entries, entriesU32, offsets[level], cAx, cAy, cBx, cBy, cR, cL, dstW);
+        if (doPack) {
+          const o = (baseIdx + dst) * 8;
+          entries[o] = Ax;
+          entries[o + 1] = Ay;
+          entries[o + 2] = Bx;
+          entries[o + 3] = By;
+          entries[o + 4] = Rz * Rz;
+          entriesU32[o + 5] = lsum;
+        }
+      } else {
+        const ax = pAx[mx], ay = pAy[mx], bx = pBx[mx], by = pBy[mx], r = pR[mx];
+        cAx[dst] = ax;
+        cAy[dst] = ay;
+        cBx[dst] = bx;
+        cBy[dst] = by;
+        cR[dst] = r;
+        cAabs[dst] = pAabs[mx];
+        cBabs[dst] = pBabs[mx];
+        cL[dst] = lx;
+        if (doPack) {
+          const o = (baseIdx + dst) * 8;
+          entries[o] = ax;
+          entries[o + 1] = ay;
+          entries[o + 2] = bx;
+          entries[o + 3] = by;
+          entries[o + 4] = r * r;
+          entriesU32[o + 5] = lx;
+        }
+      }
     }
 
     let t;
@@ -148,6 +199,8 @@ export function buildBLA(ref, opts = {}) {
     t = pBx; pBx = cBx; cBx = t;
     t = pBy; pBy = cBy; cBy = t;
     t = pR; pR = cR; cR = t;
+    t = pAabs; pAabs = cAabs; cAabs = t;
+    t = pBabs; pBabs = cBabs; cBabs = t;
     t = pL; pL = cL; cL = t;
     w = dstW;
   }
@@ -155,31 +208,6 @@ export function buildBLA(ref, opts = {}) {
   return {
     M, L, minLevel, levels: null, offsets, entries, entryCount, entriesU32,
   };
-}
-
-function packLevel(entries, entriesU32, baseIdx, Ax, Ay, Bx, By, R, Lskip, width) {
-  for (let i = 0; i < width; i++) {
-    const l = Lskip[i];
-    if (!l) continue;
-    const ax = Ax[i];
-    const ay = Ay[i];
-    const bx = Bx[i];
-    const by = By[i];
-    const r = R[i];
-    // f32 pack: drop overflows / NaNs (long merges at deep zoom).
-    if (!Number.isFinite(ax) || !Number.isFinite(ay)
-      || !Number.isFinite(bx) || !Number.isFinite(by)
-      || !Number.isFinite(r)) {
-      continue;
-    }
-    const o = (baseIdx + i) * 8;
-    entries[o] = ax;
-    entries[o + 1] = ay;
-    entries[o + 2] = bx;
-    entries[o + 3] = by;
-    entries[o + 4] = r * r;
-    entriesU32[o + 5] = l;
-  }
 }
 
 /**
@@ -261,7 +289,6 @@ export function lookupBLA(bla, m, z2) {
     const entries = bla.entries;
     const u32 = bla.entriesU32 || new Uint32Array(entries.buffer, entries.byteOffset, entries.length);
     const offsets = bla.offsets;
-    // m ≡ 0 (mod 2^k) for k ≤ ctz(m); start at the highest eligible level.
     let level = Math.min(bla.L, ctz32(m));
     for (; level >= minLevel; level--) {
       const idx = m >> level;
@@ -279,7 +306,6 @@ export function lookupBLA(bla, m, z2) {
     return null;
   }
 
-  // Legacy object levels
   for (let level = bla.L; level >= minLevel; level--) {
     if ((m & ((1 << level) - 1)) !== 0) continue;
     const idx = m >> level;

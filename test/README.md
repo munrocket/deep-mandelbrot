@@ -8,6 +8,7 @@ Progressive Mandelbrot deep-zoom POIs (L1 easy → L6 ~1e-150).
 - `cpu/` — BigDecimal oracle vs BLA goldens (`npm run test:cpu`)
 - `e2e/packing.mjs` — G-buffer stretch + grayscale PNG encode/decode
 - `e2e/compare-bla-pt.mjs` — primary per-band BLA vs PT gate
+- `e2e/e2e.mjs` — snapshot old goldens → recapture → regression (`npm run test:e2e`; BLA↔PT via `test:bla`)
 - `e2e/make-screenshots.mjs` — Playwright capture → goldens
 - `e2e/screenshots/<id>-BLA.png` / `<id>-PT.png` — regenerated goldens (160×120)
 - `e2e/screenshots/timings.json` — cpu/gpu ms per fixture/mode from capture
@@ -16,6 +17,7 @@ Progressive Mandelbrot deep-zoom POIs (L1 easy → L6 ~1e-150).
 
 ```bash
 npm run build && npm start   # terminal 1 — https://localhost:8443
+npm run test:e2e -- --only=l4-spine  # recapture + compare to previous
 npm run make-screenshots -- --only=l4-spine
 ```
 
@@ -35,7 +37,7 @@ npm run make-screenshots -- --only=l2-spine
 npm run make-screenshots
 
 # Primary: edges / masks / timing
-npm run test:bla-pt -- --only=l2-spine
+npm run test:bla -- --only=l2-spine
 
 # Secondary: BigDecimal oracle vs BLA goldens
 npm run test:cpu -- --only=l2-spine

@@ -8,9 +8,16 @@ import {
   PRESENT_SHADER,
 } from './shaders.wgsl.js';
 
-// rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+pixel_scale+exp+pad(16)=64
+// rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+pixel_scale+exp+track(16)=64
 const COMPUTE_UNIFORM_SIZE = 64;
 const PRESENT_UNIFORM_SIZE = 16;
+const WINNER_BYTES = 8; // packed atomic + pad
+const SCOUT_W = 128;
+const SCOUT_H = 128;
+/** Scout iter ceiling: fits 18-bit packed winner and keeps the 128² pass snappy. */
+const SCOUT_IMAX_CAP = 65535;
+const WIN_ITER_SHIFT = 14;
+const WIN_INDEX_MASK = 0x3fff;
 const ENV_URL = 'images/reflection.jpg';
 const WORKGROUP = 8;
 
@@ -171,10 +178,18 @@ export async function createRenderer(canvas) {
   let gbufferH = 0;
   let gbufferReadBuffer = null;
   let gbufferReadCapacity = 0;
+  let scoutGbuffer = null;
+  let scoutGbufferView = null;
+  let winnerBuffer = null;
+  let winnerReadBuffer = null;
+  let lastWinnerW = 0;
+  let lastWinnerH = 0;
   let configuredW = 0;
   let configuredH = 0;
   let computeBindGroup = null;
   let computeBindGroupExt = null;
+  let scoutBindGroup = null;
+  let scoutBindGroupExt = null;
   let presentBindGroup = null;
   let hasGbuffer = false;
   /** Last uploaded CPU arrays — skip writeBuffer when identical references. */
@@ -183,6 +198,22 @@ export async function createRenderer(canvas) {
   /** Canvas pixel size (full DPR). */
   let displayW = 0;
   let displayH = 0;
+
+  // Persistent 8-byte winner atomics + MAP_READ staging.
+  winnerBuffer = device.createBuffer({
+    size: WINNER_BYTES,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+  });
+  winnerReadBuffer = device.createBuffer({
+    size: WINNER_BYTES,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  scoutGbuffer = device.createTexture({
+    size: [SCOUT_W, SCOUT_H],
+    format: 'rgba32float',
+    usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+  });
+  scoutGbufferView = scoutGbuffer.createView();
 
   // Always-valid empty BLA header so binding 3 is never unbound.
   const emptyBla = new Float32Array(new ArrayBuffer(16 + 64 * 4 + 32));
@@ -287,6 +318,8 @@ export async function createRenderer(canvas) {
     uploadedOrbit = null;
     computeBindGroup = null;
     computeBindGroupExt = null;
+    scoutBindGroup = null;
+    scoutBindGroupExt = null;
   }
 
   function ensureBlaBuffer(byteLength) {
@@ -308,11 +341,13 @@ export async function createRenderer(canvas) {
     uploadedBla = null;
     computeBindGroup = null;
     computeBindGroupExt = null;
+    scoutBindGroup = null;
+    scoutBindGroupExt = null;
   }
 
   function writeComputeUniforms({
     rotor, center, size, imax, orbitLen, squareRadius, width, height, blaEnabled,
-    pixelScale, extended,
+    pixelScale, extended, trackWinner,
   }) {
     const f32 = computeUniformF32;
     const u32 = computeUniformU32;
@@ -338,9 +373,14 @@ export async function createRenderer(canvas) {
       f32[12] = scale;
       i32[13] = 0;
     }
-    f32[14] = 0;
+    u32[14] = trackWinner ? 1 : 0;
     f32[15] = 0;
     device.queue.writeBuffer(computeUniformBuffer, 0, computeUniformBytes);
+  }
+
+  function clearWinnerBuffer() {
+    const zeros = new Uint32Array([0, 0]);
+    device.queue.writeBuffer(winnerBuffer, 0, zeros);
   }
 
   function writePresentUniforms({ time, colorMode }) {
@@ -351,13 +391,18 @@ export async function createRenderer(canvas) {
     device.queue.writeBuffer(presentUniformBuffer, 0, presentUniformBytes);
   }
 
-  function getComputeBindGroup(extended) {
-    const entries = [
+  function computeEntries(gView) {
+    return [
       { binding: 0, resource: { buffer: computeUniformBuffer } },
       { binding: 1, resource: { buffer: orbitBuffer } },
-      { binding: 2, resource: gbufferView },
+      { binding: 2, resource: gView },
       { binding: 3, resource: { buffer: blaBuffer } },
+      { binding: 4, resource: { buffer: winnerBuffer } },
     ];
+  }
+
+  function getComputeBindGroup(extended) {
+    const entries = computeEntries(gbufferView);
     if (extended) {
       if (!computeBindGroupExt) {
         computeBindGroupExt = device.createBindGroup({
@@ -374,6 +419,26 @@ export async function createRenderer(canvas) {
       });
     }
     return computeBindGroup;
+  }
+
+  function getScoutBindGroup(extended) {
+    const entries = computeEntries(scoutGbufferView);
+    if (extended) {
+      if (!scoutBindGroupExt) {
+        scoutBindGroupExt = device.createBindGroup({
+          layout: computePipelineExt.getBindGroupLayout(0),
+          entries,
+        });
+      }
+      return scoutBindGroupExt;
+    }
+    if (!scoutBindGroup) {
+      scoutBindGroup = device.createBindGroup({
+        layout: computePipeline.getBindGroupLayout(0),
+        entries,
+      });
+    }
+    return scoutBindGroup;
   }
 
   function getPresentBindGroup() {
@@ -464,6 +529,7 @@ export async function createRenderer(canvas) {
       blaEnabled,
       pixelScale: scale,
       extended,
+      trackWinner: false,
     });
 
     const encoder = device.createCommandEncoder();
@@ -485,6 +551,124 @@ export async function createRenderer(canvas) {
       displayH: display.height,
       imax,
       orbitLen: M,
+    };
+  }
+
+  /**
+   * Low-res scout pass: same perturbation kernel on a tiny grid with winner atomics.
+   * Does not replace the display G-buffer.
+   * @param {object} frame same shape as recompute()
+   * @param {{ width?: number, height?: number }} [opts]
+   */
+  function scout(frame, opts = {}) {
+    const width = Math.max(1, Math.min(256, (opts.width != null ? opts.width : SCOUT_W) | 0));
+    const height = Math.max(1, Math.min(256, (opts.height != null ? opts.height : SCOUT_H) | 0));
+    if (width !== SCOUT_W || height !== SCOUT_H) {
+      // Only the fixed 128×128 scout texture is allocated; callers should use defaults.
+      if (width > SCOUT_W || height > SCOUT_H) {
+        throw new Error(`scout size ${width}×${height} exceeds ${SCOUT_W}×${SCOUT_H}`);
+      }
+    }
+
+    const orbit = frame.orbit instanceof Float32Array
+      ? frame.orbit
+      : new Float32Array(frame.orbit);
+    const M = Math.max(1, (orbit.length / 4) | 0);
+
+    ensureOrbitBuffer(orbit.byteLength);
+    if (uploadedOrbit !== orbit) {
+      device.queue.writeBuffer(orbitBuffer, 0, orbit.buffer, orbit.byteOffset, orbit.byteLength);
+      uploadedOrbit = orbit;
+    }
+
+    const bla = frame.blaBuffer instanceof Float32Array && frame.blaBuffer.byteLength > 0
+      ? frame.blaBuffer
+      : emptyBla;
+    const blaEnabled = !!(frame.blaBuffer && frame.blaBuffer.byteLength > 0
+      && new Uint32Array(frame.blaBuffer.buffer, frame.blaBuffer.byteOffset, 2)[1] > 0);
+    ensureBlaBuffer(bla.byteLength);
+    if (uploadedBla !== bla) {
+      device.queue.writeBuffer(blaBuffer, 0, bla.buffer, bla.byteOffset, bla.byteLength);
+      uploadedBla = bla;
+    }
+
+    const hx = frame.size[0];
+    const hy = frame.size[1];
+    const scale = frame.pixelScale != null
+      ? frame.pixelScale
+      : Math.max(Math.abs(hx), Math.abs(hy), 1e-300);
+    const inv = 1 / scale;
+    const extended = useExtendedScale(scale);
+    const imax = Math.max(1, Math.min(SCOUT_IMAX_CAP, frame.imax | 0));
+    const centerS = [frame.center[0] * inv, frame.center[1] * inv];
+    const sizeS = [hx * inv, hy * inv];
+    const squareRadius = frame.squareRadius != null ? frame.squareRadius : 65536;
+
+    clearWinnerBuffer();
+    writeComputeUniforms({
+      rotor: frame.rotor,
+      center: centerS,
+      size: sizeS,
+      imax,
+      orbitLen: M,
+      squareRadius,
+      width,
+      height,
+      blaEnabled,
+      pixelScale: scale,
+      extended,
+      trackWinner: true,
+    });
+
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(extended ? computePipelineExt : computePipeline);
+    pass.setBindGroup(0, getScoutBindGroup(extended));
+    pass.dispatchWorkgroups(
+      Math.ceil(width / WORKGROUP),
+      Math.ceil(height / WORKGROUP),
+    );
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+
+    lastWinnerW = width;
+    lastWinnerH = height;
+    return { width, height, imax, orbitLen: M };
+  }
+
+  /**
+   * Read back the packed winner { maxIter, pixelIndex } from the last scout.
+   * @returns {Promise<{ maxIter: number, pixelIndex: number, width: number, height: number }|null>}
+   */
+  async function readWinner() {
+    if (lost) throw new Error(lostReason || 'GPU device lost');
+    if (lastWinnerW < 1 || lastWinnerH < 1) return null;
+
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(winnerBuffer, 0, winnerReadBuffer, 0, WINNER_BYTES);
+    device.queue.submit([encoder.finish()]);
+    try {
+      await winnerReadBuffer.mapAsync(GPUMapMode.READ);
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      if (/is lost|DeviceLost|device lost/i.test(msg)) {
+        lost = true;
+        lostReason = msg;
+        throw new Error(msg);
+      }
+      throw err;
+    }
+
+    const u32 = new Uint32Array(winnerReadBuffer.getMappedRange());
+    const packed = u32[0] >>> 0;
+    const maxIter = packed >>> WIN_ITER_SHIFT;
+    const pixelIndex = packed & WIN_INDEX_MASK;
+    winnerReadBuffer.unmap();
+    return {
+      maxIter,
+      pixelIndex,
+      width: lastWinnerW,
+      height: lastWinnerH,
     };
   }
 
@@ -574,13 +758,22 @@ export async function createRenderer(canvas) {
     if (blaBuffer) blaBuffer.destroy();
     if (gbuffer) gbuffer.destroy();
     if (gbufferReadBuffer) gbufferReadBuffer.destroy();
+    if (scoutGbuffer) scoutGbuffer.destroy();
+    if (winnerBuffer) winnerBuffer.destroy();
+    if (winnerReadBuffer) winnerReadBuffer.destroy();
     orbitBuffer = null;
     blaBuffer = null;
     gbuffer = null;
     gbufferView = null;
     gbufferReadBuffer = null;
+    scoutGbuffer = null;
+    scoutGbufferView = null;
+    winnerBuffer = null;
+    winnerReadBuffer = null;
     computeBindGroup = null;
     computeBindGroupExt = null;
+    scoutBindGroup = null;
+    scoutBindGroupExt = null;
     presentBindGroup = null;
     uploadedOrbit = null;
     uploadedBla = null;
@@ -591,6 +784,8 @@ export async function createRenderer(canvas) {
     configuredH = 0;
     displayW = 0;
     displayH = 0;
+    lastWinnerW = 0;
+    lastWinnerH = 0;
     hasGbuffer = false;
     computeUniformBuffer.destroy();
     presentUniformBuffer.destroy();
@@ -602,8 +797,10 @@ export async function createRenderer(canvas) {
   return {
     device,
     recompute,
+    scout,
     present,
     readGbuffer,
+    readWinner,
     configure,
     configureDisplay,
     setForceSize,

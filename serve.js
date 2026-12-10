@@ -11,7 +11,7 @@ const path = require('path');
 const { execFileSync, execSync } = require('child_process');
 const sirv = require('sirv');
 
-const ROOT = path.join(__dirname, '..');
+const ROOT = __dirname;
 const PUBLIC = path.join(ROOT, 'public');
 const CERT_DIR = path.join(ROOT, '.certs');
 const KEY_PATH = path.join(CERT_DIR, 'key.pem');

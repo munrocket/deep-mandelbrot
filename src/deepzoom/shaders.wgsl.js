@@ -29,9 +29,20 @@ struct ComputeUniforms {
   bla_enabled: u32,
   pixel_scale: f32,    // σ as f32, or f32e mantissa
   pixel_scale_exp: i32,// 0 in f32 mode; base-2 exp in f32e mode
-  _pad1: f32,
+  track_winner: u32,   // 1 → contribute to winner atomic reduction
   _pad2: f32,
 };
+
+// Scout / feedback: race-free packed winner (8 bytes).
+// packed = (iter << WIN_ITER_SHIFT) | (pixel_index & WIN_INDEX_MASK)
+// so a single atomicMax cannot pair a high iter with a stale index.
+struct Winner {
+  packed: atomic<u32>,
+  _pad: u32,
+};
+
+const WIN_ITER_SHIFT: u32 = 14u;       // 18-bit iter → max 262143
+const WIN_INDEX_MASK: u32 = 0x3FFFu;   // 14-bit index → max 16383 (128²)
 
 @group(0) @binding(0) var<uniform> u: ComputeUniforms;
 // Double-single orbit: xy = hi, zw = lo (Z ≈ hi + lo, ~48 bits in 2 Z w).
@@ -39,6 +50,7 @@ struct ComputeUniforms {
 @group(0) @binding(2) var gbuffer: texture_storage_2d<rgba32float, write>;
 // BLA buffer: u32 L, M, minLevel, entryCount; u32 offsets[64]; f32 entries[N*8]
 @group(0) @binding(3) var<storage, read> bla_raw: array<u32>;
+@group(0) @binding(4) var<storage, read_write> winner: Winner;
 
 const BLA_HEADER_U32: u32 = 68u; // 4 + 64
 // Cap BLA applications (between unlimited and strict 1024) for deep high-iter views.
@@ -334,12 +346,29 @@ fn soft_lt_s(a: f32e, b: f32e) -> bool {
  * Running scale s / σ use SCALAR; delta w is f32; orbit Z is double-single.
  */
 const COMPUTE_BODY = /* wgsl */ `
+var<workgroup> wg_best_iter: atomic<u32>;
+var<workgroup> wg_best_idx: atomic<u32>;
+
 @compute @workgroup_size(8, 8)
-fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x >= u.width || gid.y >= u.height) {
-    return;
+fn cs_main(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_index) lid: u32,
+) {
+  // Winner path: all lanes must reach barriers — never early-return before reduction.
+  // track_winner is uniform, so this barrier stays in uniform control flow.
+  if (u.track_winner != 0u) {
+    if (lid == 0u) {
+      atomicStore(&wg_best_iter, 0u);
+      atomicStore(&wg_best_idx, 0u);
+    }
+    workgroupBarrier();
   }
 
+  var n = 0.0;
+  var rebase_count = 0u;
+  let in_bounds = gid.x < u.width && gid.y < u.height;
+
+  if (in_bounds) {
   let sigma: SCALAR = load_sigma();
 
   // Match previous fullscreen-triangle mapping: row 0 → clip y ≈ +1
@@ -358,7 +387,6 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   var uu = pixel_delta.x;
   var vv = pixel_delta.y;
   var zz = 0.0;
-  var n = 0.0;
   var m = 0u;
   let steps = u.imax;
   var ops = 0u;
@@ -434,6 +462,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
       want_rebase = want_rebase || soft_lt_s(z2_soft, from_f32(z2 * 1.0e-2));
     }
     if (want_rebase) {
+      rebase_count = rebase_count + 1u;
       let zl_s: SCALAR = sqrt_e(z2_soft);
       let zl = to_f32(zl_s);
       // Black-diamond guard: soft |Z+W|==0 but w live and s subnormal → keep w.
@@ -580,22 +609,50 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   }
   if (n >= f32(steps) - 0.5 && zz <= u.square_radius) {
     textureStore(gbuffer, coord, vec4f(0.0, 0.0, 0.0, 0.0));
-    return;
-  }
-
-  let nu = n - log2(log2(max(zz, 1.0001))) + 4.0;
-  let lognu = log(nu + 1.0) * 5.0;
-
-  // Deferred normal: radial exterior direction at escape (skips per-step D).
-  var N = z_esc;
-  let Nm = length(N);
-  if (Nm > 1e-20) {
-    N = N / Nm;
   } else {
-    N = vec2f(0.0, 0.0);
-  }
+    let nu = n - log2(log2(max(zz, 1.0001))) + 4.0;
+    let lognu = log(nu + 1.0) * 5.0;
 
-  textureStore(gbuffer, coord, vec4f(lognu, N.x, N.y, 1.0));
+    // Deferred normal: radial exterior direction at escape (skips per-step D).
+    var N = z_esc;
+    let Nm = length(N);
+    if (Nm > 1e-20) {
+      N = N / Nm;
+    } else {
+      N = vec2f(0.0, 0.0);
+    }
+
+    textureStore(gbuffer, coord, vec4f(lognu, N.x, N.y, 1.0));
+  }
+  } // in_bounds
+
+  // Workgroup max → one race-free atomicMax into the packed global winner.
+  // Among equal iters, prefer *fewer* rebases (stable interior) over glitchy edges.
+  if (u.track_winner != 0u) {
+    var my_iter = 0u;
+    var my_key = 0u;
+    if (in_bounds) {
+      my_iter = min(u32(n), 0x3FFFFu); // fits WIN_ITER_SHIFT packing
+      let idx = gid.y * u.width + gid.x;
+      let rb = min(rebase_count, 255u);
+      my_key = ((255u - rb) << 24u) | (idx & 0x00FFFFFFu);
+    }
+    atomicMax(&wg_best_iter, my_iter);
+    workgroupBarrier();
+    let best_iter = atomicLoad(&wg_best_iter);
+    if (my_iter == best_iter && best_iter > 0u) {
+      atomicMax(&wg_best_idx, my_key);
+    }
+    workgroupBarrier();
+    if (lid == 0u) {
+      let w_iter = atomicLoad(&wg_best_iter);
+      let w_idx = atomicLoad(&wg_best_idx) & WIN_INDEX_MASK;
+      if (w_iter > 0u) {
+        let packed = (w_iter << WIN_ITER_SHIFT) | w_idx;
+        atomicMax(&winner.packed, packed);
+      }
+    }
+  }
 }
 `;
 

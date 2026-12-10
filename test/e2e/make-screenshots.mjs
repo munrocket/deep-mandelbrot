@@ -74,7 +74,7 @@ if (BROWSER_RAW !== 'chrome' && BROWSER !== 'safari') {
   console.error(`Invalid --browser=${BROWSER_RAW} (use chrome or safari)`);
   process.exit(1);
 }
-/** Safety caps — ready signal is footer `.hud` showing `Nms + Mms`. */
+/** Safety caps — ready signal is footer `.hud` showing `Nms cpu + Mms gpu`. */
 const TIMEOUT_OVERRIDE_MS = arg('timeout-ms', null);
 const TIMEOUT_DEFAULT_MS = 60_000;  // L1–L4
 const TIMEOUT_DEEP_MS = 300_000;    // L5–L6 soft path
@@ -184,7 +184,7 @@ function chromeSession(page, state = {}) {
         () => {
           if (window.__gpuDeviceLost) return true;
           const hud = document.querySelector('footer.statusbar .hud');
-          const ready = hud && /^\d+ms\s*\+\s*\d+ms$/.test(hud.textContent.trim());
+          const ready = hud && /^\d+ms(?:\s+scout\s*\+\s*\d+ms)?\s+cpu\s*\+\s*\d+ms\s+gpu$/.test(hud.textContent.trim());
           const cap = window.__gbufferCapture;
           return !!(ready && cap && cap.rgba && cap.width > 0 && cap.height > 0);
         },
@@ -218,6 +218,9 @@ function chromeSession(page, state = {}) {
           mode: c.mode,
           cpuMs: c.cpuMs,
           gpuMs: c.gpuMs,
+          refMs: c.refMs | 0,
+          blaMs: c.blaMs | 0,
+          cacheHit: !!c.cacheHit,
         };
       });
     },
@@ -248,11 +251,14 @@ async function captureOne(session, fixture, mode) {
   const black = exterior === 0;
   const cpuMs = raw.cpuMs | 0;
   const gpuMs = raw.gpuMs | 0;
+  const refMs = raw.refMs | 0;
+  const blaMs = raw.blaMs | 0;
   const timing = `${cpuMs}ms + ${gpuMs}ms`;
+  const breakdown = `ref ${refMs}ms bla ${blaMs}ms`;
   const wall = ((Date.now() - t0) / 1000).toFixed(1);
   const meta =
     `${raw.width}×${raw.height}  unique=${stats.unique} exterior=${exterior} ` +
-    `zeroFrac=${Number(stats.zeroFrac).toFixed(3)}  ${timing}  (${wall}s wall)`;
+    `zeroFrac=${Number(stats.zeroFrac).toFixed(3)}  ${timing}  (${breakdown})  (${wall}s wall)`;
 
   // Never overwrite goldens with an unexpected black dump (device-loss / soft-fail).
   if (black && !expectedBlack) {
@@ -307,6 +313,8 @@ async function captureOne(session, fixture, mode) {
     expectedBlack,
     cpuMs,
     gpuMs,
+    refMs,
+    blaMs,
   };
 }
 
@@ -321,13 +329,18 @@ function loadTimings() {
   }
 }
 
-/** Merge successful captures into screenshots/timings.json: { id: { MODE: { cpu, gpu } } }. */
+/** Merge successful captures into screenshots/timings.json: { id: { MODE: { cpu, gpu, ref?, bla? } } }. */
 function writeTimings(results) {
   const timings = loadTimings();
   for (const r of results) {
     if (r.error) continue;
     if (!timings[r.id]) timings[r.id] = {};
-    timings[r.id][r.mode] = { cpu: r.cpuMs | 0, gpu: r.gpuMs | 0 };
+    timings[r.id][r.mode] = {
+      cpu: r.cpuMs | 0,
+      gpu: r.gpuMs | 0,
+      ref: r.refMs | 0,
+      bla: r.blaMs | 0,
+    };
   }
   const outPath = path.join(OUT_DIR, 'timings.json');
   fs.writeFileSync(outPath, JSON.stringify(timings, null, 2) + '\n');
@@ -335,47 +348,69 @@ function writeTimings(results) {
 }
 
 async function runChrome(jobs) {
-  const browser = await launchChrome();
-  const context = await browser.newContext({
-    ignoreHTTPSErrors: true,
-    viewport: { width: 960, height: 720 },
-  });
-  const page = await context.newPage();
-  const state = {};
-  attachPageLogging(page, state);
-  const session = chromeSession(page, state);
-
   const results = [];
-  try {
-    const gpuOk = await page.evaluate(() => !!navigator.gpu).catch(() => false);
-    if (!gpuOk) {
-      await page.goto(BASE + '/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
-    }
-    const gpu = await page.evaluate(() => !!navigator.gpu);
-    if (!gpu) {
-      console.error('navigator.gpu is missing — install Chrome and use a GPU-capable session.');
-      process.exit(1);
-    }
+  let index = 0;
+  let recoveries = 0;
+  const maxRecoveries = 2;
 
-    for (const job of jobs) {
-      const fixture = byId.get(job.id);
-      state.deviceLost = null;
-      try {
-        results.push(await captureOne(session, fixture, job.mode));
-      } catch (err) {
-        const msg = String(err.message || err);
-        console.error(`  FAIL ${job.id}[${job.mode}]:`, msg);
-        results.push({ id: job.id, mode: job.mode, error: msg });
-        if (isDeviceLostMessage(msg) || state.deviceLost) {
-          console.error('  aborting: GPU device lost — closing Playwright (no black dump)');
-          break;
+  while (index < jobs.length) {
+    const browser = await launchChrome();
+    const context = await browser.newContext({
+      ignoreHTTPSErrors: true,
+      viewport: { width: 960, height: 720 },
+    });
+    const page = await context.newPage();
+    const state = {};
+    attachPageLogging(page, state);
+    const session = chromeSession(page, state);
+    let restart = false;
+
+    try {
+      const gpuOk = await page.evaluate(() => !!navigator.gpu).catch(() => false);
+      if (!gpuOk) {
+        await page.goto(BASE + '/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+      }
+      const gpu = await page.evaluate(() => !!navigator.gpu);
+      if (!gpu) {
+        console.error('navigator.gpu is missing — install Chrome and use a GPU-capable session.');
+        process.exit(1);
+      }
+
+      while (index < jobs.length) {
+        const job = jobs[index];
+        const fixture = byId.get(job.id);
+        state.deviceLost = null;
+        try {
+          results.push(await captureOne(session, fixture, job.mode));
+          index++;
+        } catch (err) {
+          const msg = String(err.message || err);
+          console.error(`  FAIL ${job.id}[${job.mode}]:`, msg);
+          if ((isDeviceLostMessage(msg) || state.deviceLost) && recoveries < maxRecoveries) {
+            recoveries++;
+            console.error(
+              `  GPU device lost — relaunching browser (retry ${recoveries}/${maxRecoveries})…`,
+            );
+            restart = true;
+            break;
+          }
+          results.push({ id: job.id, mode: job.mode, error: msg });
+          index++;
+          if (isDeviceLostMessage(msg) || state.deviceLost) {
+            console.error('  aborting: GPU device lost — no retries left');
+            index = jobs.length;
+            break;
+          }
         }
       }
+    } finally {
+      await context.close().catch(() => {});
+      await browser.close().catch(() => {});
     }
-  } finally {
-    await context.close().catch(() => {});
-    await browser.close().catch(() => {});
+
+    if (!restart) break;
   }
+
   return results;
 }
 

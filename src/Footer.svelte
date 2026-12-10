@@ -4,10 +4,12 @@
   export let showMode = 'PT';
   export let showTiming = '…';
   export let coloring = 'smooth';
+  export let useScout = true;
   export let onBumpIters = (_dir) => {};
   export let onBumpDigits = (_dir) => {};
   export let onColoringChange = () => {};
   export let onModeChange = () => {};
+  export let onScoutChange = () => {};
 </script>
 
 <!-- Avoid Bulma's .footer (huge padding); keep a flat status bar. -->
@@ -49,6 +51,22 @@
     >
       <option value="PT">PT</option>
       <option value="BLA">BLA</option>
+    </select>
+  </div>
+
+  <div class="tweak" title="Optional 128×128 GPU scout for reference origin (off = prev-image/center)">
+    <span class="tweak-label">scout</span>
+    <select
+      class="tweak-select"
+      value={useScout ? 'on' : 'off'}
+      on:change={(e) => {
+        useScout = e.currentTarget.value === 'on';
+        onScoutChange();
+      }}
+      aria-label="GPU scout reference"
+    >
+      <option value="off">off</option>
+      <option value="on">on</option>
     </select>
   </div>
 

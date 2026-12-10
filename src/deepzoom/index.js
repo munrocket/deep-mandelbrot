@@ -3,7 +3,7 @@
  * perturbation + BLA (GPU). Series approximation is intentionally omitted.
  */
 export { BigDecimal, bd, rounding, digitsForScale, toNumber, C, add, sub, mul, div } from './bd.js';
-export { computeReference, packOrbitTexture, itersForScale } from './reference.js';
+export { computeReference, packOrbitArray, packOrbitTexture, itersForScale } from './reference.js';
 export { buildBLA, lookupBLA, packBLABuffer } from './bla.js';
 export { perturbPixel, renderPerturb } from './perturbation.js';
 export {
@@ -13,6 +13,12 @@ export {
   probeIterStats,
   probeDEGrid,
 } from './search.js';
+export {
+  originFromScoutPixel,
+  shouldUpgradeOrigin,
+  pendingWinnerStillDeep,
+  originInView,
+} from './scout.js';
 export { serializeAim, parseAim, readAimFromLocation, writeAimToLocation } from './urlAim.js';
 
 import { bd, sub, div, rounding, digitsForScale, toNumber } from './bd.js';
@@ -40,17 +46,26 @@ export function blaMinLevelForScale(_hx) {
 }
 
 function viewFromAim(aim, origin, digits) {
-  const r = rounding(digits);
   const hxBd = bd(aim.hx);
   const hyBd = bd(aim.hy);
-  const dx = sub(bd(aim.x), origin.x, r);
-  const dy = sub(bd(aim.y), origin.y, r);
+  const hx = toNumber(hxBd);
+  const hy = toNumber(hyBd);
+  // Exact view-center origin (export / default): skip BD offset math.
+  if (origin && aim && origin.x === bd(aim.x) && origin.y === bd(aim.y)) {
+    return { offsetX: 0, offsetY: 0, hx, hy };
+  }
+  const ax = bd(aim.x);
+  const ay = bd(aim.y);
+  if (origin && ax.toString() === origin.x.toString() && ay.toString() === origin.y.toString()) {
+    return { offsetX: 0, offsetY: 0, hx, hy };
+  }
+  const r = rounding(digits);
+  const dx = sub(ax, origin.x, r);
+  const dy = sub(ay, origin.y, r);
   // Prefer offsets in units of hx/hy (O(1)), then scale — keeps f64 when
   // absolute coords ≫ view size (ultra-deep pans).
   const oxUnits = toNumber(div(dx, hxBd, r));
   const oyUnits = toNumber(div(dy, hyBd, r));
-  const hx = toNumber(hxBd);
-  const hy = toNumber(hyBd);
   return {
     offsetX: oxUnits * hx,
     offsetY: oyUnits * hy,
@@ -148,7 +163,8 @@ export function prepareView(aim, maxIters, opts = {}) {
   let ref;
   let orbit;
   let refMs;
-  if (cache && cache.key === key && cache.entry && cache.entry.ref) {
+  const cacheHitRef = !!(cache && cache.key === key && cache.entry && cache.entry.ref);
+  if (cacheHitRef) {
     // Orbit still valid; only BLA radii need a tighter |c| bound.
     ref = cache.entry.ref;
     orbit = cache.entry.orbit;
@@ -161,7 +177,6 @@ export function prepareView(aim, maxIters, opts = {}) {
       // GPU recomputes dZ/dc; skip BD derivatives unless explicitly requested.
       derivatives: opts.derivatives === true,
     });
-    orbit = packOrbitTexture(ref);
     refMs = performance.now() - t0;
   }
   const t1 = performance.now();
@@ -171,6 +186,7 @@ export function prepareView(aim, maxIters, opts = {}) {
   const blaEps = opts.blaEps != null ? opts.blaEps : blaEpsForScale(view.hx);
 
   // BLA is opt-in (PT default). ε / minLevel follow Fraktaler-3 (2^-24, level 0).
+  // Build BLA before packing the orbit texture so Z[] stays cache-hot.
   const useBla = opts.useBla === true && maxIters >= 4096;
   const blaMinLevel = opts.blaMinLevel != null
     ? opts.blaMinLevel
@@ -184,6 +200,10 @@ export function prepareView(aim, maxIters, opts = {}) {
     : null;
   const blaBuffer = bla ? packBLABuffer(bla) : null;
   const t2 = performance.now();
+
+  if (!cacheHitRef) {
+    orbit = packOrbitTexture(ref);
+  }
 
   const entry = {
     origin,
