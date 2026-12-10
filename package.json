@@ -4,8 +4,10 @@
   "scripts": {
     "build": "rollup -c",
     "dev": "rollup -cw",
-    "start": "node serve.js",
+    "start": "node scripts/serve.js",
+    "kill": "kill $(lsof -t -i:3000)",
     "deploy": "npm run build && gh-pages -d public",
+    "deploy:commit": "node scripts/deploy-commit.js",
     "make-screenshots": "node test/e2e/make-screenshots.mjs",
     "test:e2e": "node --experimental-detect-module test/e2e/e2e.mjs",
     "test:bla": "node --experimental-detect-module test/e2e/e2e.mjs --skip-bla-pt",

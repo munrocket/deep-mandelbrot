@@ -31,6 +31,9 @@ npm run dev      # local HTTPS + live reload
 npm run build    # rollup → public/build
 npm run start    # HTTPS static server (https://localhost:8443)
 npm run deploy   # build + gh-pages
+npm run deploy:commit -- HEAD          # deploy exact commit, leave this folder as-is
+npm run deploy:commit -- 7aa3274       # deploy that revision from a temp worktree
+npm run deploy:commit -- HEAD --dry-run
 ```
 
 ## CI/AI harness
