@@ -29,7 +29,7 @@ export function buildBLA(ref, opts = {}) {
   const M = ref.M;
   if (M < 1) {
     return {
-      M: 0, L: 0, minLevel: 0, levels: null, offsets: new Uint32Array(0),
+      M: 0, L: 0, minLevel: 0, offsets: new Uint32Array(0),
       entries: new Float32Array(0), entryCount: 0, entriesU32: new Uint32Array(0),
     };
   }
@@ -87,6 +87,15 @@ export function buildBLA(ref, opts = {}) {
   const base0 = pack0 ? offsets[0] : 0;
   const useCAbs = cAbs > 0;
 
+  function packEntry(o, ax, ay, bx, by, r, l) {
+    entries[o] = ax;
+    entries[o + 1] = ay;
+    entries[o + 2] = bx;
+    entries[o + 3] = by;
+    entries[o + 4] = r * r;
+    entriesU32[o + 5] = l;
+  }
+
   for (let i = 0; i < M; i++) {
     const ax = 2 * Zx[i];
     const ay = 2 * Zy[i];
@@ -103,13 +112,7 @@ export function buildBLA(ref, opts = {}) {
     pBabs[i] = 1;
     pL[i] = 1;
     if (pack0) {
-      const o = (base0 + i) * 8;
-      entries[o] = ax;
-      entries[o + 1] = ay;
-      entries[o + 2] = 1;
-      entries[o + 3] = 0;
-      entries[o + 4] = R * R;
-      entriesU32[o + 5] = 1;
+      packEntry((base0 + i) * 8, ax, ay, 1, 0, R, 1);
     }
   }
 
@@ -163,13 +166,7 @@ export function buildBLA(ref, opts = {}) {
         cL[dst] = lsum;
 
         if (doPack) {
-          const o = (baseIdx + dst) * 8;
-          entries[o] = Ax;
-          entries[o + 1] = Ay;
-          entries[o + 2] = Bx;
-          entries[o + 3] = By;
-          entries[o + 4] = Rz * Rz;
-          entriesU32[o + 5] = lsum;
+          packEntry((baseIdx + dst) * 8, Ax, Ay, Bx, By, Rz, lsum);
         }
       } else {
         const ax = pAx[mx], ay = pAy[mx], bx = pBx[mx], by = pBy[mx], r = pR[mx];
@@ -182,13 +179,7 @@ export function buildBLA(ref, opts = {}) {
         cBabs[dst] = pBabs[mx];
         cL[dst] = lx;
         if (doPack) {
-          const o = (baseIdx + dst) * 8;
-          entries[o] = ax;
-          entries[o + 1] = ay;
-          entries[o + 2] = bx;
-          entries[o + 3] = by;
-          entries[o + 4] = r * r;
-          entriesU32[o + 5] = lx;
+          packEntry((baseIdx + dst) * 8, ax, ay, bx, by, r, lx);
         }
       }
     }
@@ -206,40 +197,8 @@ export function buildBLA(ref, opts = {}) {
   }
 
   return {
-    M, L, minLevel, levels: null, offsets, entries, entryCount, entriesU32,
+    M, L, minLevel, offsets, entries, entryCount, entriesU32,
   };
-}
-
-/**
- * Pack already-built object-array levels (legacy / tests).
- */
-export function packBLA(levels, M, L, opts = {}) {
-  const minLevel = Math.max(0, Math.min(opts.minLevel ?? 0, L));
-  const offsets = new Uint32Array(L + 1);
-  let total = 0;
-  for (let level = minLevel; level <= L; level++) {
-    offsets[level] = total;
-    const row = levels[level];
-    total += row ? row.length : 0;
-  }
-  const entries = new Float32Array(total * 8);
-  const entriesU32 = new Uint32Array(entries.buffer);
-  for (let level = minLevel; level <= L; level++) {
-    const row = levels[level];
-    if (!row) continue;
-    const base = offsets[level];
-    for (let i = 0; i < row.length; i++) {
-      const b = row[i] || { Ax: 0, Ay: 0, Bx: 0, By: 0, r2: 0, l: 0 };
-      const o = (base + i) * 8;
-      entries[o] = b.Ax;
-      entries[o + 1] = b.Ay;
-      entries[o + 2] = b.Bx;
-      entries[o + 3] = b.By;
-      entries[o + 4] = b.r2;
-      entriesU32[o + 5] = b.l >>> 0;
-    }
-  }
-  return { offsets, entries, entryCount: total, minLevel, entriesU32 };
 }
 
 /** Pack offsets+entries into one buffer for a single storage binding.
@@ -285,34 +244,23 @@ export function lookupBLA(bla, m, z2) {
   if (!bla || m <= 0 || m >= bla.M) return null;
   const minLevel = bla.minLevel ?? 0;
 
-  if (bla.entries && bla.offsets) {
-    const entries = bla.entries;
-    const u32 = bla.entriesU32 || new Uint32Array(entries.buffer, entries.byteOffset, entries.length);
-    const offsets = bla.offsets;
-    let level = Math.min(bla.L, ctz32(m));
-    for (; level >= minLevel; level--) {
-      const idx = m >> level;
-      const o = (offsets[level] + idx) * 8;
-      if (o + 5 >= entries.length) continue;
-      const l = u32[o + 5];
-      if (l > 0 && z2 < entries[o + 4]) {
-        return {
-          Ax: entries[o], Ay: entries[o + 1],
-          Bx: entries[o + 2], By: entries[o + 3],
-          r2: entries[o + 4], l,
-        };
-      }
-    }
-    return null;
-  }
-
-  for (let level = bla.L; level >= minLevel; level--) {
-    if ((m & ((1 << level) - 1)) !== 0) continue;
+  const entries = bla.entries;
+  if (!entries || !bla.offsets) return null;
+  const u32 = bla.entriesU32 || new Uint32Array(entries.buffer, entries.byteOffset, entries.length);
+  const offsets = bla.offsets;
+  let level = Math.min(bla.L, ctz32(m));
+  for (; level >= minLevel; level--) {
     const idx = m >> level;
-    const row = bla.levels[level];
-    if (!row || idx >= row.length) continue;
-    const b = row[idx];
-    if (b && b.l > 0 && z2 < b.r2) return b;
+    const o = (offsets[level] + idx) * 8;
+    if (o + 5 >= entries.length) continue;
+    const l = u32[o + 5];
+    if (l > 0 && z2 < entries[o + 4]) {
+      return {
+        Ax: entries[o], Ay: entries[o + 1],
+        Bx: entries[o + 2], By: entries[o + 3],
+        r2: entries[o + 4], l,
+      };
+    }
   }
   return null;
 }

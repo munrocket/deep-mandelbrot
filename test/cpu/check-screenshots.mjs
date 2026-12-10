@@ -21,6 +21,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { decodePngGray, sampleGray } from '../e2e/packing.mjs';
+import { arg, onlyIds } from '../args.mjs';
 import {
   EXPORT_W,
   EXPORT_H,
@@ -36,22 +37,12 @@ const FIXTURES = JSON.parse(
   fs.readFileSync(path.join(ROOT, 'test/e2e/fixtures.json'), 'utf8'),
 ).fixtures;
 
-function arg(name, fallback = null) {
-  const pref = `--${name}=`;
-  const hit = process.argv.find((a) => a.startsWith(pref));
-  if (hit) return hit.slice(pref.length);
-  if (process.argv.includes(`--${name}`)) return true;
-  return fallback;
-}
-
 const DIR = path.resolve(ROOT, arg('dir', 'test/e2e/screenshots'));
 const TOL = Number(arg('tol', 16));
 const GRID = Math.max(2, Number(arg('grid', 10)) || 10);
 const MAX_ITERS_ARG = arg('max-iters', null);
 const ORDER_MIN = Number(arg('order-min', 0.8));
-const ONLY = arg('only', '')
-  ? String(arg('only')).split(',').map((s) => s.trim()).filter(Boolean)
-  : null;
+const ONLY = onlyIds(arg('only', ''));
 
 function checkFixture(fixture) {
   const id = fixture.id;

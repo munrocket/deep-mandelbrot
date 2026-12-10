@@ -22,6 +22,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { spawnSync } from 'child_process';
 import { decodePngGray } from './packing.mjs';
+import { arg, onlyIds } from '../args.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
@@ -29,20 +30,10 @@ const FIXTURES = JSON.parse(
   fs.readFileSync(path.join(__dirname, 'fixtures.json'), 'utf8'),
 ).fixtures;
 
-function arg(name, fallback = null) {
-  const pref = `--${name}=`;
-  const hit = process.argv.find((a) => a.startsWith(pref));
-  if (hit) return hit.slice(pref.length);
-  if (process.argv.includes(`--${name}`)) return true;
-  return fallback;
-}
-
 const DIR = path.resolve(ROOT, arg('dir', 'test/e2e/screenshots'));
 const TOL = Number(arg('tol', 16));
 const MASK_MAX = Number(arg('mask-max', 0.02));
-const ONLY = arg('only', '')
-  ? String(arg('only')).split(',').map((s) => s.trim()).filter(Boolean)
-  : null;
+const ONLY = onlyIds(arg('only', ''));
 const SKIP_REGRESSION = !!arg('skip-regression', false);
 const SKIP_BLA_PT = !!arg('skip-bla-pt', false);
 

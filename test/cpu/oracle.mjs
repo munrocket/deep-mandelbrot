@@ -13,9 +13,9 @@ import {
   cmp,
   toNumber,
 } from '../../src/deepzoom/bd.js';
+import { EXPORT_W, EXPORT_H, stretchGray } from '../e2e/packing.mjs';
 
-export const EXPORT_W = 160;
-export const EXPORT_H = 120;
+export { EXPORT_W, EXPORT_H, stretchGray };
 
 /** Clip coords for pixel center (same map as compute shader). */
 export function pixelClip(px, py, width, height) {
@@ -84,15 +84,6 @@ export function smoothLognu_BD(Cx, Cy, maxIters, r) {
     zy = add(xy2, Cy, r);
   }
   return { escaped: false, n: maxIters, lognu: 0, capped: true };
-}
-
-/** Same stretch as test/e2e/packing.mjs `gbufferLognuToGray8`. */
-export function stretchGray(lognu, lognuMin, lognuMax) {
-  if (lognu == null || !(lognu === lognu)) return 0;
-  const span = lognuMax - lognuMin;
-  if (!(span > 1e-12)) return 128;
-  const g = Math.max(0, Math.min(1, (lognu - lognuMin) / span));
-  return 1 + ((g * 254 + 0.5) | 0);
 }
 
 function probePixel(aim, px, py, width, height, maxIters) {
@@ -189,7 +180,6 @@ export function estimateStretchAndPredict(aim, points, opts = {}) {
     lognuMax,
     exterior,
     maxIters,
-    usedGrid: true,
     digits,
     gridW,
     gridH,

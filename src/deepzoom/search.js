@@ -2,11 +2,10 @@
  * Reference-point search and auto iteration budget for deep-zoom Mandelbrot.
  *
  * searchOriginFromPrevImage: 10×10 probes into prior G-buffer (interior then max-lognu).
- * searchOrigin: legacy CPU Mandelbrot probe grid (optional).
  * autoIterations: Distance Estimation Hybrid (scale floor + DE probes + local double).
  */
 import {
-  BD0, add, sub, mul, bd, rounding, digitsForScale, cmp, toNumber, C,
+  BD0, add, sub, mul, bd, rounding, digitsForScale, cmp, toNumber,
 } from './bd.js';
 import { itersForScale } from './reference.js';
 
@@ -29,7 +28,7 @@ const DE_NEIGHBORS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
  *   useFloat: boolean,
  * }}
  */
-export function probeDEGrid(aim, maxIters, opts = {}) {
+function probeDEGrid(aim, maxIters, opts = {}) {
   const n = opts.grid != null ? opts.grid : 8;
   const phi = aim.phi || 0;
   const cos = Math.cos(phi);
@@ -88,16 +87,6 @@ export function probeDEGrid(aim, maxIters, opts = {}) {
   return {
     size, escaped, iters, dist, nMin, nMax, nMaxExceptCenter, pixelSpacing, useFloat,
   };
-}
-
-/**
- * Sample a probe grid; return min/max iteration counts (and max excluding center).
- * @param {{ x, y, hx, hy, phi?: number }} aim
- * @param {number} maxIters
- */
-export function probeIterStats(aim, maxIters, opts = {}) {
-  const g = probeDEGrid(aim, maxIters, opts);
-  return { nMin: g.nMin, nMax: g.nMax, nMaxExceptCenter: g.nMaxExceptCenter };
 }
 
 /**
@@ -377,119 +366,6 @@ export function searchOriginFromPrevImage(prevAim, prevBuf, newAim, opts = {}) {
 }
 
 /**
- * Legacy CPU Mandelbrot probe-grid search (BigDecimal at deep zoom).
- *
- * @param {{ x, y, hx, hy, phi?: number }} aim
- * @param {number} maxIters  probe iteration budget
- * @returns {{ x: any, y: any, method: string, peakIters: number, probes: {x:any,y:any}[] }}
- */
-export function searchOrigin(aim, maxIters, opts = {}) {
-  const repeats = opts.repeats != null ? opts.repeats : 6;
-  // 10×10 probe samples per pass (not cells).
-  const probes = opts.probes != null
-    ? opts.probes
-    : (opts.grid != null ? opts.grid : 10);
-  const shrink = opts.shrink != null ? opts.shrink : 3;
-  const phi = aim.phi || 0;
-  const cos = Math.cos(phi);
-  const sin = Math.sin(phi);
-  const size = Math.max(2, probes | 0);
-  const denom = size - 1;
-
-  // Start at image center / full view
-  let win = {
-    x: bd(aim.x),
-    y: bd(aim.y),
-    hx: bd(aim.hx),
-    hy: bd(aim.hy),
-  };
-  let best = C(win.x, win.y);
-  let peakIters = 0;
-  let method = 'center';
-  /** @type {{x:any,y:any}[]} all probe sample locations (every pass) */
-  const allProbes = [];
-
-  for (let pass = 0; pass < repeats; pass++) {
-    const dig = digitsForScale(win.hx);
-    const r = rounding(dig);
-    const hxN = Math.abs(toNumber(win.hx));
-    // Float Mandelbrot probes are unreliable past ~1e-12.
-    const useFloat = Number.isFinite(hxN) && hxN > 1e-12;
-
-    const cx0 = toNumber(win.x);
-    const cy0 = toNumber(win.y);
-    const hx = toNumber(win.hx);
-    const hy = toNumber(win.hy);
-    const iters = new Int32Array(size * size);
-
-    // Sample probe grid (shader clip mapping)
-    let maxFound = 0;
-    let hi = 0;
-    let hj = 0;
-    for (let j = 0; j < size; j++) {
-      const fy = 1 - 2 * j / denom; // j=0 → +1 (top), matches shader
-      for (let i = 0; i < size; i++) {
-        const fx = 2 * i / denom - 1;
-        const sample = samplePoint(win, fx, fy, cos, sin, r, useFloat, cx0, cy0, hx, hy);
-        allProbes.push(
-          useFloat
-            ? { x: bd(sample.cx), y: bd(sample.cy) }
-            : { x: sample.Cx, y: sample.Cy },
-        );
-        const it = useFloat
-          ? probeItersF(sample.cx, sample.cy, maxIters)
-          : probeItersBD(sample.Cx, sample.Cy, maxIters, r);
-        iters[j * size + i] = it;
-        if (it > maxFound) {
-          maxFound = it;
-          hi = i;
-          hj = j;
-        }
-      }
-    }
-    peakIters = maxFound;
-    if (maxFound <= 0) break;
-
-    // Peak cells → find any 2×2 of mask=1; next window = center of that square.
-    const threshold = maxFound;
-    const mask = new Uint8Array(size * size);
-    for (let t = 0; t < mask.length; t++) {
-      mask[t] = iters[t] >= threshold ? 1 : 0;
-    }
-
-    const sq = findMaskSquare(mask, size, hi, hj);
-    // Square corners (i,j)..(i+1,j+1) → center at (i+0.5, j+0.5)
-    const ci = sq ? sq.i + 0.5 : hi;
-    const cj = sq ? sq.j + 0.5 : hj;
-    best = viewToComplex(
-      win,
-      2 * ci / denom - 1,
-      1 - 2 * cj / denom,
-      cos,
-      sin,
-      r,
-    );
-    method = maxFound >= maxIters ? 'interior-blob' : 'peak-blob';
-
-    // Go down: shrink search window around that center and repeat.
-    win = {
-      x: best.x,
-      y: best.y,
-      hx: mul(win.hx, bd(1 / shrink), r),
-      hy: mul(win.hy, bd(1 / shrink), r),
-    };
-  }
-
-  return {
-    x: best.x,
-    y: best.y,
-    method,
-    peakIters,
-    probes: allProbes,
-  };
-}
-
-/**
  * Find a 2×2 block where all four cells have mask=1.
  * Prefers a square that includes (preferI, preferJ); else first found.
  * Returns top-left corner {i,j}, or null.
@@ -542,14 +418,6 @@ function samplePoint(win, fx, fy, cos, sin, r, useFloat, cx0, cy0, hx, hy) {
   }
   const p = viewToComplex(win, fx, fy, cos, sin, r);
   return { cx: 0, cy: 0, Cx: p.x, Cy: p.y };
-}
-
-function probeItersF(cx, cy, maxIters) {
-  return probeDE_F(cx, cy, maxIters).n;
-}
-
-function probeItersBD(Cx, Cy, maxIters, r) {
-  return probeDE_BD(Cx, Cy, maxIters, r).n;
 }
 
 /**

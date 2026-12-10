@@ -5,14 +5,12 @@
  *   Z_0 = 0,  Z_{m+1} = Z_m^2 + C
  *
  * GPU packing is double-single vec4 per sample: (x_hi, y_hi, x_lo, y_lo).
- * Optional Dx/Dy (dZ/dC) only when opts.derivatives === true.
  *
- * Default path uses binary fixed-point BigInt (≈ digits·log2(10) bits, half-even)
+ * Uses binary fixed-point BigInt (≈ digits·log2(10) bits, half-even)
  * — much faster for long orbits (L3/L4) without changing iteration count or BLA ε.
  */
 import {
-  BD0, BD1, BD2, C, add, sub, mul,
-  rounding, toNumber, digitsForScale, bd,
+  BD1, C, toNumber, digitsForScale, bd,
 } from './bd.js';
 
 const LOG2_10 = Math.log2(10); // ≈ 3.321928
@@ -148,17 +146,12 @@ function binToNumber(k, bits, fastDrop, fastScale, fastMin) {
  * @param {import('./bd.js').BigDecimal|string|number} Cx
  * @param {import('./bd.js').BigDecimal|string|number} Cy
  * @param {number} maxIters
- * @param {{ escapeR2?: number, digits?: number, scale?: any, derivatives?: boolean }} [opts]
+ * @param {{ escapeR2?: number, digits?: number, scale?: any }} [opts]
  */
 export function computeReference(Cx, Cy, maxIters, opts = {}) {
   const escapeR2 = opts.escapeR2 ?? 65536; // |Z| > 256
   const digits = opts.digits ?? digitsForScale(opts.scale ?? BD1);
-  const wantDeriv = opts.derivatives === true;
-
-  if (!wantDeriv) {
-    return computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2);
-  }
-  return computeReferenceBD(Cx, Cy, maxIters, digits, escapeR2, true);
+  return computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2);
 }
 
 /** Fast binary fixed-point BigInt orbit (no derivatives). */
@@ -207,72 +200,8 @@ function computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2) {
   return {
     Zx: Zxa.subarray(0, M),
     Zy: Zya.subarray(0, M),
-    Dx: null,
-    Dy: null,
     M,
     C: C(bd(Cx), bd(Cy)),
-    digits,
-  };
-}
-
-/** BigDecimal orbit (derivatives or fallback). */
-function computeReferenceBD(Cx, Cy, maxIters, digits, escapeR2, wantDeriv) {
-  const r = rounding(digits);
-  const Cref = C(bd(Cx), bd(Cy));
-  const Cx0 = Cref.x;
-  const Cy0 = Cref.y;
-  let Zx = Cx0;
-  let Zy = Cy0;
-  let dx = wantDeriv ? BD1 : null;
-  let dy = wantDeriv ? BD0 : null;
-
-  const Zxa = new Float64Array(maxIters);
-  const Zya = new Float64Array(maxIters);
-  const Dxa = wantDeriv ? new Float64Array(maxIters) : null;
-  const Dya = wantDeriv ? new Float64Array(maxIters) : null;
-
-  let M = maxIters;
-  let nMax = maxIters;
-  const POST_BAILOUT = 10;
-
-  for (let i = 0; i < nMax; i++) {
-    const zx = toNumber(Zx);
-    const zy = toNumber(Zy);
-    Zxa[i] = zx;
-    Zya[i] = zy;
-    if (wantDeriv) {
-      Dxa[i] = toNumber(dx);
-      Dya[i] = toNumber(dy);
-    }
-    M = i + 1;
-
-    if (nMax === maxIters && zx * zx + zy * zy >= escapeR2) {
-      nMax = Math.min(maxIters, i + 1 + POST_BAILOUT);
-    }
-    if (i + 1 >= nMax) break;
-
-    if (wantDeriv) {
-      const ndx = add(mul(BD2, sub(mul(Zx, dx, r), mul(Zy, dy, r), r), r), BD1, r);
-      const ndy = mul(BD2, add(mul(Zx, dy, r), mul(Zy, dx, r), r), r);
-      dx = ndx;
-      dy = ndy;
-    }
-
-    const xx = Zx.multiply(Zx, r);
-    const yy = Zy.multiply(Zy, r);
-    const xy = Zx.multiply(Zy, r);
-    const twoxy = xy.add(xy, r);
-    Zx = xx.subtract(yy, r).add(Cx0, r);
-    Zy = twoxy.add(Cy0, r);
-  }
-
-  return {
-    Zx: Zxa.subarray(0, M),
-    Zy: Zya.subarray(0, M),
-    Dx: wantDeriv ? Dxa.subarray(0, M) : null,
-    Dy: wantDeriv ? Dya.subarray(0, M) : null,
-    M,
-    C: Cref,
     digits,
   };
 }
@@ -297,9 +226,6 @@ export function packOrbitArray(ref) {
   }
   return out;
 }
-
-/** @deprecated alias — prefer packOrbitArray */
-export const packOrbitTexture = packOrbitArray;
 
 /**
  * Reference-orbit / max-iter budget from view scale:

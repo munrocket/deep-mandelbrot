@@ -22,12 +22,12 @@ function normalizeMode(v) {
 }
 
 /** x/y at the active significant-digit budget. */
-function formatXY(v, digits) {
+export function formatXY(v, digits) {
   return add(bd(v), BD0, rounding(digits)).toString();
 }
 
 /** scale / phi: at most 3 digits after the decimal (incl. scientific mantissa). */
-function formatScalePhi(v) {
+export function formatScalePhi(v) {
   const raw = v != null && v.toString ? v.toString() : String(v);
   const n = Number(raw);
   // Number underflows to 0 below ~1e-324 — keep BD scientific form instead of "0".

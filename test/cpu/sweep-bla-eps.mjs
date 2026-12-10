@@ -35,6 +35,7 @@ import {
   stretchGray,
   sampleGridPoints,
 } from './oracle.mjs';
+import { arg, onlyIds } from '../args.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
@@ -47,14 +48,6 @@ const BAND_R = 1e-2; // GPU bla_band_ok → R ≈ 0.01
 const ESCAPE_R2 = 65536;
 const MAX_BLA_STEPS = 1024;
 
-function arg(name, fallback = null) {
-  const pref = `--${name}=`;
-  const hit = process.argv.find((a) => a.startsWith(pref));
-  if (hit) return hit.slice(pref.length);
-  if (process.argv.includes(`--${name}`)) return true;
-  return fallback;
-}
-
 function parseNumList(raw, fallback) {
   if (raw == null || raw === '') return fallback;
   return String(raw)
@@ -65,9 +58,7 @@ function parseNumList(raw, fallback) {
     .filter((n) => Number.isFinite(n) && n > 0);
 }
 
-const ONLY = arg('only', '')
-  ? String(arg('only')).split(',').map((s) => s.trim()).filter(Boolean)
-  : null;
+const ONLY = onlyIds(arg('only', ''));
 const EPS_LIST = parseNumList(arg('eps', null), DEFAULT_EPS);
 const GRID = Math.max(2, Number(arg('grid', 4)) || 4);
 const MAX_ITERS_ARG = arg('max-iters', null);
@@ -260,7 +251,6 @@ function sweepFixture(fixture) {
     digits,
     scale: bd(hx),
     escapeR2: ESCAPE_R2,
-    derivatives: false,
   });
   const refMs = performance.now() - t0;
   console.log(`  ref: M=${ref.M}  ${refMs.toFixed(0)}ms`);

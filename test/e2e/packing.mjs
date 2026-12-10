@@ -10,6 +10,15 @@ import zlib from 'zlib';
 export const EXPORT_W = 160;
 export const EXPORT_H = 120;
 
+/** Stretch one exterior lognu into 1..255 gray (interior stays 0). */
+export function stretchGray(lognu, lognuMin, lognuMax) {
+  if (lognu == null || !(lognu === lognu)) return 0;
+  const span = lognuMax - lognuMin;
+  if (!(span > 1e-12)) return 128;
+  const g = Math.max(0, Math.min(1, (lognu - lognuMin) / span));
+  return 1 + ((g * 254 + 0.5) | 0);
+}
+
 /**
  * @param {Float32Array|ArrayLike<number>} rgba  packed (lognu,Nx,Ny,mask) per pixel
  * @returns {{ gray: Uint8Array, lognuMin: number, lognuMax: number, exterior: number }}
@@ -47,13 +56,7 @@ export function gbufferLognuToGray8(rgba, width, height) {
       out[i] = 0;
       continue;
     }
-    if (span <= 1e-12) {
-      out[i] = 128;
-      continue;
-    }
-    const g = (lognu - lognuMin) / span;
-    // Map to 1..255 so exterior is never confused with interior 0.
-    out[i] = 1 + ((g * 254 + 0.5) | 0);
+    out[i] = stretchGray(lognu, lognuMin, lognuMax);
   }
 
   return { gray: out, lognuMin, lognuMax, exterior };

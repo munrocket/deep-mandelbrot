@@ -20,17 +20,10 @@ import { fileURLToPath } from 'url';
 import { chromium } from 'playwright';
 import { gbufferLognuToGray8, gray8ToPngBuffer, grayStats } from './packing.mjs';
 import { startSafariDriver, openSafariSession } from './safariDriver.mjs';
+import { arg } from '../args.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
-
-function arg(name, fallback = null) {
-  const pref = `--${name}=`;
-  const hit = process.argv.find((a) => a.startsWith(pref));
-  if (hit) return hit.slice(pref.length);
-  if (process.argv.includes(`--${name}`)) return true;
-  return fallback;
-}
 
 /** Format scale like the app URL serializer (3 significant fraction digits). */
 function formatScale(v) {

@@ -2,32 +2,20 @@
  * Deep zoom Mandelbrot: BigDecimal reference → WebGPU storage buffer,
  * perturbation + BLA (GPU). Series approximation is intentionally omitted.
  */
-export { BigDecimal, bd, rounding, digitsForScale, toNumber, C, add, sub, mul, div } from './bd.js';
-export { computeReference, packOrbitArray, packOrbitTexture, itersForScale } from './reference.js';
-export { buildBLA, lookupBLA, packBLABuffer } from './bla.js';
-export { perturbPixel, renderPerturb } from './perturbation.js';
-export {
-  searchOrigin,
-  searchOriginFromPrevImage,
-  autoIterations,
-  probeIterStats,
-  probeDEGrid,
-} from './search.js';
+export { bd, rounding, digitsForScale, toNumber, add, sub, mul, div } from './bd.js';
+export { searchOriginFromPrevImage, autoIterations } from './search.js';
 export {
   originFromScoutPixel,
   shouldUpgradeOrigin,
   pendingWinnerStillDeep,
-  originInView,
 } from './scout.js';
-export { serializeAim, parseAim, readAimFromLocation, writeAimToLocation } from './urlAim.js';
 
 import { bd, sub, div, rounding, digitsForScale, toNumber } from './bd.js';
-import { searchOrigin } from './search.js';
-import { computeReference, packOrbitTexture, itersForScale } from './reference.js';
+import { computeReference, packOrbitArray, itersForScale } from './reference.js';
 import { buildBLA, packBLABuffer } from './bla.js';
 
 /** Cache key for reusable reference orbit + BLA (view offsets recomputed separately). */
-export function preparedCacheKey(origin, maxIters, digits) {
+function preparedCacheKey(origin, maxIters, digits) {
   // Use BD strings — bare toNumber(origin) collapses distinct ultra-deep centers.
   return `${bd(origin.x).toString()}|${bd(origin.y).toString()}|${maxIters | 0}|${digits | 0}`;
 }
@@ -92,25 +80,10 @@ function viewCAbs(view) {
 export function prepareView(aim, maxIters, opts = {}) {
   const scale = bd(aim.hx);
   const digits = opts.digits != null ? opts.digits : digitsForScale(scale);
-  const search = opts.search || {};
-  const searchIters = search.maxIters != null
-    ? search.maxIters
-    : Math.min(maxIters, Math.max(256, (maxIters / 4) | 0));
 
-  // Main ref = view center. Probe search only if explicitly requested.
   let origin;
-  let searchInfo = { method: 'center', peakIters: 0 };
   if (opts.origin) {
     origin = { x: bd(opts.origin.x), y: bd(opts.origin.y) };
-  } else if (opts.searchOrigin === true) {
-    const found = searchOrigin(aim, searchIters, {
-      digits,
-      repeats: search.repeats != null ? search.repeats : 8,
-      grid: search.grid != null ? search.grid : 15,
-      shrink: search.shrink != null ? search.shrink : 3,
-    });
-    origin = { x: found.x, y: found.y };
-    searchInfo = { method: found.method, peakIters: found.peakIters };
   } else {
     origin = { x: bd(aim.x), y: bd(aim.y) };
   }
@@ -136,7 +109,6 @@ export function prepareView(aim, maxIters, opts = {}) {
         view: viewEarly,
         digits,
         maxIters,
-        search: searchInfo,
         cacheHit: true,
         refMs: 0,
         blaMs: 0,
@@ -150,7 +122,6 @@ export function prepareView(aim, maxIters, opts = {}) {
         view: viewEarly,
         digits,
         maxIters,
-        search: searchInfo,
         cacheHit: true,
         refMs: 0,
         blaMs: 0,
@@ -174,8 +145,6 @@ export function prepareView(aim, maxIters, opts = {}) {
       digits,
       scale,
       escapeR2: opts.escapeR2,
-      // GPU recomputes dZ/dc; skip BD derivatives unless explicitly requested.
-      derivatives: opts.derivatives === true,
     });
     refMs = performance.now() - t0;
   }
@@ -186,7 +155,7 @@ export function prepareView(aim, maxIters, opts = {}) {
   const blaEps = opts.blaEps != null ? opts.blaEps : blaEpsForScale(view.hx);
 
   // BLA is opt-in (PT default). ε / minLevel follow Fraktaler-3 (2^-24, level 0).
-  // Build BLA before packing the orbit texture so Z[] stays cache-hot.
+  // Build BLA before packing the orbit so Z[] stays cache-hot.
   const useBla = opts.useBla === true && maxIters >= 4096;
   const blaMinLevel = opts.blaMinLevel != null
     ? opts.blaMinLevel
@@ -202,7 +171,7 @@ export function prepareView(aim, maxIters, opts = {}) {
   const t2 = performance.now();
 
   if (!cacheHitRef) {
-    orbit = packOrbitTexture(ref);
+    orbit = packOrbitArray(ref);
   }
 
   const entry = {
@@ -216,7 +185,6 @@ export function prepareView(aim, maxIters, opts = {}) {
     view,
     digits,
     maxIters,
-    search: searchInfo,
     cacheHit: false,
     refMs,
     blaMs: t2 - t1,
@@ -229,5 +197,3 @@ export function prepareView(aim, maxIters, opts = {}) {
 
   return entry;
 }
-
-export { itersForScale as suggestIters };

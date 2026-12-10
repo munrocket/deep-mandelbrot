@@ -89,29 +89,3 @@ export function perturbPixel(ref, c, opts = {}) {
   const Zmy = m < M ? Zy[m] : 0;
   return { n, zx: Zmx + zx, zy: Zmy + zy, escaped: false, blaSteps };
 }
-
-/**
- * Render a float32 iteration-count buffer with perturbation (+BLA).
- * View is centered at (centerX, centerY) with half-widths hx, hy,
- * both expressed as deltas relative to the reference point (already subtracted).
- */
-export function renderPerturb(ref, width, height, view, opts = {}) {
-  const { offsetX, offsetY, hx, hy } = view;
-  const out = opts.out ?? new Float32Array(width * height);
-  const bla = opts.bla ?? null;
-  const maxIters = opts.maxIters ?? Math.min(ref.M, opts.iterations ?? ref.M);
-
-  for (let j = 0; j < height; j++) {
-    const v = ((j + 0.5) / height) * 2 - 1; // -1..1
-    for (let i = 0; i < width; i++) {
-      const u = ((i + 0.5) / width) * 2 - 1;
-      const c = {
-        x: offsetX + u * hx,
-        y: offsetY + v * hy,
-      };
-      const r = perturbPixel(ref, c, { ...opts, maxIters, bla });
-      out[j * width + i] = r.escaped ? r.n : maxIters;
-    }
-  }
-  return out;
-}
