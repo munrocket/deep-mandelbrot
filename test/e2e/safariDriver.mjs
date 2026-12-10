@@ -1,0 +1,178 @@
+/**
+ * Minimal W3C WebDriver client for system Safari via `safaridriver`.
+ * Playwright cannot drive real Safari; WebKit builds often lack WebGPU.
+ *
+ * Once per machine:
+ *   safaridriver --enable
+ *   Safari → Develop → Allow Remote Automation
+ */
+import { spawn } from 'child_process';
+import net from 'net';
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function waitForPort(port, timeoutMs = 15000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    const ok = await new Promise((resolve) => {
+      const s = net.connect({ host: '127.0.0.1', port }, () => {
+        s.end();
+        resolve(true);
+      });
+      s.on('error', () => resolve(false));
+    });
+    if (ok) return;
+    await sleep(100);
+  }
+  throw new Error(`safaridriver did not listen on ${port} within ${timeoutMs}ms`);
+}
+
+async function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.unref();
+    s.on('error', reject);
+    s.listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function wd(base, method, path, body) {
+  const res = await fetch(`${base}${path}`, {
+    method,
+    headers: body != null ? { 'content-type': 'application/json' } : undefined,
+    body: body != null ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.value?.error) {
+    const err = data.value || data;
+    const msg = err.message || err.error || res.statusText || `HTTP ${res.status}`;
+    throw new Error(`WebDriver ${method} ${path}: ${msg}`);
+  }
+  return data.value;
+}
+
+export async function startSafariDriver() {
+  const port = await freePort();
+  const child = spawn('safaridriver', ['--port', String(port)], {
+    stdio: 'ignore',
+    detached: false,
+  });
+  let exited = null;
+  child.on('exit', (code, signal) => {
+    exited = { code, signal };
+  });
+  try {
+    await waitForPort(port);
+  } catch (err) {
+    child.kill('SIGTERM');
+    if (exited) {
+      throw new Error(
+        `safaridriver exited before ready (code=${exited.code}). ` +
+          'Run `safaridriver --enable` and enable Develop → Allow Remote Automation.',
+      );
+    }
+    throw err;
+  }
+  const base = `http://127.0.0.1:${port}`;
+  return {
+    base,
+    async stop() {
+      if (!child.killed) child.kill('SIGTERM');
+      await sleep(50);
+    },
+  };
+}
+
+export async function openSafariSession(driver, opts = {}) {
+  const viewport = opts.viewport || { width: 960, height: 720 };
+  const session = await wd(driver.base, 'POST', '/session', {
+    capabilities: {
+      alwaysMatch: {
+        browserName: 'safari',
+        acceptInsecureCerts: true,
+      },
+    },
+  });
+  const id = session.sessionId || session;
+  const sid = typeof id === 'string' ? id : id.sessionId;
+  if (!sid) throw new Error('Safari WebDriver session missing sessionId');
+
+  const root = `/session/${sid}`;
+
+  // Best-effort window size (Safari may ignore in some versions).
+  try {
+    await wd(driver.base, 'POST', `${root}/window/rect`, {
+      width: viewport.width,
+      height: viewport.height,
+    });
+  } catch {
+    /* ignore */
+  }
+
+  return {
+    async goto(url, { timeout = 120000 } = {}) {
+      // WebDriver navigate has no timeout param; race a timer.
+      await Promise.race([
+        wd(driver.base, 'POST', `${root}/url`, { url }),
+        sleep(timeout).then(() => {
+          throw new Error(`Safari navigate timeout ${timeout}ms`);
+        }),
+      ]);
+    },
+
+    async evaluate(scriptBody) {
+      const script =
+        typeof scriptBody === 'function'
+          ? `return (${scriptBody.toString()})()`
+          : `return (function(){ ${scriptBody} })()`;
+      return wd(driver.base, 'POST', `${root}/execute/sync`, { script, args: [] });
+    },
+
+    /** Poll until footer timing + window.__gbufferCapture are ready. */
+    async waitForCapture(timeoutMs) {
+      const t0 = Date.now();
+      while (Date.now() - t0 < timeoutMs) {
+        const ready = await this.evaluate(() => {
+          const hud = document.querySelector('footer.statusbar .hud');
+          const hudReady = hud && /^\d+ms\s*\+\s*\d+ms$/.test(hud.textContent.trim());
+          const cap = window.__gbufferCapture;
+          return !!(hudReady && cap && cap.rgba && cap.width > 0 && cap.height > 0);
+        });
+        if (ready) return;
+        await sleep(200);
+      }
+      throw new Error(`Safari waitForCapture: Timeout ${timeoutMs}ms exceeded.`);
+    },
+
+    async readCapture() {
+      return this.evaluate(() => {
+        const c = window.__gbufferCapture;
+        if (!(c && c.rgba && c.width > 0 && c.height > 0)) {
+          throw new Error('footer timing ready but window.__gbufferCapture missing');
+        }
+        return {
+          rgba: Array.from(c.rgba),
+          width: c.width,
+          height: c.height,
+          maxIters: c.maxIters,
+          mode: c.mode,
+          cpuMs: c.cpuMs,
+          gpuMs: c.gpuMs,
+        };
+      });
+    },
+
+    async close() {
+      try {
+        await wd(driver.base, 'DELETE', root);
+      } catch {
+        /* ignore */
+      }
+    },
+  };
+}

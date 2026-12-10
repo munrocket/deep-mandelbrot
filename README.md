@@ -30,10 +30,12 @@ That is the same family of techniques used by modern deep-zoom fractal software,
 ```bash
 npm run dev      # local HTTPS + live reload
 npm run build    # rollup → public/build
+npm run start     # HTTPS static server (https://localhost:8443)
 npm run deploy   # build + gh-pages
+npm test         # BLA↔PT + CPU BD gates (see test/README.md)
 ```
 
-Needs a browser with [WebGPU](https://developer.mozilla.org/en-US/docs/Web/API/WebGPU_API) support.
+Needs a browser with [WebGPU](https://developer.mozilla.org/en-US/docs/Web/API/WebGPU_API) support. Fixture capture and golden checks: [`test/README.md`](test/README.md).
 
 ## Roadmap
 

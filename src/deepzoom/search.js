@@ -1,7 +1,7 @@
 /**
  * Reference-point search and auto iteration budget for deep-zoom Mandelbrot.
  *
- * searchOriginFromPrevImage: 10×10 probes into prior G-buffer (interior then max-t).
+ * searchOriginFromPrevImage: 10×10 probes into prior G-buffer (interior then max-lognu).
  * searchOrigin: legacy CPU Mandelbrot probe grid (optional).
  * autoIterations: Distance Estimation Hybrid (scale floor + DE probes + local double).
  */
@@ -225,7 +225,7 @@ function escapedPeak(grid) {
 
 /**
  * Probe previous G-buffer for a reference origin (no Mandelbrot / no BD iters).
- * 10×10 grid → prefer 2×2 interior (A<0.5), else max-t exterior → shrink ×3, repeat.
+ * 10×10 grid → prefer 2×2 interior (A<0.5), else max-lognu exterior → shrink ×3, repeat.
  *
  * @param {{ x, y, hx, hy, phi?: number }} prevAim
  * @param {{ width: number, height: number, data: Float32Array }} prevBuf
@@ -276,7 +276,7 @@ export function searchOriginFromPrevImage(prevAim, prevBuf, newAim, opts = {}) {
     const j = Math.round(py);
     if (i < 0 || j < 0 || i >= width || j >= height) return null;
     const base = (j * width + i) * 4;
-    return { t: data[base], interior: data[base + 3] < 0.5 };
+    return { lognu: data[base], interior: data[base + 3] < 0.5 };
   };
 
   const offsetToPrevPixel = (dx, dy) => {
@@ -304,13 +304,13 @@ export function searchOriginFromPrevImage(prevAim, prevBuf, newAim, opts = {}) {
 
   for (let pass = 0; pass < repeats; pass++) {
     const interior = new Uint8Array(size * size);
-    const tVals = new Float32Array(size * size);
-    tVals.fill(-Infinity);
+    const lognuVals = new Float32Array(size * size);
+    lognuVals.fill(-Infinity);
     const mid = (size / 2) | 0;
     let prefI = mid;
     let prefJ = mid;
     let anyInterior = false;
-    let maxT = -Infinity;
+    let maxLognu = -Infinity;
     let peakI = mid;
     let peakJ = mid;
 
@@ -334,10 +334,10 @@ export function searchOriginFromPrevImage(prevAim, prevBuf, newAim, opts = {}) {
           prefJ = j;
           continue;
         }
-        const t = Number.isFinite(s.t) ? s.t : -Infinity;
-        tVals[idx] = t;
-        if (t > maxT) {
-          maxT = t;
+        const lognu = Number.isFinite(s.lognu) ? s.lognu : -Infinity;
+        lognuVals[idx] = lognu;
+        if (lognu > maxLognu) {
+          maxLognu = lognu;
           peakI = i;
           peakJ = j;
         }
@@ -349,9 +349,9 @@ export function searchOriginFromPrevImage(prevAim, prevBuf, newAim, opts = {}) {
     let cj;
     if (inSq) {
       ({ ci, cj } = pickCenter(inSq, prefI, prefJ));
-    } else if (Number.isFinite(maxT)) {
+    } else if (Number.isFinite(maxLognu)) {
       const peak = new Uint8Array(size * size);
-      for (let k = 0; k < peak.length; k++) peak[k] = tVals[k] >= maxT ? 1 : 0;
+      for (let k = 0; k < peak.length; k++) peak[k] = lognuVals[k] >= maxLognu ? 1 : 0;
       ({ ci, cj } = pickCenter(findMaskSquare(peak, size, peakI, peakJ), peakI, peakJ));
     } else if (anyInterior) {
       ci = prefI;

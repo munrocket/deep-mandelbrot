@@ -15,34 +15,57 @@ export {
 } from './search.js';
 export { serializeAim, parseAim, readAimFromLocation, writeAimToLocation } from './urlAim.js';
 
-import { bd, sub, rounding, digitsForScale, toNumber } from './bd.js';
+import { bd, sub, div, rounding, digitsForScale, toNumber } from './bd.js';
 import { searchOrigin } from './search.js';
 import { computeReference, packOrbitTexture, itersForScale } from './reference.js';
 import { buildBLA, packBLABuffer } from './bla.js';
 
 /** Cache key for reusable reference orbit + BLA (view offsets recomputed separately). */
 export function preparedCacheKey(origin, maxIters, digits) {
-  return `${toNumber(bd(origin.x))}|${toNumber(bd(origin.y))}|${maxIters | 0}|${digits | 0}`;
+  // Use BD strings — bare toNumber(origin) collapses distinct ultra-deep centers.
+  return `${bd(origin.x).toString()}|${bd(origin.y).toString()}|${maxIters | 0}|${digits | 0}`;
 }
 
 /**
- * BLA validity ε. Shallow/medium zooms use 1e-6 (fast). Past the f32 scale
- * cliff, tighter 2^-24 radii keep minibrot edges from going jagged.
+ * BLA validity ε ladder:
+ *   shallow:            1e-6
+ *   mid (hx < ~1e-20):  2^-24
+ *   EXT (hx < 1.18e-38): 2^-32
  */
 export function blaEpsForScale(hx) {
   const s = Math.abs(typeof hx === 'number' ? hx : Number(hx));
-  // Deeper than f32 normals: ultra-tight ε; mid-deep: 2^-24; else fast 1e-6.
-  if (s > 0 && s < 1.18e-38) return Math.pow(2, -32);
+  if (!(s > 0) || !Number.isFinite(s)) return 1e-6;
+  if (s < 1.18e-38) return Math.pow(2, -32);
+  if (s < 1e-20) return Math.pow(2, -24);
   return 1e-6;
+}
+
+/** BLA minLevel: 2 (≥4-step) → 3 (≥8) mid → 4 (≥16) EXT. */
+export function blaMinLevelForScale(hx) {
+  const s = Math.abs(typeof hx === 'number' ? hx : Number(hx));
+  if (!(s > 0) || !Number.isFinite(s)) return 2;
+  if (s < 1.18e-38) return 4;
+  if (s < 1e-20) return 3;
+  return 2;
 }
 
 function viewFromAim(aim, origin, digits) {
   const r = rounding(digits);
+  const hxBd = bd(aim.hx);
+  const hyBd = bd(aim.hy);
+  const dx = sub(bd(aim.x), origin.x, r);
+  const dy = sub(bd(aim.y), origin.y, r);
+  // Prefer offsets in units of hx/hy (O(1)), then scale — keeps f64 when
+  // absolute coords ≫ view size (ultra-deep pans).
+  const oxUnits = toNumber(div(dx, hxBd, r));
+  const oyUnits = toNumber(div(dy, hyBd, r));
+  const hx = toNumber(hxBd);
+  const hy = toNumber(hyBd);
   return {
-    offsetX: toNumber(sub(bd(aim.x), origin.x, r)),
-    offsetY: toNumber(sub(bd(aim.y), origin.y, r)),
-    hx: toNumber(bd(aim.hx)),
-    hy: toNumber(bd(aim.hy)),
+    offsetX: oxUnits * hx,
+    offsetY: oyUnits * hy,
+    hx,
+    hy,
   };
 }
 
@@ -157,15 +180,17 @@ export function prepareView(aim, maxIters, opts = {}) {
   const cAbs = opts.blaCAbs != null ? opts.blaCAbs : viewCAbs(view);
   const blaEps = opts.blaEps != null ? opts.blaEps : blaEpsForScale(view.hx);
 
-  // BLA is opt-in (PT default). minLevel=2 (≥4-step) normally; past f32 scale
-  // use minLevel=4 (≥16-step) so short noisy skips do not jagged minibrot edges.
+  // BLA is opt-in (PT default). minLevel climbs 2→3→4 with depth so short
+  // noisy skips do not jagged minibrot edges while speed survives shallow zooms.
   const useBla = opts.useBla === true && maxIters >= 4096;
-  const deepExt = view.hx > 0 && view.hx < 1.18e-38;
+  const blaMinLevel = opts.blaMinLevel != null
+    ? opts.blaMinLevel
+    : blaMinLevelForScale(view.hx);
   const bla = useBla
     ? buildBLA(ref, {
         eps: blaEps,
         cAbs,
-        minLevel: opts.blaMinLevel != null ? opts.blaMinLevel : (deepExt ? 4 : 2),
+        minLevel: blaMinLevel,
       })
     : null;
   const blaBuffer = bla ? packBLABuffer(bla) : null;

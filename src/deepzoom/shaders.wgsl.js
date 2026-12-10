@@ -9,8 +9,8 @@
  *   COMPUTE_SHADER      — f32 scales (zoom ≥ ~1.18e-38)
  *   COMPUTE_SHADER_EXT  — f32e mantissa+exp (deeper zoom)
  *
- * Compute writes rgba32float G-buffer: (t, N.x, N.y, mask).
- * Present samples that buffer and colors with t+time (+ HDRI in lolipop).
+ * Compute writes rgba32float G-buffer: (lognu, N.x, N.y, mask).
+ * Present samples that buffer and colors with lognu+time (+ HDRI in lolipop).
  */
 
 /** FLT_MIN — below this, σ cannot be a normal f32; use COMPUTE_SHADER_EXT. */
@@ -143,6 +143,11 @@ fn to_f32(a: f32) -> f32 { return a; }
 fn smax(a: f32, b: f32) -> f32 { return max(a, b); }
 fn sgt(a: f32, thr: f32) -> bool { return a > thr; }
 fn soft_lt_r(prod: f32, R: f32) -> bool { return prod < R; }
+fn soft_lt_s(a: f32, b: f32) -> bool { return a < b; }
+fn mag2_e(x: f32, y: f32) -> f32 { return x * x + y * y; }
+fn sqrt_e(a: f32) -> f32 { return sqrt(max(a, 0.0)); }
+fn soft_underflow(s: f32) -> bool { return s == 0.0; }
+fn s_is_zero(a: f32) -> bool { return a == 0.0; }
 
 fn load_sigma() -> f32 {
   return max(u.pixel_scale, 1e-45);
@@ -267,6 +272,33 @@ fn load_sigma() -> f32e {
   return fnorm(f32e(u.pixel_scale, u.pixel_scale_exp));
 }
 
+fn mag2_e(x: f32e, y: f32e) -> f32e {
+  return add(mul(x, x), mul(y, y));
+}
+
+/** sqrt(m·2^e) with e made even so the mantissa sqrt stays finite. */
+fn sqrt_e(a: f32e) -> f32e {
+  if (a.m == 0.0) {
+    return f32e(0.0, 0);
+  }
+  var e = a.e;
+  var m = a.m;
+  if ((e & 1) != 0) {
+    m = m * 0.5;
+    e = e + 1;
+  }
+  return fnorm(f32e(sqrt(m), e / 2));
+}
+
+/** True when s is below f32 subnormal range (e < -149). */
+fn soft_underflow(s: f32e) -> bool {
+  return s.m != 0.0 && s.e < -149;
+}
+
+fn s_is_zero(a: f32e) -> bool {
+  return a.m == 0.0;
+}
+
 // prod < R with full f32e range (σ below f32 true-min still compares).
 fn soft_lt_r(prod: f32e, R: f32) -> bool {
   if (!(R > 0.0)) {
@@ -280,6 +312,20 @@ fn soft_lt_r(prod: f32e, R: f32) -> bool {
     return prod.e < t.e;
   }
   return prod.m < t.m;
+}
+
+/** SCALAR a < SCALAR b (full f32e range). */
+fn soft_lt_s(a: f32e, b: f32e) -> bool {
+  if (a.m == 0.0) {
+    return b.m != 0.0;
+  }
+  if (b.m == 0.0) {
+    return false;
+  }
+  if (a.e != b.e) {
+    return a.e < b.e;
+  }
+  return a.m < b.m;
 }
 `;
 
@@ -342,39 +388,61 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     var Z = Zhi + Zlo;
     let W = vec2f(uu, vv);
     let s_f = to_f32(s);
-    let Wabs = wl * s_f; // |W| = s|w| (0 if s is sub-f32)
+    let soft = soft_underflow(s);
+    // SCALAR |W| components (survive when to_f32(s) flushes).
+    let Wx: SCALAR = mul_f(s, uu);
+    let Wy: SCALAR = mul_f(s, vv);
+    let W2: SCALAR = mag2_e(Wx, Wy);
+    let Wabs_s: SCALAR = sqrt_e(W2);
+    let Wabs = to_f32(Wabs_s); // may be 0 when s is sub-f32
 
     // Prefer |Z+W|² when representable (needed for smooth iter). Only fall back
     // to |W| when s·w overflows — never a constant zz (that bands the palette).
     // Add lo then s·w so tiny corrections are not lost against Zhi.
-    let sw = vec2f(to_f32(mul_f(s, uu)), to_f32(mul_f(s, vv)));
-    let z_full = Zhi + (Zlo + sw);
+    let sw = vec2f(to_f32(Wx), to_f32(Wy));
+    var z_full = Zhi + (Zlo + sw);
+    // Soft Z+W in SCALAR (for rebase / tiny-|Z| step when f32 flushes).
+    let zx_s: SCALAR = add(add(from_f32(Zhi.x), from_f32(Zlo.x)), Wx);
+    let zy_s: SCALAR = add(add(from_f32(Zhi.y), from_f32(Zlo.y)), Wy);
+    let z2_soft: SCALAR = mag2_e(zx_s, zy_s);
     zz = dot(z_full, z_full);
+    // If f32 z_full collapsed but SCALAR |Z+W| is live, use a finite stand-in.
+    if (!(zz == zz) || (zz == 0.0 && !s_is_zero(z2_soft))) {
+      let zf = to_f32(z2_soft);
+      if (zf > 0.0) {
+        zz = zf;
+      }
+    }
     z_esc = z_full;
+
     if (wl > 1e30 || (Wabs > esc_r && (!(zz == zz) || zz > 1e30))) {
-      zz = Wabs * Wabs;
+      zz = max(Wabs * Wabs, u.square_radius * 4.0);
       z_esc = W;
       break;
     }
 
-    // KF glitch: |Z+W|² < 2 |W|²  ⟺  |Z|² + 2 s Re(Z·w) < s² |w|²
-    // When s_f² underflows, skip the z2 floor trap (it loops at low-|Z| samples).
+    // KF glitch: |Z+W|² < 2 |W|²  ⟺  |Z|² + 2 Re(Z·W) < |W|²
+    // Evaluate in SCALAR so sf2==0 (s subnormal) still rebases.
     var resume_at_z1 = false;
     let z2 = dot(Z, Z);
-    let cross = dot(Z, W);
-    let sf2 = s_f * s_f;
+    let reZW: SCALAR = add(mul_f(Wx, Z.x), mul_f(Wy, Z.y));
+    let lhs: SCALAR = add(from_f32(z2), mul_f(reZW, 2.0));
     var want_rebase = m + 1u >= u.orbit_len;
-    if (s_f > 0.0 && sf2 > 0.0) {
-      want_rebase = want_rebase || (z2 + 2.0 * s_f * cross < sf2 * wl * wl);
+    want_rebase = want_rebase || soft_lt_s(lhs, W2);
+    // Conservative Pauldelbrot: |Z+W|² < G |Z|² with G=1e-2 (tiny Z only).
+    if (z2 > 0.0 && z2 < 1.0e-8) {
+      want_rebase = want_rebase || soft_lt_s(z2_soft, from_f32(z2 * 1.0e-2));
     }
     if (want_rebase) {
-      let zl = length(z_full);
-      if (zl == 0.0 && wl > 0.0 && (s_f == 0.0 || sf2 == 0.0)) {
+      let zl_s: SCALAR = sqrt_e(z2_soft);
+      let zl = to_f32(zl_s);
+      // Black-diamond guard: soft |Z+W|==0 but w live and s subnormal → keep w.
+      if (s_is_zero(zl_s) && wl > 0.0 && (s_f == 0.0 || soft)) {
         Zhi = vec2f(0.0);
         Zlo = vec2f(0.0);
         Z = vec2f(0.0);
         resume_at_z1 = true;
-      } else if (zl == 0.0) {
+      } else if (s_is_zero(zl_s)) {
         s = sigma;
         uu = 0.0;
         vv = 0.0;
@@ -383,9 +451,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
         Z = vec2f(0.0);
         resume_at_z1 = true;
       } else {
-        s = smax(from_f32(zl), sigma);
-        uu = to_f32(div(from_f32(z_full.x), s));
-        vv = to_f32(div(from_f32(z_full.y), s));
+        // SCALAR divide for s/w — do not force Z=0 critical traps via f32-only zl.
+        s = smax(zl_s, sigma);
+        uu = to_f32(div(zx_s, s));
+        vv = to_f32(div(zy_s, s));
         Zhi = vec2f(0.0);
         Zlo = vec2f(0.0);
         Z = vec2f(0.0);
@@ -398,9 +467,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     }
 
     // BLA: W ← A W + B c  ⇒  w ← A w + B (σ/s) ĉ. Radius |W|=s|w| < R.
+    // Skip BLA while s is below f32 range — |s·w| always passes the radius
+    // test and wrongly accepts every skip (flat / glitched frames).
     let ratio: SCALAR = div(sigma, s);
     let ratio_f = to_f32(ratio);
-    if (!resume_at_z1 && m > 0u && bla_steps < BLA_MAX_STEPS && z2 > 1.0e-8) {
+    if (!soft && !resume_at_z1 && m > 0u && bla_steps < BLA_MAX_STEPS && z2 > 1.0e-8) {
       let Wcur = vec2f(uu, vv);
       if (bla_band_ok(s, length(Wcur))) {
         let b = lookup_bla(m, Wcur, s);
@@ -421,9 +492,56 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
       }
     }
 
-    // w ← 2 Z w + s w² + (σ/s) ĉ  (Z·w via double-single)
+    // Tiny-|Z| / post-rebase: one full soft PT step in SCALAR, then rescale.
+    // Gate carefully — z2 < 1e-6 regresses to solid frames.
+    let tiny_z = resume_at_z1 || z2 < 1.0e-16;
+    if (tiny_z) {
+      let cx: SCALAR = mul_f(sigma, pixel_delta.x);
+      let cy: SCALAR = mul_f(sigma, pixel_delta.y);
+      // After KF rebase, perturbation holds full Z+W and local Z is 0 → square zx_s.
+      // Otherwise W' = 2 Z W + W² + σ ĉ with live Z.
+      var Ux: SCALAR = Wx;
+      var Uy: SCALAR = Wy;
+      var Zw_x: SCALAR = sub(mul_f(Wx, Z.x), mul_f(Wy, Z.y));
+      var Zw_y: SCALAR = add(mul_f(Wx, Z.y), mul_f(Wy, Z.x));
+      if (resume_at_z1) {
+        Ux = zx_s;
+        Uy = zy_s;
+        // Black-diamond: zx_s≈0 but w live — keep s·w.
+        if (s_is_zero(zx_s) && s_is_zero(zy_s) && wl > 0.0) {
+          Ux = Wx;
+          Uy = Wy;
+        }
+        Zw_x = from_f32(0.0);
+        Zw_y = from_f32(0.0);
+      }
+      let U2x: SCALAR = sub(mul(Ux, Ux), mul(Uy, Uy));
+      let U2y: SCALAR = mul_f(mul(Ux, Uy), 2.0);
+      let nx: SCALAR = add(add(mul_f(Zw_x, 2.0), U2x), cx);
+      let ny: SCALAR = add(add(mul_f(Zw_y, 2.0), U2y), cy);
+      let n2: SCALAR = mag2_e(nx, ny);
+      let nm: SCALAR = sqrt_e(n2);
+      if (s_is_zero(nm)) {
+        zz = max(Wabs * Wabs, u.square_radius * 4.0);
+        z_esc = vec2f(uu, vv);
+        break;
+      }
+      s = smax(nm, sigma);
+      uu = to_f32(div(nx, s));
+      vv = to_f32(div(ny, s));
+      n += 1.0;
+      // orbit[0] = Z_1 = C — resume there after rebase.
+      if (resume_at_z1) {
+        m = 0u;
+      } else {
+        m += 1u;
+      }
+      continue;
+    }
+
+    // Fast path: w ← 2 Z w + s w² + (σ/s) ĉ  (Z·w via double-single)
     let Wcur = vec2f(uu, vv);
-    let zw = select(cmul_ds(Zhi, Zlo, Wcur), vec2f(0.0), resume_at_z1);
+    let zw = cmul_ds(Zhi, Zlo, Wcur);
     let ww = cmul(Wcur, Wcur);
     let c_term = ratio_f * pixel_delta;
     let nuu = to_f32(mul_f(s, ww.x)) + 2.0 * zw.x + c_term.x;
@@ -437,11 +555,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     vv = nvv;
 
     n += 1.0;
-    if (resume_at_z1) {
-      m = 0u;
-    } else {
-      m += 1u;
-    }
+    m += 1u;
   }
 
   let coord = vec2i(i32(gid.x), i32(gid.y));
@@ -457,7 +571,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   }
 
   let nu = n - log2(log2(max(zz, 1.0001))) + 4.0;
-  let t = log(nu + 1.0) * 5.0;
+  let lognu = log(nu + 1.0) * 5.0;
 
   // Deferred normal: radial exterior direction at escape (skips per-step D).
   var N = z_esc;
@@ -468,7 +582,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     N = vec2f(0.0, 0.0);
   }
 
-  textureStore(gbuffer, coord, vec4f(t, N.x, N.y, 1.0));
+  textureStore(gbuffer, coord, vec4f(lognu, N.x, N.y, 1.0));
 }
 `;
 
@@ -559,14 +673,14 @@ fn fs_present(in: VSOut) -> @location(0) vec4f {
     return vec4f(0.0, 0.0, 0.0, 1.0);
   }
 
-  let t = g.r + u.time;
+  let lognu = g.r + u.time;
 
   if (u.color_mode == 0u) {
-    let palette = 0.5 + 0.5 * cos(3.0 + t + vec3f(0.0, 0.6, 1.0));
+    let palette = 0.5 + 0.5 * cos(3.0 + lognu + vec3f(0.0, 0.6, 1.0));
     return vec4f(palette, 1.0);
   }
 
-  let albedo = lolipop(t);
+  let albedo = lolipop(lognu);
   let N = normalize(vec3f(g.g, g.b, 1.0));
   let V = normalize(vec3f(0.0, 0.1, 1.0));
   let NdotV = max(dot(N, V), 1e-4);

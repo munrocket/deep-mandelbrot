@@ -1,5 +1,5 @@
 /**
- * WebGPU renderer: compute G-buffer (t, N.x, N.y, mask) + cheap present pass.
+ * WebGPU renderer: compute G-buffer (lognu, N.x, N.y, mask) + cheap present pass.
  */
 import {
   COMPUTE_SHADER,
@@ -179,11 +179,23 @@ export async function createRenderer(canvas) {
 
   // Always-valid empty BLA header so binding 3 is never unbound.
   const emptyBla = new Float32Array(new ArrayBuffer(16 + 64 * 4 + 32));
+  /** Optional fixed compute size (e.g. fixture export=lognu → 160×120). */
+  let forceSize = null;
+
+  function setForceSize(size) {
+    forceSize = size && size.width > 0 && size.height > 0
+      ? { width: size.width | 0, height: size.height | 0 }
+      : null;
+  }
 
   function configureDisplay() {
     const dpr = window.devicePixelRatio || 1;
-    const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
-    const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    const w = forceSize
+      ? Math.max(1, forceSize.width)
+      : Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    const h = forceSize
+      ? Math.max(1, forceSize.height)
+      : Math.max(1, Math.floor(canvas.clientHeight * dpr));
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
@@ -377,7 +389,7 @@ export async function createRenderer(canvas) {
   }
 
   /**
-   * Heavy pass: perturbation (+BLA) → G-buffer (t, N.x, N.y, mask).
+   * Heavy pass: perturbation (+BLA) → G-buffer (lognu, N.x, N.y, mask).
    * @param {{
    *   rotor: [number, number],
    *   center: [number, number],
@@ -470,7 +482,7 @@ export async function createRenderer(canvas) {
   }
 
   /**
-   * Cheap pass: sample G-buffer, animate with t+time, optional HDRI.
+   * Cheap pass: sample G-buffer, animate with lognu+time, optional HDRI.
    * @param {{ time: number, colorMode?: number }} opts
    */
   function present(opts) {
@@ -501,7 +513,7 @@ export async function createRenderer(canvas) {
   }
 
   /**
-   * CPU readback of G-buffer (t, Nx, Ny, mask) for image-based probe search.
+   * CPU readback of G-buffer (lognu, Nx, Ny, mask) for image-based probe search.
    * @returns {Promise<{ width: number, height: number, data: Float32Array }|null>}
    */
   async function readGbuffer() {
@@ -576,6 +588,7 @@ export async function createRenderer(canvas) {
     readGbuffer,
     configure,
     configureDisplay,
+    setForceSize,
     destroy,
     limits: device.limits,
   };

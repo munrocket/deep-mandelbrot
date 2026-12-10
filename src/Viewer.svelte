@@ -12,6 +12,9 @@
   const AUTO_BLA_ITERS = 60000;
   const MIN_DIGITS = 2; // allow very low precision for testing
   const MAX_DIGITS = 256;
+  /** Fixed compute size for `?export=lognu` console capture. */
+  const EXPORT_W = 160;
+  const EXPORT_H = 120;
   const DEFAULT_AIM = () => ({
     x: bd('-0.75'),
     y: bd('0'),
@@ -37,14 +40,21 @@
   let scheduleDraw = () => {};
   let persistUrl = () => {};
 
+  // Console capture: ?export=lognu forces 160×120 and locks hash #mode (skip AUTO_BLA).
+  const searchParams = typeof location !== 'undefined'
+    ? new URLSearchParams(location.search)
+    : null;
+  const exportLognu = !!(searchParams && searchParams.get('export') === 'lognu');
+  const lockMode = exportLognu;
+
   const loadedAim = readAimFromLocation();
   let aim = loadedAim || DEFAULT_AIM();
   coloring = aim.coloring || coloring || 'smooth';
   const loadedIters = loadedAim && loadedAim.iters != null ? loadedAim.iters : null;
   if (loadedIters != null) showIters = loadedIters;
-  // URL with iters > 60k (or mode=bla) uses the same auto-BLA rule as zoom/bump.
+  // Hash mode=bla, or iters > 60k → BLA; export=lognu keeps hash mode (no AUTO_BLA promote).
   showMode = (loadedAim && loadedAim.mode === 'BLA')
-      || (loadedIters != null && loadedIters > AUTO_BLA_ITERS)
+      || (!lockMode && loadedIters != null && loadedIters > AUTO_BLA_ITERS)
     ? 'BLA'
     : 'PT';
 
@@ -187,7 +197,7 @@
       };
     }
 
-    /** 10×10 probes into previous G-buffer (interior 2×2, else max-t) — no Mandelbrot. */
+    /** 10×10 probes into previous G-buffer (interior 2×2, else max-lognu) — no Mandelbrot. */
     function searchFromPrevImage() {
       if (!prevGbuffer || !prevGbufferAim) {
         return { origin: { x: aim.x, y: aim.y }, method: 'center', probes: [] };
@@ -251,6 +261,9 @@
       if (!renderer || dead) return;
       const gen = ++drawGen;
       syncControlSize();
+      if (exportLognu) {
+        renderer.setForceSize({ width: EXPORT_W, height: EXPORT_H });
+      }
       const { width, height } = renderer.configureDisplay();
       const ratio = width / Math.max(1, height);
       const dig = currentDigits();
@@ -270,8 +283,8 @@
       }
       if (itersOverride != null) imax = Math.max(imax, itersOverride);
       imax = Math.min(MAX_ITERS, imax);
-      // Crossing 60k upward (zoom auto-iters / first load) → BLA; manual PT/BLA still wins after.
-      if (itersBefore <= AUTO_BLA_ITERS && imax > AUTO_BLA_ITERS && showMode !== 'BLA') {
+      // Crossing 60k upward (zoom auto-iters / first load) → BLA; skipped when export locks mode.
+      if (!lockMode && itersBefore <= AUTO_BLA_ITERS && imax > AUTO_BLA_ITERS && showMode !== 'BLA') {
         showMode = 'BLA';
         preparedCache.key = null;
         preparedCache.entry = null;
@@ -298,9 +311,21 @@
       syncLocLabels(aim);
       clearOverlay();
 
-      if (!sameView) {
-        await storeGbuffer(aim);
+      if (!sameView || exportLognu) {
+        const buf = await storeGbuffer(aim);
         if (dead || gen !== drawGen) return;
+        if (exportLognu && buf) {
+          // Raw capture for console tests (PNG/stats live under test/e2e).
+          window.__gbufferCapture = {
+            rgba: buf.data,
+            width: buf.width,
+            height: buf.height,
+            maxIters: imax,
+            mode: showMode,
+            cpuMs,
+            gpuMs: gpuMs | 0,
+          };
+        }
       }
       showTiming = `${cpuMs}ms + ${gpuMs | 0}ms`;
       persistUrl();
@@ -503,7 +528,8 @@
       } else {
         itersOverride = null;
       }
-      showMode = next.mode === 'BLA' || (next.iters != null && next.iters > AUTO_BLA_ITERS)
+      showMode = next.mode === 'BLA'
+          || (!lockMode && next.iters != null && next.iters > AUTO_BLA_ITERS)
         ? 'BLA'
         : 'PT';
       prevPhi = null;
@@ -524,8 +550,8 @@
       } else {
         itersOverride = Math.max(2048, Math.floor(base / 1.5));
       }
-      // Crossing 60k upward via +/- → BLA; decreasing iters does not force PT.
-      if (base <= AUTO_BLA_ITERS && itersOverride > AUTO_BLA_ITERS && showMode !== 'BLA') {
+      // Crossing 60k upward via +/- → BLA; skipped when export locks mode.
+      if (!lockMode && base <= AUTO_BLA_ITERS && itersOverride > AUTO_BLA_ITERS && showMode !== 'BLA') {
         showMode = 'BLA';
         preparedCache.key = null;
         preparedCache.entry = null;
@@ -595,6 +621,7 @@
       window.removeEventListener('hashchange', onHashChange);
       clearTimeout(redrawTimer);
       clearTimeout(wheelTimer);
+      try { delete window.__gbufferCapture; } catch { /* ignore */ }
       if (renderer) renderer.destroy();
     };
   });
