@@ -1,6 +1,7 @@
-/* Minimal network-first SW: fresh assets online, cache fallback offline. */
+/* Minimal network-first SW: fresh assets online, cache fallback offline.
+ * CACHE is stamped to a unique id on production `npm run build` / deploy. */
 
-const CACHE = 'deepmandel-0.5.24';
+const CACHE = 'deepmandel-7f9d781-mxkvtmq5';
 
 self.addEventListener('install', (e) => {
   e.waitUntil(self.skipWaiting());
@@ -18,6 +19,32 @@ self.addEventListener('message', (e) => {
   if (e.data === 'skipWaiting') self.skipWaiting();
 });
 
+function offlineFallback(request) {
+  return caches.match(request).then((cached) => {
+    if (cached) return cached;
+    if (request.mode === 'navigate') {
+      return caches.match('/').then((home) => {
+        if (home) return home;
+        return caches.match('/index.html').then((index) => {
+          // Safari throws if respondWith gets null/undefined — always return a Response.
+          return (
+            index ||
+            new Response('Offline', {
+              status: 503,
+              statusText: 'Service Unavailable',
+              headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+            })
+          );
+        });
+      });
+    }
+    return new Response('', {
+      status: 503,
+      statusText: 'Service Unavailable',
+    });
+  });
+}
+
 self.addEventListener('fetch', (e) => {
   const { request } = e;
   if (request.method !== 'GET') return;
@@ -26,16 +53,13 @@ self.addEventListener('fetch', (e) => {
   e.respondWith(
     fetch(request)
       .then((res) => {
-        if (res.ok) {
+        if (res && res.ok) {
           const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(request, copy));
+          caches.open(CACHE).then((c) => c.put(request, copy)).catch(() => {});
         }
-        return res;
+        // Opaque/error responses are still Responses — never return null.
+        return res || offlineFallback(request);
       })
-      .catch(() =>
-        caches.match(request).then((cached) =>
-          cached || (request.mode === 'navigate' ? caches.match('/') : Response.error())
-        )
-      )
+      .catch(() => offlineFallback(request))
   );
 });

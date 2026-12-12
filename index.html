@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, user-scalable=no">
     <meta http-equiv="X-UA-Compatible" content="ie=edge">
     <meta name="robots" content="index, follow">
 
@@ -162,41 +162,59 @@
       </div>
     </noscript>
 
-    <!-- PWA: bump + network-first SW; ?reset-sw=1 clears stuck mobile caches -->
+    <!-- PWA only on production hosts. Elsewhere (incl. :8443) nuke any SW immediately. ?reset-sw=1 forces clear. -->
     <script>
-      if ('serviceWorker' in navigator) {
-        window.addEventListener('load', async () => {
-          const params = new URLSearchParams(location.search);
-          if (params.has('reset-sw')) {
-            const regs = await navigator.serviceWorker.getRegistrations();
-            await Promise.all(regs.map((r) => r.unregister()));
-            if (window.caches) {
-              const keys = await caches.keys();
-              await Promise.all(keys.map((k) => caches.delete(k)));
-            }
-            params.delete('reset-sw');
-            const q = params.toString();
-            location.replace(location.pathname + (q ? '?' + q : '') + location.hash);
-            return;
-          }
+      (function () {
+        if (!('serviceWorker' in navigator)) return;
 
-          try {
-            const reg = await navigator.serviceWorker.register('/sw.js', {
-              updateViaCache: 'none',
+        var host = location.hostname;
+        var isProd =
+          host === 'mandelbrot.js.org' ||
+          host.endsWith('.github.io');
+
+        function clearSw() {
+          return navigator.serviceWorker.getRegistrations().then(function (regs) {
+            return Promise.all(regs.map(function (r) { return r.unregister(); }));
+          }).then(function () {
+            if (!window.caches) return;
+            return caches.keys().then(function (keys) {
+              return Promise.all(keys.map(function (k) { return caches.delete(k); }));
             });
-            reg.update().catch(() => {});
-            if (reg.waiting) reg.waiting.postMessage('skipWaiting');
-            let refreshing = false;
-            navigator.serviceWorker.addEventListener('controllerchange', () => {
-              if (refreshing) return;
-              refreshing = true;
-              location.reload();
-            });
-          } catch (err) {
-            console.warn('SW register failed', err);
-          }
+          });
+        }
+
+        var params = new URLSearchParams(location.search);
+        if (params.has('reset-sw') || !isProd) {
+          // Register first so a stuck SW updates to the local kill-switch /sw.js, then wipe.
+          var prep = isProd
+            ? Promise.resolve()
+            : navigator.serviceWorker
+                .register('/sw.js', { updateViaCache: 'none' })
+                .catch(function () {});
+          prep.then(clearSw).then(function () {
+            if (!params.has('reset-sw')) return;
+            params.delete('reset-sw');
+            var q = params.toString();
+            location.replace(location.pathname + (q ? '?' + q : '') + location.hash);
+          });
+          return;
+        }
+
+        window.addEventListener('load', function () {
+          navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
+            .then(function (reg) {
+              reg.update().catch(function () {});
+              if (reg.waiting) reg.waiting.postMessage('skipWaiting');
+            })
+            .catch(function (err) { console.warn('SW register failed', err); });
+          var refreshing = false;
+          navigator.serviceWorker.addEventListener('controllerchange', function () {
+            if (refreshing) return;
+            refreshing = true;
+            location.reload();
+          });
         });
-      }
+      })();
     </script>
 
     <!-- Google Analytics -->
