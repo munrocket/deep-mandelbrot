@@ -112,12 +112,9 @@ const BLA_FUNCS = /* wgsl */ `
 // |s·w| < R  ⟺  s²|w|² < R² (no sqrt). r2==0 must reject.
 // Vacuous accept: if even |w|=1e6 cannot fail the radius test (deep soft s),
 // every skip looks valid — reject (same failure mode as f32 s² flush).
-fn bla_w_ok(s: SCALAR, w_hat: vec2f, r2: f32) -> bool {
-  if (!(r2 > 0.0) || s_is_zero(s)) {
-    return false;
-  }
-  let s2: SCALAR = mul(s, s);
-  if (s_is_zero(s2)) {
+// Caller passes s2 = s·s (computed once per attempt).
+fn bla_w_ok_s2(s2: SCALAR, w2: f32, r2: f32) -> bool {
+  if (!(r2 > 0.0) || s_is_zero(s2)) {
     return false;
   }
   // |w| is renorm-capped near 1e6 → |w|² ≤ 1e12.
@@ -125,12 +122,11 @@ fn bla_w_ok(s: SCALAR, w_hat: vec2f, r2: f32) -> bool {
   if (!soft_lt_s(from_f32(r2), max_lhs)) {
     return false;
   }
-  let w2 = dot(w_hat, w_hat);
   let lhs: SCALAR = mul_f(s2, w2);
   return soft_lt_s(lhs, from_f32(r2));
 }
 
-fn lookup_bla(m: u32, w_hat: vec2f, s: SCALAR) -> BlaHit {
+fn lookup_bla(m: u32, w_hat: vec2f, s2: SCALAR) -> BlaHit {
   var hit: BlaHit;
   hit.ok = 0u;
   hit.l = 0u;
@@ -144,6 +140,7 @@ fn lookup_bla(m: u32, w_hat: vec2f, s: SCALAR) -> BlaHit {
     return hit;
   }
 
+  let w2 = dot(w_hat, w_hat);
   var level = i32(min(L, countTrailingZeros(m)));
   let min_l = i32(min_level);
   loop {
@@ -154,9 +151,10 @@ fn lookup_bla(m: u32, w_hat: vec2f, s: SCALAR) -> BlaHit {
     let idx = m >> lv;
     let off = bla_raw[4u + lv];
     let base = BLA_HEADER_U32 + (off + idx) * 8u;
+    // Load r2,l first — A/B only on accept.
     let r2 = bla_f32(base + 4u);
     let l = bla_raw[base + 5u];
-    if (l > 0u && bla_w_ok(s, w_hat, r2)) {
+    if (l > 0u && bla_w_ok_s2(s2, w2, r2)) {
       hit.ax = bla_f32(base);
       hit.ay = bla_f32(base + 1u);
       hit.bx = bla_f32(base + 2u);
@@ -168,11 +166,6 @@ fn lookup_bla(m: u32, w_hat: vec2f, s: SCALAR) -> BlaHit {
     level = level - 1;
   }
   return hit;
-}
-
-fn bla_band_ok(s: SCALAR, w_hat: vec2f) -> bool {
-  // Early-out above any packed R; ε=2^-24 → R ≪ 1e-2 → r2=1e-4.
-  return bla_w_ok(s, w_hat, 1.0e-4);
 }
 `;
 /** f32 scale helpers — same roles as f32e add/sub/mul, identity conversions. */
@@ -332,12 +325,15 @@ fn cs_main(
     let w2f = uu * uu + vv * vv;
     let soft_pre = soft_underflow(s);
     let big_w = select(w2f > 1e12, w2f > 1.0, soft_pre); // |w|>1e6 normally; |w|>1 when soft
+    // Non-soft renorm: grow=1e6 → inv=1e-6 (mul). Soft still needs sqrt + div.
     let grow = select(1e6, max(sqrt(w2f), 1.0), soft_pre && big_w);
-    let inv = select(1.0, 1.0 / grow, big_w);
+    let inv = select(1.0, select(1e-6, 1.0 / grow, soft_pre), big_w);
     uu = uu * inv;
     vv = vv * inv;
     s = mul(s, from_f32(select(1.0, grow, big_w)));
-    let wl = sqrt(w2f) * inv;
+    // |w| after renorm as w² — avoid per-iter sqrt (former wl = sqrt(w2f)*inv).
+    let w2_hat = w2f * inv * inv;
+    let w_live = w2f > 0.0;
 
     let Od = orbit_ds(m);
     var Zhi = vec2f(Od.x, Od.y);
@@ -368,7 +364,8 @@ fn cs_main(
     z_esc = z_full;
 
     // |W| > esc_r  ⟺  |W|² > esc2 (and zz already overflowed / NaN).
-    if (wl > 1e30 || (soft_lt_s(from_f32(esc2), W2) && (!(zz == zz) || zz > 1e30))) {
+    // Former wl>1e30 ⇒ w²>1e60 (not an f32 literal); use NaN/near-max w².
+    if (!(w2_hat == w2_hat) || w2_hat > 1e37 || (soft_lt_s(from_f32(esc2), W2) && (!(zz == zz) || zz > 1e30))) {
       zz = max(to_f32(W2), u.square_radius * 4.0);
       z_esc = W;
       break;
@@ -391,7 +388,7 @@ fn cs_main(
       let zl_s: SCALAR = sqrt_e(z2_soft);
       // Black-diamond guard: soft |Z+W|==0 but w live and s subnormal → keep w.
       let zl_zero = s_is_zero(zl_s);
-      let keep_w = zl_zero && wl > 0.0 && (s_f == 0.0 || soft);
+      let keep_w = zl_zero && w_live && (s_f == 0.0 || soft);
       if (zl_zero && !keep_w) {
         s = sigma;
         uu = 0.0;
@@ -424,8 +421,11 @@ fn cs_main(
     let ratio: SCALAR = div(sigma, s);
     if (!soft && !resume_at_z1 && m > 0u && bla_steps < BLA_MAX_STEPS && z2 > 1.0e-8) {
       let Wcur = vec2f(uu, vv);
-      if (bla_band_ok(s, Wcur)) {
-        let b = lookup_bla(m, Wcur, s);
+      let s2: SCALAR = mul(s, s);
+      let w2b = dot(Wcur, Wcur);
+      // Early-out above any packed R; ε=2^-24 → R ≪ 1e-2 → r2=1e-4.
+      if (bla_w_ok_s2(s2, w2b, 1.0e-4)) {
+        let b = lookup_bla(m, Wcur, s2);
         if (b.ok != 0u) {
           let A = vec2f(b.ax, b.ay);
           let B = vec2f(b.bx, b.by);
@@ -460,7 +460,7 @@ fn cs_main(
       // After rebase, perturbation holds full Z+W and local Z is 0 → square zx_s.
       // Otherwise W' = 2 Z W + W² + σ ĉ with live Z.
       // Black-diamond: zx_s≈0 but w live — keep s·w.
-      let bd = resume_at_z1 && s_is_zero(zx_s) && s_is_zero(zy_s) && wl > 0.0;
+      let bd = resume_at_z1 && s_is_zero(zx_s) && s_is_zero(zy_s) && w_live;
       let use_zx = resume_at_z1 && !bd;
       var Ux: SCALAR = Wx;
       var Uy: SCALAR = Wy;

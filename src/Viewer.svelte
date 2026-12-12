@@ -4,7 +4,7 @@
     bd, prepareView, add, sub, mul, div, rounding, digitsForScale, toNumber,
     autoIterations, searchOriginNewtonRaphson,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep,
-    shouldAutoBla,
+    shouldAutoBla, preparedCacheKey,
   } from './deepzoom/index.js';
   import {
     createRenderer,
@@ -534,12 +534,16 @@
         pixelIndex: winner.pixelIndex,
       };
 
+      // Attach seedPrepared so draw can warm preparedCache → extendReference
+      // when full imax > scoutImax (same C/digits). Always use seedPrepared.origin
+      // (trimmed) so preparedCacheKey matches the scout cache entry.
       const keepSeed = () => ({
-        origin: zoomIn ? centerOrigin : seedPrepared.origin,
+        origin: seedPrepared.origin,
         method: zoomIn ? 'center' : 'scout-seed',
         probes: [{ x: found.x, y: found.y }],
         scoutMs: performance.now() - t0,
         peakIters: winner.maxIter,
+        seedPrepared,
       });
 
       const hitScoutCeil = winner.maxIter >= scoutImax - 1;
@@ -639,7 +643,9 @@
     }
 
     /**
-     * Progressive 16→4→1. Returns summed GPU ms for all three passes.
+     * Progressive 16→4→1. Returns summed GPU ms for all passes.
+     * One submit + fence for stride 16 (present coarse ASAP), then one submit
+     * for 4+1 (two CBs, one fence — drops the third onSubmittedWorkDone).
      * Each finer step reuses 1/16 exact ancestors (4× scale) from the coarser pass.
      * Interior skip uses eroded coarse mask; off for export goldens.
      * reuseEscaped: copy exterior from prev_screen when only imax grew.
@@ -662,17 +668,17 @@
       renderer.beginProgressive();
       screenReady = false;
       screenAim = null; // overlay falls back to transitionTo until new 1×1 lands
-      const strides = [16, 4, 1];
       let totalPassMs = 0;
-      for (let i = 0; i < strides.length; i++) {
-        if (dead || gen !== drawGen) return -1;
-        const stride = strides[i];
+      if (renderer.resetGpuTiming) renderer.resetGpuTiming();
+
+      // Stride 16 alone — present coarse, then yield for UI.
+      if (dead || gen !== drawGen) return -1;
+      {
         const tPass0 = performance.now();
         renderer.computePass(frame, {
-          stride,
-          reusePrev: stride < 16,
-          // Fixture capture must match full PT (no solid-guess fill).
-          skipInterior: stride < 16 && !exportLognu,
+          stride: 16,
+          reusePrev: false,
+          skipInterior: false,
           reuseEscaped,
         });
         await renderer.device.queue.onSubmittedWorkDone();
@@ -680,12 +686,37 @@
           renderer.finishPass(0);
           return -1;
         }
-        renderer.finishPass(stride);
+        renderer.finishPass(16);
+        if (renderer.readGpuTimingMs) await renderer.readGpuTimingMs();
         totalPassMs += performance.now() - tPass0;
-        if (stride === 1) screenReady = true;
         presentOnce();
         await yieldFrame();
       }
+
+      // Strides 4+1 in one submit (two CBs) — one fence.
+      if (dead || gen !== drawGen) return -1;
+      {
+        const tPass0 = performance.now();
+        // Fixture capture must match full PT (no solid-guess fill).
+        const skipInterior = !exportLognu;
+        renderer.computePasses(frame, [
+          { stride: 4, reusePrev: true, skipInterior, reuseEscaped },
+          { stride: 1, reusePrev: true, skipInterior, reuseEscaped },
+        ]);
+        await renderer.device.queue.onSubmittedWorkDone();
+        if (dead || gen !== drawGen) {
+          renderer.finishPass(0);
+          return -1;
+        }
+        renderer.finishPass(4);
+        renderer.finishPass(1);
+        if (renderer.readGpuTimingMs) await renderer.readGpuTimingMs();
+        totalPassMs += performance.now() - tPass0;
+        screenReady = true;
+        presentOnce();
+        await yieldFrame();
+      }
+
       return totalPassMs;
     }
 
@@ -795,6 +826,16 @@
         // Let transition/time-color paint a couple frames before heavy CPU prepare.
         presentOnce();
         await yieldFrame();
+        // Warm cache from scout seed orbit so prepareView can extendReference
+        // instead of computeReference when origin/digits match.
+        if (originInfo.seedPrepared) {
+          const sp = originInfo.seedPrepared;
+          const key = preparedCacheKey(originInfo.origin, dig);
+          if (preparedCacheKey(sp.origin, dig) === key) {
+            preparedCache.key = key;
+            preparedCache.entry = sp;
+          }
+        }
         const preparedSnap = prepareForOrigin(originInfo.origin, imax, dig, snap);
         cpuMs = sameView ? 0 : (performance.now() - tCpu0);
         // Scout/CPU done — show cpu only until the last progressive lands.

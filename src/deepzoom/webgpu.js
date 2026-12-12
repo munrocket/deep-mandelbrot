@@ -19,12 +19,16 @@ import {
   COMPUTE_SHADER_EXT,
   EXTENDED_SCALE_THRESHOLD,
   PRESENT_SHADER,
+  WORKGROUP_X,
+  WORKGROUP_Y,
 } from './shaders.wgsl.js';
 import { bd, sub, toNumber, digitsForScale, rounding } from './bd.js';
 
 // rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+scale/exp/track/stride(16)
 // +canvas/reuse/skip/escaped/pad(16)=96
 const COMPUTE_UNIFORM_SIZE = 96;
+/** Slots so 4+1 can share one submit without clobbering uniforms mid-encoder. */
+const COMPUTE_UNIFORM_SLOTS = 2;
 // time/mode/discard/pad(16)+content/aspect(16)+delta/disp(16)+baked/pad(16)=64
 const PRESENT_UNIFORM_SIZE = 64;
 const WINNER_BYTES = 8;
@@ -33,7 +37,6 @@ const SCOUT_IMAX_CAP = 65535;
 const WIN_ITER_SHIFT = 16;
 const WIN_INDEX_MASK = 0xffff;
 const ENV_URL = 'images/reflection.jpg';
-const WORKGROUP = 8;
 const GBUFFER_FORMAT = 'rgba16float';
 const GBUFFER_BYTES_PER_PIXEL = 8;
 /** Present: static = one content quad; transition = prev under + screen/coarse over. */
@@ -98,7 +101,11 @@ export async function createRenderer(canvas) {
     throw new Error('No WebGPU adapter');
   }
 
+  // Timestamp-query feature is available on the adapter but not requested by default:
+  // enabling it can change backend scheduling; turn on later via a dedicated profiler path.
   const device = await adapter.requestDevice();
+  const hasTimestamps = false;
+  let gpuTimestampsEnabled = false;
   let lost = false;
   let lostReason = '';
   device.lost.then((info) => {
@@ -107,8 +114,67 @@ export async function createRenderer(canvas) {
     console.error('WebGPU device lost:', lostReason);
   });
   device.addEventListener('uncapturederror', (e) => {
-    console.error('WebGPU error:', e.error);
+    const err = e.error;
+    console.error('WebGPU error:', err && err.message ? err.message : err);
   });
+
+  // Optional GPU pass timing (ns). Two stamps per compute pass; up to 4 passes/submit.
+  // resolveQuerySet destination offset must be a multiple of 256.
+  const TS_MAX_PASSES = 4;
+  const TS_STAMPS_PER_PASS = 2;
+  const TS_STAMP_BYTES = 8; // u64 ns
+  const TS_PASS_PAYLOAD = TS_STAMPS_PER_PASS * TS_STAMP_BYTES; // 16
+  const TS_PASS_STRIDE = 256; // WebGPU resolve alignment
+  let timestampQuerySet = null;
+  let timestampResolveBuffer = null;
+  let timestampReadBuffer = null;
+  let tsPassCount = 0;
+  let tsAccumNs = 0n;
+  if (hasTimestamps) {
+    timestampQuerySet = device.createQuerySet({
+      type: 'timestamp',
+      count: TS_MAX_PASSES * TS_STAMPS_PER_PASS,
+    });
+    timestampResolveBuffer = device.createBuffer({
+      size: TS_MAX_PASSES * TS_PASS_STRIDE,
+      usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+    });
+    timestampReadBuffer = device.createBuffer({
+      size: TS_MAX_PASSES * TS_PASS_STRIDE,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+  }
+
+  function resetGpuTiming() {
+    tsAccumNs = 0n;
+    tsPassCount = 0;
+  }
+
+  /** Resolve pending timestamp queries after onSubmittedWorkDone; returns ms (or -1). */
+  async function readGpuTimingMs() {
+    if (!hasTimestamps || tsPassCount < 1 || !timestampReadBuffer) return -1;
+    const n = tsPassCount;
+    tsPassCount = 0;
+    await mapRead(timestampReadBuffer);
+    const bytes = n * TS_PASS_STRIDE;
+    const raw = new BigInt64Array(timestampReadBuffer.getMappedRange(0, bytes));
+    let sum = 0n;
+    const u64PerStride = TS_PASS_STRIDE / TS_STAMP_BYTES;
+    for (let i = 0; i < n; i++) {
+      const base = i * u64PerStride;
+      const a = raw[base];
+      const b = raw[base + 1];
+      const d = b - a;
+      if (d > 0n) sum += d;
+    }
+    timestampReadBuffer.unmap();
+    tsAccumNs += sum;
+    return Number(sum) / 1e6;
+  }
+
+  function getGpuTimingTotalMs() {
+    return Number(tsAccumNs) / 1e6;
+  }
 
   const context = canvas.getContext('webgpu');
   if (!context) {
@@ -163,10 +229,12 @@ export async function createRenderer(canvas) {
     console.warn('WGSL compilation messages:\n' + shaderMsgs);
   }
 
-  const computeUniformBuffer = device.createBuffer({
-    size: COMPUTE_UNIFORM_SIZE,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
+  // Two compute UBO slots so batched 4+1 can share one submit with distinct uniforms.
+  const computeUniformBuffers = Array.from({ length: COMPUTE_UNIFORM_SLOTS }, () =>
+    device.createBuffer({
+      size: COMPUTE_UNIFORM_SIZE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    }));
   // Two present UBO slots so transition can draw two quads in one pass
   // without the second writeBuffer clobbering the first draw's uniforms.
   const presentUniformBuffer0 = device.createBuffer({
@@ -248,6 +316,29 @@ export async function createRenderer(canvas) {
   let uploadedOrbit = null;
   let uploadedBla = null;
 
+  /** Cache compute / present bind groups by resource identity (WWDC / Babylon). */
+  const computeBindGroupCache = new Map();
+  const presentBindGroupCache = new Map();
+  const viewIds = new WeakMap();
+  let nextViewId = 1;
+  /** Fold screen clear into the next compute encoder (no extra submit). */
+  let pendingScreenClear = false;
+
+  function viewCacheId(view) {
+    if (!view) return '0';
+    let id = viewIds.get(view);
+    if (id == null) {
+      id = nextViewId++;
+      viewIds.set(view, id);
+    }
+    return String(id);
+  }
+
+  function clearBindGroupCaches() {
+    computeBindGroupCache.clear();
+    presentBindGroupCache.clear();
+  }
+
   winnerBuffer = device.createBuffer({
     size: WINNER_BYTES,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
@@ -280,6 +371,8 @@ export async function createRenderer(canvas) {
   }
 
   function destroyPool() {
+    clearBindGroupCaches();
+    pendingScreenClear = false;
     if (prevScreen) prevScreen.destroy();
     if (screen) screen.destroy();
     for (const t of coarse) {
@@ -503,6 +596,7 @@ export async function createRenderer(canvas) {
     if (orbitBuffer && orbitCapacity >= bytes) return;
     const cap = pow2Capacity(bytes, 16);
     if (orbitBuffer) orbitBuffer.destroy();
+    clearBindGroupCaches();
     orbitBuffer = device.createBuffer({
       size: cap,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -516,6 +610,7 @@ export async function createRenderer(canvas) {
     if (blaBuffer && blaCapacity >= bytes) return;
     const cap = pow2Capacity(bytes, 16);
     if (blaBuffer) blaBuffer.destroy();
+    clearBindGroupCaches();
     blaBuffer = device.createBuffer({
       size: cap,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -525,9 +620,11 @@ export async function createRenderer(canvas) {
   }
 
   function uploadFrame(frame) {
-    const orbit = frame.orbit instanceof Float32Array
-      ? frame.orbit
-      : new Float32Array(frame.orbit);
+    // packOrbitArray always returns Float32Array — no defensive copy.
+    const orbit = frame.orbit;
+    if (!(orbit instanceof Float32Array)) {
+      throw new Error('frame.orbit must be Float32Array');
+    }
     const orbitLen = Math.max(1, (orbit.length / 4) | 0);
 
     ensureOrbitBuffer(orbit.byteLength);
@@ -578,7 +675,7 @@ export async function createRenderer(canvas) {
     }
   }
 
-  function writeComputeUniforms({
+  function writeComputeUniforms(slot, {
     rotor, center, size, imax, orbitLen, squareRadius, width, height, blaEnabled,
     pixelScale, extended, trackWinner, stride, canvasWidth, canvasHeight, reusePrev,
     skipInterior, reuseEscaped,
@@ -618,7 +715,8 @@ export async function createRenderer(canvas) {
     u32[21] = 0;
     u32[22] = 0;
     u32[23] = 0;
-    device.queue.writeBuffer(computeUniformBuffer, 0, computeUniformBytes);
+    const ubo = computeUniformBuffers[slot] || computeUniformBuffers[0];
+    device.queue.writeBuffer(ubo, 0, computeUniformBytes);
   }
 
   function clearWinnerBuffer() {
@@ -717,13 +815,19 @@ export async function createRenderer(canvas) {
     device.queue.writeBuffer(buffer, 0, presentUniformBytes);
   }
 
-  /** Invalidate screen before a new progressive run so stale 1×1 never overlays. */
+  /**
+   * Invalidate screen before a new progressive run so stale 1×1 never overlays.
+   * Clear is folded into the next compute encoder (no separate submit).
+   */
   function beginProgressive() {
     hasScreen = false;
     bestPassStride = 0;
     writingStride = 0;
-    if (!screen || !screenSampleView) return;
-    const encoder = device.createCommandEncoder();
+    pendingScreenClear = !!(screen && screenSampleView);
+  }
+
+  function encodePendingScreenClear(encoder) {
+    if (!pendingScreenClear || !screenSampleView) return;
     const pass = encoder.beginRenderPass({
       colorAttachments: [{
         view: screenSampleView,
@@ -733,14 +837,24 @@ export async function createRenderer(canvas) {
       }],
     });
     pass.end();
-    device.queue.submit([encoder.finish()]);
+    pendingScreenClear = false;
   }
 
-  function makeComputeBindGroup(extended, storeView, prevView, lastFrameView) {
-    return device.createBindGroup({
+  function getComputeBindGroup(extended, storeView, prevView, lastFrameView, uboSlot) {
+    const slot = uboSlot % COMPUTE_UNIFORM_SLOTS;
+    const key = [
+      extended ? '1' : '0',
+      viewCacheId(storeView),
+      viewCacheId(prevView),
+      viewCacheId(lastFrameView),
+      String(slot),
+    ].join('|');
+    let bg = computeBindGroupCache.get(key);
+    if (bg) return bg;
+    bg = device.createBindGroup({
       layout: (extended ? computePipelineExt : computePipeline).getBindGroupLayout(0),
       entries: [
-        { binding: 0, resource: { buffer: computeUniformBuffer } },
+        { binding: 0, resource: { buffer: computeUniformBuffers[slot] } },
         { binding: 1, resource: { buffer: orbitBuffer } },
         { binding: 2, resource: storeView },
         { binding: 3, resource: { buffer: blaBuffer } },
@@ -749,14 +863,15 @@ export async function createRenderer(canvas) {
         { binding: 6, resource: lastFrameView },
       ],
     });
+    computeBindGroupCache.set(key, bg);
+    return bg;
   }
 
   /**
-   * Dispatch one progressive (or scout) compute pass.
-   * Progressive: with reusePrev, every 4th texel copies from coarser (1/16).
-   * skipInterior (default on with reusePrev): 3×3 eroded coarse mask skips PT.
-   * reuseEscaped: copy exterior from prev_screen (iters-only refine).
-   * Scout writes the same coarse_16 texture (winner atomics only need the pass).
+   * Encode one progressive (or scout) compute pass into `encoder` (no submit).
+   * Passes in the same encoder get an implicit barrier between compute passes
+   * (storage write → sample on the next stride).
+   * @param {GPUCommandEncoder} encoder
    * @param {object} frame
    * @param {{
    *   stride: number,
@@ -766,13 +881,9 @@ export async function createRenderer(canvas) {
    *   trackWinner?: boolean,
    *   scout?: boolean,
    * }} opts
+   * @param {number} uboSlot
    */
-  function computePass(frame, opts = {}) {
-    const display = configureDisplay();
-    if (display.width < 1 || display.height < 1) {
-      return { width: 0, height: 0 };
-    }
-
+  function encodeComputePass(encoder, frame, opts = {}, uboSlot = 0) {
     const scout = !!opts.scout;
     const stride = scout ? 1 : Math.max(1, opts.stride | 0);
     const reusePrev = !scout && !!opts.reusePrev;
@@ -798,8 +909,9 @@ export async function createRenderer(canvas) {
       writingStride = -1;
       outStride = 1;
     } else if (stride === 1) {
-      width = texW;
-      height = texH;
+      // Dispatch canvas/content size, not padded texW×texH (shader bounds-checks).
+      width = Math.max(1, poolContentW || canvasW);
+      height = Math.max(1, poolContentH || canvasH);
       storeView = screenStoreView;
       writingStride = 1;
       if (reusePrev) {
@@ -830,7 +942,11 @@ export async function createRenderer(canvas) {
 
     if (trackWinner) clearWinnerBuffer();
 
-    writeComputeUniforms({
+    // Fold beginProgressive clear into this encoder (typically with stride 16).
+    encodePendingScreenClear(encoder);
+
+    const slot = uboSlot % COMPUTE_UNIFORM_SLOTS;
+    writeComputeUniforms(slot, {
       rotor: frame.rotor,
       center: prep.center,
       size: prep.size,
@@ -844,31 +960,69 @@ export async function createRenderer(canvas) {
       extended: prep.extended,
       trackWinner,
       stride: outStride,
-      canvasWidth: scout ? width : canvasW,
-      canvasHeight: scout ? height : canvasH,
+      canvasWidth: scout ? width : (poolContentW || canvasW),
+      canvasHeight: scout ? height : (poolContentH || canvasH),
       reusePrev,
       skipInterior,
       reuseEscaped,
     });
 
-    const bindGroup = makeComputeBindGroup(prep.extended, storeView, prevView, lastFrameView);
-    const encoder = device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
+    const bindGroup = getComputeBindGroup(
+      prep.extended, storeView, prevView, lastFrameView, slot,
+    );
+
+    let passDesc;
+    let tsSlot = -1;
+    if (
+      gpuTimestampsEnabled
+      && hasTimestamps
+      && timestampQuerySet
+      && tsPassCount < TS_MAX_PASSES
+    ) {
+      tsSlot = tsPassCount;
+      tsPassCount += 1;
+      passDesc = {
+        timestampWrites: {
+          querySet: timestampQuerySet,
+          beginningOfPassWriteIndex: tsSlot * TS_STAMPS_PER_PASS,
+          endOfPassWriteIndex: tsSlot * TS_STAMPS_PER_PASS + 1,
+        },
+      };
+    }
+    const pass = passDesc
+      ? encoder.beginComputePass(passDesc)
+      : encoder.beginComputePass();
     pass.setPipeline(prep.extended ? computePipelineExt : computePipeline);
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(
-      Math.ceil(width / WORKGROUP),
-      Math.ceil(height / WORKGROUP),
+      Math.ceil(width / WORKGROUP_X),
+      Math.ceil(height / WORKGROUP_Y),
     );
     pass.end();
-    device.queue.submit([encoder.finish()]);
+
+    if (tsSlot >= 0) {
+      const byteOff = tsSlot * TS_PASS_STRIDE;
+      encoder.resolveQuerySet(
+        timestampQuerySet,
+        tsSlot * TS_STAMPS_PER_PASS,
+        TS_STAMPS_PER_PASS,
+        timestampResolveBuffer,
+        byteOff,
+      );
+      encoder.copyBufferToBuffer(
+        timestampResolveBuffer,
+        byteOff,
+        timestampReadBuffer,
+        byteOff,
+        TS_PASS_PAYLOAD,
+      );
+    }
 
     if (scout) {
       lastWinnerW = width;
       lastWinnerH = height;
       writingStride = 0;
     }
-    // bestPassStride / writingStride cleared in finishPass() after GPU idle.
 
     return {
       width,
@@ -878,6 +1032,50 @@ export async function createRenderer(canvas) {
       stride: outStride,
       scout,
     };
+  }
+
+  /**
+   * Dispatch one progressive (or scout) compute pass.
+   * Progressive: with reusePrev, every 4th texel copies from coarser (1/16).
+   * skipInterior (default on with reusePrev): 3×3 eroded coarse mask skips PT.
+   * reuseEscaped: copy exterior from prev_screen (iters-only refine).
+   * Scout writes the same coarse_16 texture (winner atomics only need the pass).
+   */
+  function computePass(frame, opts = {}) {
+    const display = configureDisplay();
+    if (display.width < 1 || display.height < 1) {
+      return { width: 0, height: 0 };
+    }
+    const encoder = device.createCommandEncoder();
+    const result = encodeComputePass(encoder, frame, opts, 0);
+    device.queue.submit([encoder.finish()]);
+    // bestPassStride / writingStride cleared in finishPass() after GPU idle.
+    return result;
+  }
+
+  /**
+   * Encode multiple progressive passes in one queue.submit (still one fence).
+   * Each pass is its own command buffer so Metal's per-CB watchdog does not
+   * treat 4+1 as one long Impacting-Interactivity buffer; submit order is the
+   * barrier (coarser storage write completes before the finer sample).
+   * Used for 4→1 after presenting stride 16.
+   * @param {object} frame
+   * @param {object[]} optsList
+   */
+  function computePasses(frame, optsList) {
+    const display = configureDisplay();
+    if (display.width < 1 || display.height < 1 || !optsList || !optsList.length) {
+      return [];
+    }
+    const results = [];
+    const commandBuffers = [];
+    for (let i = 0; i < optsList.length; i++) {
+      const encoder = device.createCommandEncoder();
+      results.push(encodeComputePass(encoder, frame, optsList[i], i % COMPUTE_UNIFORM_SLOTS));
+      commandBuffers.push(encoder.finish());
+    }
+    device.queue.submit(commandBuffers);
+    return results;
   }
 
   /** Call after onSubmittedWorkDone() for a progressive pass. */
@@ -931,6 +1129,28 @@ export async function createRenderer(canvas) {
     hasPrevScreen = true;
   }
 
+  function getPresentBindGroup(uniformBuffer, texView, sampler) {
+    const uboId = uniformBuffer === presentUniformBuffer0
+      ? '0'
+      : uniformBuffer === presentUniformBuffer1 ? '1' : 'x';
+    const sampId = sampler === nearestSampler ? 'n' : 'o';
+    const key = `${uboId}|${viewCacheId(texView)}|${sampId}`;
+    let bg = presentBindGroupCache.get(key);
+    if (bg) return bg;
+    bg = device.createBindGroup({
+      layout: presentPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuffer } },
+        { binding: 1, resource: texView },
+        { binding: 2, resource: sampler },
+        { binding: 3, resource: envView },
+        { binding: 4, resource: envSampler },
+      ],
+    });
+    presentBindGroupCache.set(key, bg);
+    return bg;
+  }
+
   function drawTexturedQuad(pass, uniformBuffer, {
     texView,
     sampler,
@@ -951,16 +1171,7 @@ export async function createRenderer(canvas) {
       displayAim,
       bakedAim,
     });
-    const bindGroup = device.createBindGroup({
-      layout: presentPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: uniformBuffer } },
-        { binding: 1, resource: texView },
-        { binding: 2, resource: sampler },
-        { binding: 3, resource: envView },
-        { binding: 4, resource: envSampler },
-      ],
-    });
+    const bindGroup = getPresentBindGroup(uniformBuffer, texView, sampler);
     pass.setPipeline(presentPipeline);
     pass.setBindGroup(0, bindGroup);
     pass.draw(6); // two-triangle content quad
@@ -1142,9 +1353,14 @@ export async function createRenderer(canvas) {
     lastWinnerW = 0;
     lastWinnerH = 0;
     poolFrozen = false;
-    computeUniformBuffer.destroy();
+    pendingScreenClear = false;
+    clearBindGroupCaches();
+    for (const buf of computeUniformBuffers) buf.destroy();
     presentUniformBuffer0.destroy();
     presentUniformBuffer1.destroy();
+    if (timestampQuerySet) timestampQuerySet.destroy();
+    if (timestampResolveBuffer) timestampResolveBuffer.destroy();
+    if (timestampReadBuffer) timestampReadBuffer.destroy();
     envTexture.destroy();
     if (typeof device.destroy === 'function') device.destroy();
   }
@@ -1154,6 +1370,7 @@ export async function createRenderer(canvas) {
     device,
     recompute,
     computePass,
+    computePasses,
     finishPass,
     beginProgressive,
     commitPrevScreen,
@@ -1166,12 +1383,27 @@ export async function createRenderer(canvas) {
     setForceSize,
     freezeTexturePool,
     unfreezeTexturePool,
+    resetGpuTiming,
+    readGpuTimingMs,
+    getGpuTimingTotalMs,
+    setGpuTimestamps(on) {
+      gpuTimestampsEnabled = !!on && hasTimestamps;
+      if (!gpuTimestampsEnabled) {
+        tsPassCount = 0;
+      }
+    },
     destroy,
     get lost() {
       return lost;
     },
     get lostReason() {
       return lostReason;
+    },
+    get hasTimestamps() {
+      return hasTimestamps;
+    },
+    get gpuTimestampsEnabled() {
+      return gpuTimestampsEnabled;
     },
     get hasScreen() {
       return hasScreen;

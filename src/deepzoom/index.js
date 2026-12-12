@@ -15,7 +15,7 @@ import { computeReference, extendReference, packOrbitArray, itersForScale } from
 import { buildBLA, packBLABuffer } from './bla.js';
 
 /** Cache key for reusable reference orbit + BLA (view offsets recomputed separately). */
-function preparedCacheKey(origin, digits) {
+export function preparedCacheKey(origin, digits) {
   // Use BD strings — bare toNumber(origin) collapses distinct ultra-deep centers.
   // maxIters is not part of the key: higher budgets extend the cached orbit.
   return `${bd(origin.x).toString()}|${bd(origin.y).toString()}|${digits | 0}`;
