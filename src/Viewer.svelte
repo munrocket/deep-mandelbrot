@@ -644,8 +644,7 @@
 
     /**
      * Progressive 16→4→1. Returns summed GPU ms for all passes.
-     * One submit + fence for stride 16 (present coarse ASAP), then one submit
-     * for 4+1 (two CBs, one fence — drops the third onSubmittedWorkDone).
+     * Three submits/fences — cancel can land after 16 or after 4 before full-res.
      * Each finer step reuses 1/16 exact ancestors (4× scale) from the coarser pass.
      * Interior skip uses eroded coarse mask; off for export goldens.
      * reuseEscaped: copy exterior from prev_screen when only imax grew.
@@ -670,8 +669,10 @@
       screenAim = null; // overlay falls back to transitionTo until new 1×1 lands
       let totalPassMs = 0;
       if (renderer.resetGpuTiming) renderer.resetGpuTiming();
+      // Fixture capture must match full PT (no solid-guess fill).
+      const skipInterior = !exportLognu;
 
-      // Stride 16 alone — present coarse, then yield for UI.
+      // Stride 16 — present coarse, then yield for UI.
       if (dead || gen !== drawGen) return -1;
       {
         const tPass0 = performance.now();
@@ -693,22 +694,43 @@
         await yieldFrame();
       }
 
-      // Strides 4+1 in one submit (two CBs) — one fence.
+      // Stride 4 — present medium, then yield (cancel before full-res).
       if (dead || gen !== drawGen) return -1;
       {
         const tPass0 = performance.now();
-        // Fixture capture must match full PT (no solid-guess fill).
-        const skipInterior = !exportLognu;
-        renderer.computePasses(frame, [
-          { stride: 4, reusePrev: true, skipInterior, reuseEscaped },
-          { stride: 1, reusePrev: true, skipInterior, reuseEscaped },
-        ]);
+        renderer.computePass(frame, {
+          stride: 4,
+          reusePrev: true,
+          skipInterior,
+          reuseEscaped,
+        });
         await renderer.device.queue.onSubmittedWorkDone();
         if (dead || gen !== drawGen) {
           renderer.finishPass(0);
           return -1;
         }
         renderer.finishPass(4);
+        if (renderer.readGpuTimingMs) await renderer.readGpuTimingMs();
+        totalPassMs += performance.now() - tPass0;
+        presentOnce();
+        await yieldFrame();
+      }
+
+      // Stride 1 — full-res.
+      if (dead || gen !== drawGen) return -1;
+      {
+        const tPass0 = performance.now();
+        renderer.computePass(frame, {
+          stride: 1,
+          reusePrev: true,
+          skipInterior,
+          reuseEscaped,
+        });
+        await renderer.device.queue.onSubmittedWorkDone();
+        if (dead || gen !== drawGen) {
+          renderer.finishPass(0);
+          return -1;
+        }
         renderer.finishPass(1);
         if (renderer.readGpuTimingMs) await renderer.readGpuTimingMs();
         totalPassMs += performance.now() - tPass0;

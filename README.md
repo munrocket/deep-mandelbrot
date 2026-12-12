@@ -52,7 +52,7 @@ Needs a browser with [WebGPU](https://developer.mozilla.org/en-US/docs/Web/API/W
 - [x] WebGPU rendering
 - [x] Optimizing (search reference, interior)
 - [x] Auto iter count and precision
-- [x] Progressive renderer and animation
+- [x] Progressive renderer and transitions
 - [x] Hitchhiker's guide
 - [ ] New coloring
 - [ ] Update og images
