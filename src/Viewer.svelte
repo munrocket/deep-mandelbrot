@@ -2,19 +2,21 @@
   import { onMount } from 'svelte';
   import {
     bd, prepareView, add, sub, mul, div, rounding, digitsForScale, toNumber,
-    autoIterations, searchOriginFromPrevImage, searchOriginNewtonRaphson,
+    autoIterations, searchOriginNewtonRaphson,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep,
+    shouldAutoBla,
   } from './deepzoom/index.js';
   import {
     createRenderer,
     PRESENT_MODE_STATIC,
     PRESENT_MODE_TRANSITION,
   } from './deepzoom/webgpu.js';
-  import { readAimFromLocation, writeAimToLocation, parseAim, formatXY, formatScalePhi } from './deepzoom/urlAim.js';
+  import {
+    readAimFromLocation, writeAimToLocation, parseAim, formatXY, formatScalePhi,
+    hashHasMode,
+  } from './deepzoom/urlAim.js';
 
   const MAX_ITERS = 10000000;
-  /** Auto-switch PT → BLA when iteration budget exceeds this. */
-  const AUTO_BLA_ITERS = 60000;
   const MIN_DIGITS = 2; // allow very low precision for testing
   const MAX_DIGITS = 256;
   /** Fixed compute size for `?export=lognu` console capture. */
@@ -35,47 +37,34 @@
   export let showMode = 'PT';
   export let showTiming = '…';
   export let coloring = 'smooth';
-  /** Reference search: scouts, then previous image, then Newton–Raphson. */
-  export let searchMethod = 'scouts';
   export let onBumpIters = (_dir) => {};
   export let onBumpDigits = (_dir) => {};
   export let onColoringChange = () => {};
-  export let onModeChange = () => {};
-  export let onSearchChange = () => {};
 
   let gpuCanvas;
   let controlCanvas;
   let scheduleDraw = () => {};
   let persistUrl = () => {};
 
-  // Console capture: ?export=lognu forces 160×120 and locks hash #mode (skip AUTO_BLA).
+  // Console capture: ?export=lognu forces 160×120 and locks hash #mode (skip auto-BLA).
   const searchParams = typeof location !== 'undefined'
     ? new URLSearchParams(location.search)
     : null;
   const exportLognu = !!(searchParams && searchParams.get('export') === 'lognu');
   const lockMode = exportLognu;
-  // Default scouts. ?search=image|newton|scouts selects a method.
-  // ?scout=0 keeps the old opt-out and starts from previous image.
-  // Export/fixtures stay on the deterministic image/center path.
-  const searchParam = searchParams && searchParams.get('search');
-  if (searchParam === 'image' || searchParam === 'newton' || searchParam === 'scouts') {
-    searchMethod = searchParam;
-  } else if (searchParam === 'newtone') {
-    searchMethod = 'newton';
-  }
-  if (searchParams && searchParams.get('scout') === '0') searchMethod = 'image';
-  if (exportLognu) searchMethod = 'image';
 
   const loadedAim = readAimFromLocation();
   let aim = loadedAim || DEFAULT_AIM();
   coloring = aim.coloring || coloring || 'smooth';
   const loadedIters = loadedAim && loadedAim.iters != null ? loadedAim.iters : null;
   if (loadedIters != null) showIters = loadedIters;
-  // Hash mode=bla, or iters > 60k → BLA; export=lognu keeps hash mode (no AUTO_BLA promote).
-  showMode = (loadedAim && loadedAim.mode === 'BLA')
-      || (!lockMode && loadedIters != null && loadedIters > AUTO_BLA_ITERS)
-    ? 'BLA'
-    : 'PT';
+  // Hash mode= pins; else auto by |hx| ≤ 1e-20. export=lognu keeps hash mode.
+  let modePinned = !lockMode && typeof location !== 'undefined' && hashHasMode(location.hash);
+  if (lockMode || modePinned) {
+    showMode = loadedAim && loadedAim.mode === 'BLA' ? 'BLA' : 'PT';
+  } else {
+    showMode = shouldAutoBla(aim.hx) ? 'BLA' : 'PT';
+  }
 
   function syncLocLabels(a = aim) {
     const dig = Math.max(2, showDigits | 0);
@@ -103,16 +92,14 @@
     let prevCos = 1;
     let prevSin = 0;
 
-    // Reference-point cache + previous G-buffer for image probes (fallback).
+    // Reference-point cache (scout / Newton).
     let cachedOrigin = null;
     let cachedAimKey = null;
-    let prevGbuffer = null;
-    let prevGbufferAim = null;
     /** Last GPU-scout winner for temporal reuse on the next aim change. */
     let pendingWinner = null;
     /** Reuse orbit+BLA across pans when origin/imax/digits match. */
     const preparedCache = { key: null, entry: null };
-    /** @type {{x:any,y:any}[]} probe sites from last image search */
+    /** @type {{x:any,y:any}[]} probe sites from last origin search */
     let searchProbes = [];
     let drawGen = 0;
     /** Previous committed |hx| for zoom-in detection (NaN until first draw). */
@@ -169,8 +156,6 @@
     function clearRefCache() {
       cachedOrigin = null;
       cachedAimKey = null;
-      prevGbuffer = null;
-      prevGbufferAim = null;
       pendingWinner = null;
       preparedCache.key = null;
       preparedCache.entry = null;
@@ -231,20 +216,13 @@
     let transitionDuration = 0;
     let transitionActive = false;
     let screenReady = false;
+    /** Iteration budget of the committed full-res screen (for iters-only refine). */
+    let screenImax = 0;
     let firstFrame = true;
 
     function easeInOutQuad(t) {
       const x = Math.max(0, Math.min(1, t));
       return x < 0.5 ? 2 * x * x : 1 - ((-2 * x + 2) ** 2) / 2;
-    }
-
-    /** Map |hx| in [1e-45, 1e-1] → duration [8000, 1000] ms. */
-    function transitionDurationMs(hx) {
-      const s = Math.abs(typeof hx === 'number' ? hx : toNumber(hx));
-      if (!(s > 0) || !Number.isFinite(s)) return 2000;
-      const logS = Math.log10(Math.max(1e-45, Math.min(1e-1, s)));
-      const t = (logS - (-1)) / (-45 - (-1));
-      return 1000 + Math.max(0, Math.min(1, t)) * (8000 - 1000);
     }
 
     function lerpAim(a, b, t) {
@@ -286,7 +264,7 @@
       transitionFrom = { ...fromLive };
       transitionTo = floatAim(nextAim);
       transitionStart = performance.now();
-      transitionDuration = transitionDurationMs(transitionTo.hx);
+      transitionDuration = 150;
       transitionActive = true;
       displayAim = { ...transitionFrom };
       // Snapshot current screen (labeled by screenAim) into prev underlay.
@@ -332,22 +310,6 @@
       runDraw();
     };
 
-    /** 10×10 probes into previous G-buffer (interior 2×2, else max-lognu) — no Mandelbrot. */
-    function searchFromPrevImage(viewAim = aim) {
-      if (!prevGbuffer || !prevGbufferAim) return null;
-      const found = searchOriginFromPrevImage(prevGbufferAim, prevGbuffer, viewAim, {
-        probes: 10,
-        repeats: 4,
-        shrink: 3,
-      });
-      if (!found) return null;
-      return {
-        origin: { x: found.x, y: found.y },
-        method: found.method,
-        probes: found.probes || [],
-      };
-    }
-
     function searchFromNewton(viewAim = aim, imax = prevIters, dig = currentDigits()) {
       const found = searchOriginNewtonRaphson(viewAim, { maxIters: imax, digits: dig });
       return {
@@ -358,24 +320,18 @@
       };
     }
 
-    /** Previous image when available, otherwise Newton–Raphson. */
-    function searchFromImageOrNewton(viewAim = aim, imax = prevIters, dig = currentDigits()) {
-      return searchFromPrevImage(viewAim) || searchFromNewton(viewAim, imax, dig);
-    }
-
-    function pickOrigin(viewAim = aim) {
+    /** Export/fixtures: view center (deterministic, no scout). */
+    function pickOriginCenter(viewAim = aim) {
       const key = aimKey(viewAim);
       if (cachedOrigin && cachedAimKey === key) {
         return { origin: cachedOrigin, method: 'cached', probes: searchProbes };
       }
-      const img = searchFromPrevImage(viewAim);
-      if (img) return img;
       return { origin: { x: viewAim.x, y: viewAim.y }, method: 'center', probes: [] };
     }
 
     /**
      * Seed → GPU scout → optional origin upgrade.
-     * Export/fixtures skip this and keep pickOrigin() for determinism.
+     * Export/fixtures skip this and keep pickOriginCenter() for determinism.
      * Zoom-in seeds from view center (reload quality); pan keeps temporal/cached seed.
      * @param viewAim aim snapshot for this pass (live `aim` may move during awaits)
      */
@@ -487,14 +443,6 @@
       console.error('GPU device lost:', msg);
     }
 
-    async function storeGbuffer(forAim) {
-      const buf = await renderer.readGbuffer();
-      if (!buf) return null;
-      prevGbuffer = buf;
-      prevGbufferAim = snapshotAim(forAim);
-      return buf;
-    }
-
     function prepareForOrigin(origin, imax, dig, viewAim = aim) {
       return prepareView(viewAim, imax, {
         digits: dig,
@@ -538,8 +486,9 @@
      * Progressive 16→4→1. Returns summed GPU ms for all three passes.
      * Each finer step reuses 1/16 exact ancestors (4× scale) from the coarser pass.
      * Interior skip uses eroded coarse mask; off for export goldens.
+     * reuseEscaped: copy exterior from prev_screen when only imax grew.
      */
-    async function gpuProgressive(prepared, imax, viewAim, gen) {
+    async function gpuProgressive(prepared, imax, viewAim, gen, reuseEscaped = false) {
       const frame = {
         rotor: [Math.sin(viewAim.phi || 0), Math.cos(viewAim.phi || 0)],
         center: [prepared.view.offsetX, prepared.view.offsetY],
@@ -549,6 +498,10 @@
         blaBuffer: prepared.blaBuffer,
         squareRadius: 65536.0,
       };
+      // Keep last full-res in prev_screen for underlay + exterior reuse.
+      if (reuseEscaped) {
+        commitScreenToPrev();
+      }
       // Drop stale 1×1 so transition underlay is not covered by the old frame.
       renderer.beginProgressive();
       screenReady = false;
@@ -564,6 +517,7 @@
           reusePrev: stride < 16,
           // Fixture capture must match full PT (no solid-guess fill).
           skipInterior: stride < 16 && !exportLognu,
+          reuseEscaped,
         });
         await renderer.device.queue.onSubmittedWorkDone();
         if (dead || gen !== drawGen) {
@@ -598,7 +552,6 @@
       const key = aimKey(snap);
       const sameView = cachedOrigin && cachedAimKey === key;
 
-      const itersBefore = prevIters;
       let imax = prevIters;
       if (!sameView) {
         imax = autoIterations(snap, prevIters, { maxIters: MAX_ITERS, minIters: 2048, grid: 8 });
@@ -610,31 +563,30 @@
         imax = exportLognu ? itersOverride : Math.max(imax, itersOverride);
       }
       imax = Math.min(MAX_ITERS, imax);
-      // Crossing 60k upward (zoom auto-iters / first load) → BLA; skipped when export locks mode.
-      if (!lockMode && itersBefore <= AUTO_BLA_ITERS && imax > AUTO_BLA_ITERS && showMode !== 'BLA') {
-        showMode = 'BLA';
-        preparedCache.key = null;
-        preparedCache.entry = null;
+      // Auto PT↔BLA by zoom depth (|hx| ≤ 1e-20); skipped when export/hash/footer pins mode.
+      if (!lockMode && !modePinned) {
+        const nextMode = shouldAutoBla(snap.hx) ? 'BLA' : 'PT';
+        if (nextMode !== showMode) {
+          showMode = nextMode;
+          preparedCache.key = null;
+          preparedCache.entry = null;
+        }
       }
       prevIters = imax;
       showIters = imax;
       showDigits = dig;
 
-      if (!sameView) {
-        // Progressive will refill screen; keep prev_screen for transition underlay.
-      }
+      // Same view + higher imax → skip already-escaped pixels from last frame.
+      const refineEscaped = sameView && screenImax > 0 && imax > screenImax && !exportLognu;
 
       let originInfo;
-      // Prep = scout/search (GPU+CPU) → full-res orbit/BLA prepare (CPU).
-      const tPrep0 = performance.now();
+      // CPU = scout/search → full-res orbit/BLA prepare.
+      const tCpu0 = performance.now();
       if (sameView) {
         originInfo = { origin: cachedOrigin, method: 'cached', probes: searchProbes };
       } else if (exportLognu) {
-        originInfo = pickOrigin(snap);
-      } else if (searchMethod === 'newton') {
-        originInfo = searchFromNewton(snap, imax, dig);
-      } else if (searchMethod === 'image') {
-        originInfo = searchFromImageOrNewton(snap, imax, dig);
+        // Fixtures: deterministic view-center origin (no scout).
+        originInfo = pickOriginCenter(snap);
       } else {
         try {
           originInfo = await pickOriginViaScout(imax, dig, snap);
@@ -649,20 +601,20 @@
 
       if (dead || gen !== drawGen) return;
 
-      let prepMs = 0;
+      let cpuMs = 0;
       let gpuMs = 0;
       try {
         // Let transition/time-color paint a couple frames before heavy CPU prepare.
         presentOnce();
         await yieldFrame();
         const preparedSnap = prepareForOrigin(originInfo.origin, imax, dig, snap);
-        prepMs = sameView ? 0 : (performance.now() - tPrep0);
-        // Scout/prep done — show prep only until the last progressive lands.
-        showTiming = `${prepMs | 0}ms prep`;
+        cpuMs = sameView ? 0 : (performance.now() - tCpu0);
+        // Scout/CPU done — show cpu only until the last progressive lands.
+        showTiming = `${cpuMs | 0}ms cpu`;
         presentOnce();
         await yieldFrame();
 
-        gpuMs = await gpuProgressive(preparedSnap, imax, snap, gen);
+        gpuMs = await gpuProgressive(preparedSnap, imax, snap, gen, refineEscaped);
         if (gpuMs < 0 || dead || gen !== drawGen) {
           commitAimChrome();
           scheduleDraw();
@@ -670,6 +622,7 @@
         }
 
         screenReady = true;
+        screenImax = imax;
         firstFrame = false;
         // Always remember what aim the new screen texture was baked at.
         screenAim = floatAim(snap);
@@ -691,21 +644,21 @@
         syncLocLabels(aim);
         clearOverlay();
 
-        if (!sameView || exportLognu) {
-          const buf = await storeGbuffer(snap);
+        if (exportLognu) {
+          const buf = await renderer.readGbuffer();
           if (dead || gen !== drawGen) {
             commitAimChrome();
             scheduleDraw();
             return;
           }
-          if (exportLognu && buf) {
+          if (buf) {
             window.__gbufferCapture = {
               rgba: buf.data,
               width: buf.width,
               height: buf.height,
               maxIters: imax,
               mode: showMode,
-              prepMs: prepMs | 0,
+              cpuMs: cpuMs | 0,
               gpuMs: gpuMs | 0,
               refMs: preparedSnap.refMs | 0,
               blaMs: preparedSnap.blaMs | 0,
@@ -713,8 +666,8 @@
             };
           }
         }
-        // Final: prep (scout→orbit) + last progressive pass only.
-        showTiming = `${prepMs | 0}ms prep + ${gpuMs | 0}ms gpu`;
+        // Final: cpu (scout→orbit) + progressive GPU passes.
+        showTiming = `${cpuMs | 0}ms cpu + ${gpuMs | 0}ms gpu`;
         persistUrl();
       } catch (err) {
         const msg = String(err && err.message ? err.message : err);
@@ -905,6 +858,7 @@
     onReset = () => {
       aim = DEFAULT_AIM();
       coloring = 'smooth';
+      modePinned = false;
       showMode = 'PT';
       prevIters = 2048;
       itersOverride = null;
@@ -913,6 +867,7 @@
       showDigits = digitsForScale(aim.hx);
       clearRefCache();
       screenReady = false;
+      screenImax = 0;
       prevScreenAim = null;
       screenAim = null;
       firstFrame = true;
@@ -930,12 +885,14 @@
         if (!location.hash || location.hash === '#') {
           aim = DEFAULT_AIM();
           coloring = 'smooth';
+          modePinned = false;
           showMode = 'PT';
           prevIters = 2048;
           itersOverride = null;
           showIters = 2048;
           digitBoost = 0;
           showDigits = digitsForScale(aim.hx);
+          screenImax = 0;
           prevPhi = null;
           clearRefCache();
           beginAimTransition(aim);
@@ -953,17 +910,19 @@
       } else {
         itersOverride = null;
       }
-      showMode = next.mode === 'BLA'
-          || (!lockMode && next.iters != null && next.iters > AUTO_BLA_ITERS)
-        ? 'BLA'
-        : 'PT';
+      if (lockMode || hashHasMode(location.hash)) {
+        modePinned = !lockMode;
+        showMode = next.mode === 'BLA' ? 'BLA' : 'PT';
+      } else {
+        modePinned = false;
+        showMode = shouldAutoBla(next.hx) ? 'BLA' : 'PT';
+      }
       prevPhi = null;
       cachedOrigin = null;
       cachedAimKey = null;
       preparedCache.key = null;
       preparedCache.entry = null;
       searchProbes = [];
-      // Keep prevGbuffer so the new URL can still probe the last image.
       beginAimTransition(aim);
       syncLocLabels(aim);
       scheduleDraw();
@@ -975,12 +934,6 @@
         itersOverride = Math.min(MAX_ITERS, Math.max(base + 2000, Math.ceil(base * 1.5)));
       } else {
         itersOverride = Math.max(2048, Math.floor(base / 1.5));
-      }
-      // Crossing 60k upward via +/- → BLA; skipped when export locks mode.
-      if (!lockMode && base <= AUTO_BLA_ITERS && itersOverride > AUTO_BLA_ITERS && showMode !== 'BLA') {
-        showMode = 'BLA';
-        preparedCache.key = null;
-        preparedCache.entry = null;
       }
       prevIters = itersOverride;
       showIters = itersOverride;
@@ -1001,23 +954,6 @@
 
     onColoringChange = () => {
       persistUrl();
-    };
-
-    onModeChange = () => {
-      preparedCache.key = null;
-      preparedCache.entry = null;
-      persistUrl();
-      scheduleDraw();
-    };
-
-    onSearchChange = () => {
-      pendingWinner = null;
-      cachedOrigin = null;
-      cachedAimKey = null;
-      preparedCache.key = null;
-      preparedCache.entry = null;
-      if (exportLognu) searchMethod = 'image';
-      scheduleDraw();
     };
 
     control.addEventListener('mousedown', onMouseDown);

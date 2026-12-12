@@ -9,7 +9,7 @@
 ## Features
 
 - **Deep zoom past WebGPU float exponent limits (~10⁻³⁸)** — fast arbitrary-precision library on the CPU for reference orbits
-- **WebGPU compute** — WGSL shaders for perturbation rendering (PT) with optional **BLA** skips at high iteration counts
+- **WebGPU compute** — WGSL shaders for perturbation rendering (PT) with optional **BLA** skips (auto when half-width ≤ 10⁻²⁰)
 - **Shareable views** — URL hashes encode centre, scale, iterations, and mode
 - **Interactive controls** — pan/zoom, iteration and digit budgets, smooth / lolipop colouring
 - **Installable PWA** — runs locally in a WebGPU-capable browser
@@ -20,7 +20,7 @@ At shallow scales the explorer behaves like a normal Mandelbrot viewer. At deepe
 
 1. Builds a high-precision **reference orbit** for one centre point (BigDecimal on the CPU)
 2. Renders the rest of the frame as **perturbation deltas** on the GPU
-3. Optionally uses **bivariate linear approximation (BLA)** to skip long stretches of the iteration when the budget is large
+3. Optionally uses **bivariate linear approximation (BLA)** to skip long stretches of the iteration when the view is deep enough (\(|h_x| \le 10^{-20}\); not merely a high iter budget)
 
 That is the same family of techniques used by modern deep-zoom fractal software, adapted for the browser and WebGPU.
 

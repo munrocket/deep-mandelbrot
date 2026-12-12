@@ -9,6 +9,7 @@
  * Progressive 16→4→1: one full-grid dispatch each; reusePrev copies every
  * 4th texel from the coarser pass (1/16), others recalculate.
  * skipInterior: 3×3 eroded coarse mask fills safe interiors without PT.
+ * reuseEscaped: copy exterior from prev_screen when only imax grew.
  *
  * Transition: VS forward_clip places quads. Zoom-in: prev under, new over.
  * Zoom-out: new under, prev over (old view shrinks as inset).
@@ -21,8 +22,9 @@ import {
 } from './shaders.wgsl.js';
 import { bd, sub, toNumber, digitsForScale, rounding } from './bd.js';
 
-// rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+scale/exp/track/stride(16)+canvas/reuse/skip(16)=80
-const COMPUTE_UNIFORM_SIZE = 80;
+// rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+scale/exp/track/stride(16)
+// +canvas/reuse/skip/escaped/pad(16)=96
+const COMPUTE_UNIFORM_SIZE = 96;
 // time/mode/discard/pad(16)+content/aspect(16)+delta/disp(16)+baked/pad(16)=64
 const PRESENT_UNIFORM_SIZE = 64;
 const WINNER_BYTES = 8;
@@ -553,7 +555,7 @@ export async function createRenderer(canvas) {
   function writeComputeUniforms({
     rotor, center, size, imax, orbitLen, squareRadius, width, height, blaEnabled,
     pixelScale, extended, trackWinner, stride, canvasWidth, canvasHeight, reusePrev,
-    skipInterior,
+    skipInterior, reuseEscaped,
   }) {
     const f32 = computeUniformF32;
     const u32 = computeUniformU32;
@@ -586,6 +588,10 @@ export async function createRenderer(canvas) {
     u32[17] = Math.max(1, canvasHeight | 0);
     u32[18] = reusePrev ? 1 : 0;
     u32[19] = skipInterior ? 1 : 0;
+    u32[20] = reuseEscaped ? 1 : 0;
+    u32[21] = 0;
+    u32[22] = 0;
+    u32[23] = 0;
     device.queue.writeBuffer(computeUniformBuffer, 0, computeUniformBytes);
   }
 
@@ -699,7 +705,7 @@ export async function createRenderer(canvas) {
     device.queue.submit([encoder.finish()]);
   }
 
-  function makeComputeBindGroup(extended, storeView, prevView) {
+  function makeComputeBindGroup(extended, storeView, prevView, lastFrameView) {
     return device.createBindGroup({
       layout: (extended ? computePipelineExt : computePipeline).getBindGroupLayout(0),
       entries: [
@@ -709,6 +715,7 @@ export async function createRenderer(canvas) {
         { binding: 3, resource: { buffer: blaBuffer } },
         { binding: 4, resource: { buffer: winnerBuffer } },
         { binding: 5, resource: prevView },
+        { binding: 6, resource: lastFrameView },
       ],
     });
   }
@@ -717,12 +724,14 @@ export async function createRenderer(canvas) {
    * Dispatch one progressive (or scout) compute pass.
    * Progressive: with reusePrev, every 4th texel copies from coarser (1/16).
    * skipInterior (default on with reusePrev): 3×3 eroded coarse mask skips PT.
+   * reuseEscaped: copy exterior from prev_screen (iters-only refine).
    * Scout writes the same coarse_16 texture (winner atomics only need the pass).
    * @param {object} frame
    * @param {{
    *   stride: number,
    *   reusePrev?: boolean,
    *   skipInterior?: boolean,
+   *   reuseEscaped?: boolean,
    *   trackWinner?: boolean,
    *   scout?: boolean,
    * }} opts
@@ -739,11 +748,14 @@ export async function createRenderer(canvas) {
     const trackWinner = !!opts.trackWinner || scout;
     // Never skip while tracking winners (n would stay 0). Default on with reuse.
     const skipInterior = reusePrev && !trackWinner && opts.skipInterior !== false;
+    const reuseEscaped = !scout && !trackWinner && !!opts.reuseEscaped
+      && !!(prevScreenView && hasPrevScreen);
 
     let width;
     let height;
     let storeView;
     let prevView = dummyPrevView;
+    let lastFrameView = dummyPrevView;
     let outStride = stride;
 
     if (scout) {
@@ -776,6 +788,10 @@ export async function createRenderer(canvas) {
       }
     }
 
+    if (reuseEscaped) {
+      lastFrameView = prevScreenView;
+    }
+
     const prep = uploadFrame(frame);
     const imax = trackWinner
       ? Math.max(1, Math.min(SCOUT_IMAX_CAP, frame.imax | 0))
@@ -801,9 +817,10 @@ export async function createRenderer(canvas) {
       canvasHeight: scout ? height : canvasH,
       reusePrev,
       skipInterior,
+      reuseEscaped,
     });
 
-    const bindGroup = makeComputeBindGroup(prep.extended, storeView, prevView);
+    const bindGroup = makeComputeBindGroup(prep.extended, storeView, prevView, lastFrameView);
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();
     pass.setPipeline(prep.extended ? computePipelineExt : computePipeline);
@@ -1034,7 +1051,7 @@ export async function createRenderer(canvas) {
     return { width, height, presentMode: useTransition ? PRESENT_MODE_TRANSITION : PRESENT_MODE_STATIC };
   }
 
-  /** Read screen (full-res) for image-search / export. */
+  /** Read screen (full-res) for export capture. */
   async function readGbuffer() {
     if (lost) throw new Error(lostReason || 'GPU device lost');
     if (!screen || !hasScreen) return null;

@@ -178,7 +178,7 @@ export async function openSafariSession(driver, opts = {}) {
           height: c.height,
           maxIters: c.maxIters,
           mode: c.mode,
-          prepMs: c.prepMs,
+          cpuMs: c.cpuMs,
           gpuMs: c.gpuMs,
         };
       });

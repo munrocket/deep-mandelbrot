@@ -11,7 +11,7 @@ Progressive Mandelbrot deep-zoom POIs (L1 easy → L6 ~1e-150).
 - `e2e/e2e.mjs` — snapshot old goldens → recapture → regression (`npm run test:e2e`; BLA↔PT via `test:bla`)
 - `e2e/make-screenshots.mjs` — Playwright capture → goldens
 - `e2e/screenshots/<id>-BLA.png` / `<id>-PT.png` — regenerated goldens (160×120)
-- `e2e/screenshots/timings.json` — prep/gpu ms per fixture/mode from capture
+- `e2e/screenshots/timings.json` — cpu/gpu ms per fixture/mode from capture
 
 ## Capture G-buffer `lognu` (console)
 
@@ -21,7 +21,7 @@ npm run test:e2e -- --only=l4-spine  # recapture + compare to previous
 npm run make-screenshots -- --only=l4-spine
 ```
 
-Opens `?export=lognu#…&mode=bla|pt` (forces **160×120**, locks hash mode so AUTO_BLA does not promote PT). The app exposes raw `window.__gbufferCapture`; `make-screenshots` contrast-stretches exterior `[lognuMin, lognuMax] → [1, 255]` (interior = 0) and writes PNGs under `e2e/screenshots/`.
+Opens `?export=lognu#…&mode=bla|pt` (forces **160×120**, locks hash mode so interactive auto-BLA by \(|h_x|\le10^{-20}\) does not override). The app exposes raw `window.__gbufferCapture`; `make-screenshots` contrast-stretches exterior `[lognuMin, lognuMax] → [1, 255]` (interior = 0) and writes PNGs under `e2e/screenshots/`.
 
 
 ## Verification loop (per band)

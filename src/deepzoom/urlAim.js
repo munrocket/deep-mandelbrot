@@ -3,6 +3,7 @@
  *   #x=…&y=…&scale=…&phi=…&c=lolipop&iters=…&mode=bla
  * scale is half-width. Aspect (hy) is fixed on draw.
  * Default view (-0.75, 0, scale=3, smooth, PT, no iters override) → empty hash.
+ * Interactive auto-BLA is scale-based (|hx| ≤ 1e-20); hash mode= pins the choice.
  */
 import { bd, BD0, add, rounding, digitsForScale, toNumber } from './bd.js';
 
@@ -19,6 +20,17 @@ function normalizeColoring(v) {
 function normalizeMode(v) {
   const s = String(v || '').toUpperCase();
   return s === 'BLA' ? 'BLA' : DEFAULT_MODE;
+}
+
+/** True when the hash explicitly sets mode= (vs absent → auto by scale). */
+export function hashHasMode(hash) {
+  const raw = String(hash || '').replace(/^#/, '');
+  if (!raw) return false;
+  try {
+    return new URLSearchParams(raw).has('mode');
+  } catch {
+    return false;
+  }
 }
 
 /** Compact scientific form that keeps the rounded significant digits. */

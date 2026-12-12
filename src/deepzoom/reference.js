@@ -156,6 +156,21 @@ export function computeReference(Cx, Cy, maxIters, opts = {}) {
   return computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2);
 }
 
+/**
+ * Continue a reference that hit its previous iteration cap (same C/digits).
+ * No-op when the orbit is already long enough or the reference escaped early.
+ *
+ * @param {ReturnType<typeof computeReferenceFixed>} ref
+ * @param {number} maxIters
+ * @param {{ escapeR2?: number }} [opts]
+ */
+export function extendReference(ref, maxIters, opts = {}) {
+  if (!ref || !ref._fp || !(maxIters > ref.M)) return ref;
+  // Escaped early relative to the budget that produced this orbit — nothing to add.
+  if (ref.M < (ref._fp.budget | 0)) return ref;
+  return extendReferenceFixed(ref, maxIters, opts.escapeR2 ?? ref._fp.escapeR2);
+}
+
 /** Fast binary fixed-point BigInt orbit (no derivatives). */
 function computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2) {
   // Same significant precision as decimal digits, plus a few guard bits.
@@ -205,6 +220,82 @@ function computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2) {
     M,
     C: C(bd(Cx), bd(Cy)),
     digits,
+    // Continuation state for extendReference (same C / digits / bits).
+    _fp: {
+      bits,
+      Cx0,
+      Cy0,
+      Zx,
+      Zy,
+      escapeR2,
+      budget: maxIters,
+    },
+  };
+}
+
+/** Append samples onto a cap-hit reference from its saved fixed-point state. */
+function extendReferenceFixed(ref, maxIters, escapeR2) {
+  const { bits, Cx0, Cy0 } = ref._fp;
+  let Zx = ref._fp.Zx;
+  let Zy = ref._fp.Zy;
+  const B = BigInt(bits);
+  const half = 1n << (B - 1n);
+  const mask = (1n << B) - 1n;
+  const fastDrop = bits > 53 ? BigInt(bits - 53) : 0n;
+  const fastScale = bits > 53 ? 2 ** -53 : 2 ** -bits;
+  const fastMin = 1n << BigInt(Math.max(0, bits - 40));
+  const POST_BAILOUT = 10;
+
+  const Zxa = new Float64Array(maxIters);
+  const Zya = new Float64Array(maxIters);
+  Zxa.set(ref.Zx);
+  Zya.set(ref.Zy);
+
+  let M = ref.M;
+  let nMax = maxIters;
+  // Advance once past the last stored sample, then continue the usual loop.
+  {
+    const xx = mulBin(Zx, Zx, B, half, mask);
+    const yy = mulBin(Zy, Zy, B, half, mask);
+    const xy = mulBin(Zx, Zy, B, half, mask);
+    Zx = xx - yy + Cx0;
+    Zy = xy + xy + Cy0;
+  }
+
+  for (let i = M; i < nMax; i++) {
+    const zx = binToNumber(Zx, bits, fastDrop, fastScale, fastMin);
+    const zy = binToNumber(Zy, bits, fastDrop, fastScale, fastMin);
+    Zxa[i] = zx;
+    Zya[i] = zy;
+    M = i + 1;
+
+    if (nMax === maxIters && zx * zx + zy * zy >= escapeR2) {
+      nMax = Math.min(maxIters, i + 1 + POST_BAILOUT);
+    }
+    if (i + 1 >= nMax) break;
+
+    const xx = mulBin(Zx, Zx, B, half, mask);
+    const yy = mulBin(Zy, Zy, B, half, mask);
+    const xy = mulBin(Zx, Zy, B, half, mask);
+    Zx = xx - yy + Cx0;
+    Zy = xy + xy + Cy0;
+  }
+
+  return {
+    Zx: Zxa.subarray(0, M),
+    Zy: Zya.subarray(0, M),
+    M,
+    C: ref.C,
+    digits: ref.digits,
+    _fp: {
+      bits,
+      Cx0,
+      Cy0,
+      Zx,
+      Zy,
+      escapeR2,
+      budget: maxIters,
+    },
   };
 }
 

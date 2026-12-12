@@ -4,12 +4,9 @@
   export let showMode = 'PT';
   export let showTiming = '…';
   export let coloring = 'smooth';
-  export let searchMethod = 'scouts';
   export let onBumpIters = (_dir) => {};
   export let onBumpDigits = (_dir) => {};
   export let onColoringChange = () => {};
-  export let onModeChange = () => {};
-  export let onSearchChange = () => {};
 </script>
 
 <!-- Avoid Bulma's .footer (huge padding); keep a flat status bar. -->
@@ -41,34 +38,7 @@
     </select>
   </div>
 
-  <div class="tweak" title="Perturbation only (PT) or with BLA skips">
-    <span class="tweak-label">mode</span>
-    <select
-      class="tweak-select"
-      bind:value={showMode}
-      on:change={() => onModeChange()}
-      aria-label="Algorithm mode"
-    >
-      <option value="PT">PT</option>
-      <option value="BLA">BLA</option>
-    </select>
-  </div>
-
-  <div class="tweak" title="Reference search: scouts, previous image, or Newton–Raphson">
-    <span class="tweak-label">search</span>
-    <select
-      class="tweak-select"
-      bind:value={searchMethod}
-      on:change={() => onSearchChange()}
-      aria-label="Reference search method"
-    >
-      <option value="scouts">scouts</option>
-      <option value="image">image</option>
-      <option value="newton">newton</option>
-    </select>
-  </div>
-
-  <div class="hud">{showTiming}</div>
+  <div class="hud" title="Algorithm mode and last frame timing">{showMode}: {showTiming}</div>
 </footer>
 
 <style>

@@ -15,6 +15,7 @@ import { ARITH_F32E } from './f32e.wgsl.js';
  * Progressive 16→4→1: one full-grid dispatch per stride; every 4th texel
  * copies from the coarser pass (1/16 reuse), others recalculate.
  * With skip_interior, a 3×3 eroded coarse mask fills safe interiors without PT.
+ * With reuse_escaped, exteriors copy from last_frame (iters-only refine).
  * Present: one or two content quads; VS forward-maps baked → display aim.
  *
  */
@@ -44,6 +45,10 @@ struct ComputeUniforms {
   canvas_h: u32,       // real canvas height
   reuse_prev: u32,     // 1 → every-4th texel copies from prev_tex (1/16)
   skip_interior: u32,  // 1 → 3×3 eroded coarse mask skips safe interiors
+  reuse_escaped: u32,  // 1 → copy exterior from last_frame (iters-only refine)
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
 };
 
 // Scout / feedback: race-free packed winner (8 bytes).
@@ -66,6 +71,8 @@ const WIN_INDEX_MASK: u32 = 0xFFFFu;   // 16-bit index → max 65535
 @group(0) @binding(4) var<storage, read_write> winner: Winner;
 // Previous coarser pass (or 1×1 dummy). Sampled when reuse_prev != 0.
 @group(0) @binding(5) var prev_tex: texture_2d<f32>;
+// Prior full-res frame. Sampled when reuse_escaped != 0 (iters bump).
+@group(0) @binding(6) var last_frame: texture_2d<f32>;
 
 const BLA_HEADER_U32: u32 = 68u; // 4 + 64
 // Cap BLA applications (between unlimited and strict 1024) for deep high-iter views.
@@ -220,6 +227,13 @@ fn cs_main(
 
   if (in_bounds) {
   let coord = vec2i(i32(gid.x), i32(gy));
+  // Screen pixel for pass_SxS texel (i,j) is (i*S, j*S). Clip ±1 spans the
+  // canvas (not padded tex) so the aim center stays at the canvas center.
+  // Scout uses stride=1 with canvas_w=width (scout grid = full view).
+  let stride = max(u.stride, 1u);
+  let cw = max(u.canvas_w, 1u);
+  let ch = max(u.canvas_h, 1u);
+
   // 4× finer than prev: pass texel (4i,4j) == prev (i,j) → 1/16 copy.
   if (u.reuse_prev != 0u && (gid.x & 3u) == 0u && (gy & 3u) == 0u) {
     let prev = textureLoad(prev_tex, vec2i(i32(gid.x >> 2u), i32(gy >> 2u)), 0);
@@ -227,13 +241,21 @@ fn cs_main(
     did_reuse = true;
   }
 
+  // Iters-only refine: exterior (a≥0.5) is invariant when only imax grows.
+  if (!did_reuse && u.reuse_escaped != 0u) {
+    let lx = i32(gid.x * stride);
+    let ly = i32(gy * stride);
+    let lf_dims = vec2i(textureDimensions(last_frame, 0));
+    if (lx >= 0 && ly >= 0 && lx < lf_dims.x && ly < lf_dims.y) {
+      let prev = textureLoad(last_frame, vec2i(lx, ly), 0);
+      if (prev.a >= 0.5) {
+        textureStore(gbuffer, coord, prev);
+        did_reuse = true;
+      }
+    }
+  }
+
   if (!did_reuse) {
-  // Screen pixel for pass_SxS texel (i,j) is (i*S, j*S). Clip ±1 spans the
-  // canvas (not padded tex) so the aim center stays at the canvas center.
-  // Scout uses stride=1 with canvas_w=width (scout grid = full view).
-  let stride = max(u.stride, 1u);
-  let cw = max(u.canvas_w, 1u);
-  let ch = max(u.canvas_h, 1u);
   let sx = f32(gid.x * stride) + 0.5;
   let sy = f32(gy * stride) + 0.5;
   // Padding past the canvas: leave empty so present never samples junk.

@@ -3,7 +3,7 @@
  * perturbation + BLA (GPU). Series approximation is intentionally omitted.
  */
 export { bd, rounding, digitsForScale, toNumber, add, sub, mul, div, trimToDigits } from './bd.js';
-export { searchOriginFromPrevImage, searchOriginNewtonRaphson, autoIterations } from './search.js';
+export { searchOriginNewtonRaphson, autoIterations } from './search.js';
 export {
   originFromScoutPixel,
   shouldUpgradeOrigin,
@@ -11,13 +11,14 @@ export {
 } from './scout.js';
 
 import { bd, sub, div, rounding, digitsForScale, toNumber, trimToDigits } from './bd.js';
-import { computeReference, packOrbitArray, itersForScale } from './reference.js';
+import { computeReference, extendReference, packOrbitArray, itersForScale } from './reference.js';
 import { buildBLA, packBLABuffer } from './bla.js';
 
 /** Cache key for reusable reference orbit + BLA (view offsets recomputed separately). */
-function preparedCacheKey(origin, maxIters, digits) {
+function preparedCacheKey(origin, digits) {
   // Use BD strings — bare toNumber(origin) collapses distinct ultra-deep centers.
-  return `${bd(origin.x).toString()}|${bd(origin.y).toString()}|${maxIters | 0}|${digits | 0}`;
+  // maxIters is not part of the key: higher budgets extend the cached orbit.
+  return `${bd(origin.x).toString()}|${bd(origin.y).toString()}|${digits | 0}`;
 }
 
 /**
@@ -31,6 +32,19 @@ export function blaEpsForScale(_hx) {
 /** BLA minLevel: pack from level 0 (1-step) like Fraktaler table construction. */
 export function blaMinLevelForScale(_hx) {
   return 0;
+}
+
+/**
+ * Auto-BLA when view |c| is small enough for skips to amortize O(M) table build.
+ * Single-step R ≈ ε|A| − |c|/|A| (Fraktaler-3 / mathr); shallow |c| kills radii.
+ * Depth gate (~L≥20), not iter budget — matches Very Plotter scale auto-BLA.
+ */
+export const AUTO_BLA_SCALE = 1e-20;
+
+/** @param hx view half-width (number or BigDecimal) */
+export function shouldAutoBla(hx) {
+  const s = Math.abs(typeof hx === 'number' ? hx : toNumber(bd(hx)));
+  return Number.isFinite(s) && s > 0 && s <= AUTO_BLA_SCALE;
 }
 
 function viewFromAim(aim, origin, digits) {
@@ -71,8 +85,9 @@ function viewCAbs(view) {
  * Main reference defaults to view center (not peak-blob search).
  *
  * Pass `opts.cache` (object with `.entry` / `.key`) to reuse orbit+BLA when
- * origin+imax+digits match; only view offsets are refreshed. BLA is rebuilt
- * if view |c| grows beyond the cAbs used to build the cached table.
+ * origin+digits match; only view offsets are refreshed. Higher maxIters
+ * extends the cached orbit. BLA is rebuilt if view |c| grows beyond the
+ * cAbs used to build the cached table.
  *
  * @param {{ x, y, hx, hy }} aim
  * @param {number} maxIters  reference + GPU iteration budget
@@ -88,16 +103,21 @@ export function prepareView(aim, maxIters, opts = {}) {
     origin = { x: trimToDigits(aim.x, digits), y: trimToDigits(aim.y, digits) };
   }
 
-  const key = preparedCacheKey(origin, maxIters, digits);
+  const key = preparedCacheKey(origin, digits);
   const cache = opts.cache || null;
-  const viewEarly = (cache && cache.key === key && cache.entry)
+  const cacheMatch = !!(cache && cache.key === key && cache.entry);
+  const cachedRef = cacheMatch ? cache.entry.ref : null;
+  const needExtend = !!(cachedRef && maxIters > cachedRef.M
+    && cachedRef.M >= (cache.entry.maxIters | 0));
+  const viewEarly = cacheMatch
     ? viewFromAim(aim, cache.entry.origin, digits)
     : null;
   const cAbsEarly = viewEarly
     ? (opts.blaCAbs != null ? opts.blaCAbs : viewCAbs(viewEarly))
     : null;
-  // Reuse orbit+BLA only when |c| bound has not grown past the baked cAbs.
-  if (viewEarly && cAbsEarly != null) {
+  // Reuse orbit+BLA only when |c| bound has not grown past the baked cAbs
+  // and the cached orbit is already long enough (no extend needed).
+  if (viewEarly && cAbsEarly != null && !needExtend) {
     const baked = cache.entry.blaCAbs ?? 0;
     const cAbsOk = !(cAbsEarly > baked * 1.25);
     const wantBla = opts.useBla === true && maxIters >= 4096;
@@ -134,12 +154,15 @@ export function prepareView(aim, maxIters, opts = {}) {
   let ref;
   let orbit;
   let refMs;
-  const cacheHitRef = !!(cache && cache.key === key && cache.entry && cache.entry.ref);
+  const cacheHitRef = !!(cachedRef && !needExtend);
   if (cacheHitRef) {
     // Orbit still valid; only BLA radii need a tighter |c| bound.
-    ref = cache.entry.ref;
+    ref = cachedRef;
     orbit = cache.entry.orbit;
     refMs = 0;
+  } else if (needExtend) {
+    ref = extendReference(cachedRef, maxIters, { escapeR2: opts.escapeR2 });
+    refMs = performance.now() - t0;
   } else {
     ref = computeReference(origin.x, origin.y, maxIters, {
       digits,
