@@ -5,7 +5,11 @@
     autoIterations, searchOriginFromPrevImage, searchOriginNewtonRaphson,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep,
   } from './deepzoom/index.js';
-  import { createRenderer } from './deepzoom/webgpu.js';
+  import {
+    createRenderer,
+    PRESENT_MODE_STATIC,
+    PRESENT_MODE_TRANSITION,
+  } from './deepzoom/webgpu.js';
   import { readAimFromLocation, writeAimToLocation, parseAim, formatXY, formatScalePhi } from './deepzoom/urlAim.js';
 
   const MAX_ITERS = 10000000;
@@ -156,22 +160,7 @@
       };
     }
 
-    const DRAW_DEBOUNCE_MS = 80;
-    const WHEEL_DEBOUNCE_MS = 350;
-
-    function runDraw() {
-      return draw().catch((err) => {
-        console.error(err);
-        showTiming = String(err.message || err);
-      });
-    }
-
-    // Single full-res pass after debounce (no low-res preview).
-    scheduleDraw = () => {
-      if (!renderer) return;
-      clearTimeout(redrawTimer);
-      redrawTimer = setTimeout(() => runDraw(), DRAW_DEBOUNCE_MS);
-    };
+    const WHEEL_DEBOUNCE_MS = 120;
 
     function aimKey(a) {
       return `${a.x}|${a.y}|${a.hx}|${a.phi || 0}`;
@@ -198,6 +187,150 @@
         phi: a.phi || 0,
       };
     }
+
+    /** Canvas W/H — same aspect draw() uses for hy = hx / ratio. */
+    function viewAspect() {
+      const w = control.clientWidth || control.width || 1;
+      const h = control.clientHeight || control.height || 1;
+      return w / Math.max(1, h);
+    }
+
+    /**
+     * Present/transition aim: f64 x/y for lerp display + BD limbs for Δc upload
+     * (forward map must not subtract absolute centers in f32).
+     * Always hy = hx / aspect so warp matches compute (URL aims often have hy=hx).
+     */
+    function floatAim(a) {
+      const xBd = a.xBd != null ? a.xBd : bd(a.x);
+      const yBd = a.yBd != null ? a.yBd : bd(a.y);
+      const x = toNumber(xBd);
+      const y = toNumber(yBd);
+      const hxRaw = toNumber(a.hx);
+      const hx = Number.isFinite(hxRaw) && hxRaw !== 0 ? hxRaw : 1;
+      const aspect = viewAspect();
+      return {
+        x: Number.isFinite(x) ? x : 0,
+        y: Number.isFinite(y) ? y : 0,
+        xBd,
+        yBd,
+        hx,
+        hy: hx / aspect,
+        phi: a.phi || 0,
+      };
+    }
+
+    /** Float aim baked into prev_screen (transition underlay). */
+    let prevScreenAim = null;
+    /** Float aim baked into current screen texture (updated every finished 1×1). */
+    let screenAim = null;
+    /** Eased float aim (display camera for VS forward-map warp). */
+    let displayAim = floatAim(aim);
+    let transitionFrom = null;
+    let transitionTo = null;
+    let transitionStart = 0;
+    let transitionDuration = 0;
+    let transitionActive = false;
+    let screenReady = false;
+    let firstFrame = true;
+
+    function easeInOutQuad(t) {
+      const x = Math.max(0, Math.min(1, t));
+      return x < 0.5 ? 2 * x * x : 1 - ((-2 * x + 2) ** 2) / 2;
+    }
+
+    /** Map |hx| in [1e-45, 1e-1] → duration [8000, 1000] ms. */
+    function transitionDurationMs(hx) {
+      const s = Math.abs(typeof hx === 'number' ? hx : toNumber(hx));
+      if (!(s > 0) || !Number.isFinite(s)) return 2000;
+      const logS = Math.log10(Math.max(1e-45, Math.min(1e-1, s)));
+      const t = (logS - (-1)) / (-45 - (-1));
+      return 1000 + Math.max(0, Math.min(1, t)) * (8000 - 1000);
+    }
+
+    function lerpAim(a, b, t) {
+      // Relative to `a` as origin — keeps deep Δc out of absolute f64 cancellation.
+      const dig = Math.max(
+        16,
+        digitsForScale(Math.min(Math.abs(a.hx), Math.abs(b.hx)) || 1e-16),
+      );
+      const r = rounding(dig);
+      const ax = a.xBd != null ? a.xBd : bd(a.x);
+      const ay = a.yBd != null ? a.yBd : bd(a.y);
+      const dx = sub(b.xBd != null ? b.xBd : bd(b.x), ax, r);
+      const dy = sub(b.yBd != null ? b.yBd : bd(b.y), ay, r);
+      const xBd = add(ax, mul(dx, bd(t), r), r);
+      const yBd = add(ay, mul(dy, bd(t), r), r);
+      const hx = a.hx + (b.hx - a.hx) * t;
+      return {
+        x: toNumber(xBd),
+        y: toNumber(yBd),
+        xBd,
+        yBd,
+        hx,
+        hy: hx / viewAspect(),
+        phi: (a.phi || 0) + ((b.phi || 0) - (a.phi || 0)) * t,
+      };
+    }
+
+    /** Copy finished screen → prev_screen and keep both aim labels in sync. */
+    function commitScreenToPrev() {
+      if (!renderer || !renderer.hasScreen || !screenAim) return;
+      renderer.commitPrevScreen();
+      prevScreenAim = { ...screenAim };
+    }
+
+    function beginAimTransition(nextAim) {
+      const fromLive = transitionActive && displayAim
+        ? displayAim
+        : (screenAim || prevScreenAim || floatAim(aim));
+      transitionFrom = { ...fromLive };
+      transitionTo = floatAim(nextAim);
+      transitionStart = performance.now();
+      transitionDuration = transitionDurationMs(transitionTo.hx);
+      transitionActive = true;
+      displayAim = { ...transitionFrom };
+      // Snapshot current screen (labeled by screenAim) into prev underlay.
+      commitScreenToPrev();
+    }
+
+    function updateDisplayAim(now = performance.now()) {
+      if (!transitionActive || !transitionFrom || !transitionTo) {
+        displayAim = floatAim(aim);
+        return;
+      }
+      const t = transitionDuration > 0
+        ? easeInOutQuad((now - transitionStart) / transitionDuration)
+        : 1;
+      if (t >= 1) {
+        displayAim = { ...transitionTo };
+        transitionActive = false;
+        // Transition done: refresh prev from latest screen so the next zoom warps correctly.
+        commitScreenToPrev();
+        return;
+      }
+      displayAim = lerpAim(transitionFrom, transitionTo, t);
+    }
+
+    function resolvePresentMode() {
+      if (!renderer || !renderer.hasPrevScreen) return PRESENT_MODE_STATIC;
+      // Stay on two-quad transition while tweening or until 1×1 has landed.
+      if (transitionActive || !renderer.hasScreen) return PRESENT_MODE_TRANSITION;
+      return PRESENT_MODE_STATIC;
+    }
+
+    function runDraw() {
+      return draw().catch((err) => {
+        console.error(err);
+        showTiming = String(err.message || err);
+      });
+    }
+
+    // Kick progressive render immediately on committed aim changes.
+    scheduleDraw = () => {
+      if (!renderer) return;
+      clearTimeout(redrawTimer);
+      runDraw();
+    };
 
     /** 10×10 probes into previous G-buffer (interior 2×2, else max-lognu) — no Mandelbrot. */
     function searchFromPrevImage(viewAim = aim) {
@@ -247,7 +380,7 @@
      * @param viewAim aim snapshot for this pass (live `aim` may move during awaits)
      */
     async function pickOriginViaScout(imax, dig, viewAim = aim) {
-      // Match webgpu scout ceiling (packed 18-bit iter + interactive budget).
+      // Match webgpu scout ceiling (16-bit packed iter).
       const scoutImax = Math.min(imax | 0, 65535);
       const hxNow = Math.abs(toNumber(bd(viewAim.hx)));
       const zoomIn = Number.isFinite(prevHx) && prevHx > 0 && Number.isFinite(hxNow)
@@ -255,6 +388,7 @@
       const centerOrigin = { x: bd(viewAim.x), y: bd(viewAim.y) };
 
       // Temporal reuse: previous scout winner still deep → use directly (not on zoom-in).
+      // Cached path still counts as scout time = 0 (no GPU/CPU work).
       if (
         !zoomIn
         && pendingWinner
@@ -278,14 +412,13 @@
       } else if (cachedOrigin) {
         seedOrigin = cachedOrigin;
       } else {
-        const seed = searchFromPrevImage(viewAim);
-        seedOrigin = seed ? seed.origin : centerOrigin;
+        seedOrigin = centerOrigin;
       }
 
-      // Orbit only needs scoutImax for the low-res pass (full-res re-prepares later).
+      // Scout timer: GPU scout + CPU orbit for the seed (folded into scoutMs).
+      const t0 = performance.now();
       const seedPrepared = prepareForOrigin(seedOrigin, scoutImax, dig, viewAim);
       const rotor = [Math.sin(viewAim.phi || 0), Math.cos(viewAim.phi || 0)];
-      const t0 = performance.now();
       renderer.scout({
         rotor,
         center: [seedPrepared.view.offsetX, seedPrepared.view.offsetY],
@@ -297,10 +430,10 @@
       });
       await renderer.device.queue.onSubmittedWorkDone();
       const winner = await renderer.readWinner();
-      const scoutMs = performance.now() - t0;
 
       if (!winner || !(winner.maxIter > 0)) {
-        const fb = searchFromImageOrNewton(viewAim, imax, dig);
+        const fb = searchFromNewton(viewAim, imax, dig);
+        const scoutMs = performance.now() - t0;
         return { origin: fb.origin, method: fb.method || 'newton', probes: fb.probes || [], scoutMs };
       }
 
@@ -321,18 +454,14 @@
         pixelIndex: winner.pixelIndex,
       };
 
-      // Keep seed (center on zoom-in) when upgrade is unsafe or gated out.
       const keepSeed = () => ({
         origin: zoomIn ? centerOrigin : seedPrepared.origin,
         method: zoomIn ? 'center' : 'scout-seed',
         probes: [{ x: found.x, y: found.y }],
-        scoutMs,
+        scoutMs: performance.now() - t0,
         peakIters: winner.maxIter,
       });
 
-      // Gate against scoutImax (not full-frame imax) so ceiling hits still upgrade.
-      // When the full frame needs more iters than the scout budget, a ceiling hit
-      // is ambiguous (many exterior pixels may not have escaped yet) — keep seed.
       const hitScoutCeil = winner.maxIter >= scoutImax - 1;
       if (imax > scoutImax && hitScoutCeil) {
         return { ...keepSeed(), method: 'scout-seed-cap' };
@@ -342,7 +471,7 @@
           origin: pendingWinner.origin,
           method: 'scout',
           probes: [{ x: found.x, y: found.y }],
-          scoutMs,
+          scoutMs: performance.now() - t0,
           peakIters: winner.maxIter,
         };
       }
@@ -375,9 +504,43 @@
       });
     }
 
-    async function gpuRecompute(prepared, imax, viewAim = aim) {
-      const tGpu0 = performance.now();
-      renderer.recompute({
+    /** One present with fresh displayAim + time (keeps coloring alive between GPU waits). */
+    function presentOnce(now = performance.now()) {
+      if (!renderer || dead) return;
+      updateDisplayAim(now);
+      const mode = resolvePresentMode();
+      const disp = displayAim || floatAim(aim);
+      const prevA = mode === PRESENT_MODE_TRANSITION
+        ? (prevScreenAim || transitionFrom || disp)
+        : disp;
+      const nextA = mode === PRESENT_MODE_TRANSITION
+        ? (screenAim || transitionTo || disp)
+        : disp;
+      // Zoom-out: |hx| grows → draw new wide under, old tight over (shrinking inset).
+      const zoomOut = mode === PRESENT_MODE_TRANSITION
+        && Math.abs(nextA.hx) > Math.abs(prevA.hx);
+      renderer.present({
+        time: now * 0.001,
+        colorMode: coloring === 'lolipop' ? 1 : 0,
+        presentMode: mode,
+        displayAim: disp,
+        prevAim: prevA,
+        overlayAim: nextA,
+        zoomOut,
+      });
+    }
+
+    function yieldFrame() {
+      return new Promise((r) => requestAnimationFrame(r));
+    }
+
+    /**
+     * Progressive 8→4→2→1. Returns GPU ms for the *last* pass only (stride 1),
+     * not the full ladder — coarse passes are progressive preview.
+     * Each step is one full-grid dispatch; 4/2/1 reuse even×even via copy.
+     */
+    async function gpuProgressive(prepared, imax, viewAim, gen) {
+      const frame = {
         rotor: [Math.sin(viewAim.phi || 0), Math.cos(viewAim.phi || 0)],
         center: [prepared.view.offsetX, prepared.view.offsetY],
         size: [prepared.view.hx, prepared.view.hy],
@@ -385,9 +548,35 @@
         orbit: prepared.orbit,
         blaBuffer: prepared.blaBuffer,
         squareRadius: 65536.0,
-      });
-      await renderer.device.queue.onSubmittedWorkDone();
-      return performance.now() - tGpu0;
+      };
+      // Drop stale 1×1 so transition underlay is not covered by the old frame.
+      renderer.beginProgressive();
+      screenReady = false;
+      screenAim = null; // overlay falls back to transitionTo until new 1×1 lands
+      const strides = [8, 4, 2, 1];
+      let lastPassMs = 0;
+      for (let i = 0; i < strides.length; i++) {
+        if (dead || gen !== drawGen) return -1;
+        const stride = strides[i];
+        const tPass0 = performance.now();
+        renderer.computePass(frame, {
+          stride,
+          reusePrev: stride < 8,
+        });
+        await renderer.device.queue.onSubmittedWorkDone();
+        if (dead || gen !== drawGen) {
+          renderer.finishPass(0);
+          return -1;
+        }
+        renderer.finishPass(stride);
+        if (stride === 1) {
+          lastPassMs = performance.now() - tPass0;
+          screenReady = true;
+        }
+        presentOnce();
+        await yieldFrame();
+      }
+      return lastPassMs;
     }
 
     async function draw() {
@@ -409,8 +598,6 @@
       const key = aimKey(snap);
       const sameView = cachedOrigin && cachedAimKey === key;
 
-      // CPU: search + orbit + BLA pack. GPU: upload + compute + wait.
-      const tCpu0 = performance.now();
       const itersBefore = prevIters;
       let imax = prevIters;
       if (!sameView) {
@@ -433,12 +620,16 @@
       showIters = imax;
       showDigits = dig;
 
+      if (!sameView) {
+        // Progressive will refill screen; keep prev_screen for transition underlay.
+      }
+
       let originInfo;
-      let scoutMs = 0;
+      // Prep = scout/search (GPU+CPU) → full-res orbit/BLA prepare (CPU).
+      const tPrep0 = performance.now();
       if (sameView) {
         originInfo = { origin: cachedOrigin, method: 'cached', probes: searchProbes };
       } else if (exportLognu) {
-        // Fixtures keep prev-image, then view center, so goldens stay deterministic.
         originInfo = pickOrigin(snap);
       } else if (searchMethod === 'newton') {
         originInfo = searchFromNewton(snap, imax, dig);
@@ -447,10 +638,9 @@
       } else {
         try {
           originInfo = await pickOriginViaScout(imax, dig, snap);
-          scoutMs = originInfo.scoutMs || 0;
         } catch (scoutErr) {
-          console.warn('GPU scout failed, falling back:', scoutErr);
-          originInfo = searchFromImageOrNewton(snap, imax, dig);
+          console.warn('GPU scout failed, falling back to Newton:', scoutErr);
+          originInfo = searchFromNewton(snap, imax, dig);
         }
       }
       if (!sameView) {
@@ -459,18 +649,33 @@
 
       if (dead || gen !== drawGen) return;
 
+      let prepMs = 0;
       let gpuMs = 0;
       try {
-        // Full-res prep against the snap (not live aim — wheel may have moved).
+        // Let transition/time-color paint a couple frames before heavy CPU prepare.
+        presentOnce();
+        await yieldFrame();
         const preparedSnap = prepareForOrigin(originInfo.origin, imax, dig, snap);
-        // Scout GPU time is reported separately — exclude it from cpuMs.
-        const cpuMs = Math.max(0, ((performance.now() - tCpu0) - scoutMs) | 0);
-        gpuMs = await gpuRecompute(preparedSnap, imax, snap);
-        if (dead || gen !== drawGen) {
-          // Zoom moved on: keep chrome in sync and schedule the latest aim.
+        prepMs = sameView ? 0 : (performance.now() - tPrep0);
+        // Scout/prep done — show prep only until the last progressive lands.
+        showTiming = `${prepMs | 0}ms prep`;
+        presentOnce();
+        await yieldFrame();
+
+        gpuMs = await gpuProgressive(preparedSnap, imax, snap, gen);
+        if (gpuMs < 0 || dead || gen !== drawGen) {
           commitAimChrome();
           scheduleDraw();
           return;
+        }
+
+        screenReady = true;
+        firstFrame = false;
+        // Always remember what aim the new screen texture was baked at.
+        screenAim = floatAim(snap);
+        // If the camera has already settled, promote to prev for the next transition.
+        if (!transitionActive) {
+          commitScreenToPrev();
         }
 
         cachedOrigin = { x: bd(preparedSnap.origin.x), y: bd(preparedSnap.origin.y) };
@@ -494,14 +699,13 @@
             return;
           }
           if (exportLognu && buf) {
-            // Raw capture for console tests (PNG/stats live under test/e2e).
             window.__gbufferCapture = {
               rgba: buf.data,
               width: buf.width,
               height: buf.height,
               maxIters: imax,
               mode: showMode,
-              cpuMs,
+              prepMs: prepMs | 0,
               gpuMs: gpuMs | 0,
               refMs: preparedSnap.refMs | 0,
               blaMs: preparedSnap.blaMs | 0,
@@ -509,12 +713,8 @@
             };
           }
         }
-        // Spend order: optional scout → CPU BD prep → full-res GPU (no method tags).
-        const s = scoutMs | 0;
-        const g = gpuMs | 0;
-        showTiming = s > 0
-          ? `${s}ms scout + ${cpuMs}ms cpu + ${g}ms gpu`
-          : `${cpuMs}ms cpu + ${g}ms gpu`;
+        // Final: prep (scout→orbit) + last progressive pass only.
+        showTiming = `${prepMs | 0}ms prep + ${gpuMs | 0}ms gpu`;
         persistUrl();
       } catch (err) {
         const msg = String(err && err.message ? err.message : err);
@@ -529,11 +729,7 @@
     function presentLoop(now) {
       if (dead) return;
       presentRaf = requestAnimationFrame(presentLoop);
-      if (!renderer) return;
-      renderer.present({
-        time: now * 0.001,
-        colorMode: coloring === 'lolipop' ? 1 : 0,
-      });
+      presentOnce(now);
     }
 
     /** Push scale/center to header+URL immediately (deep BLA draws can take seconds). */
@@ -555,16 +751,30 @@
       commitAimChrome();
     }
 
+    function commitAimAndDraw(nextAim) {
+      aim = {
+        x: nextAim.x,
+        y: nextAim.y,
+        hx: nextAim.hx,
+        hy: nextAim.hy,
+        phi: nextAim.phi || 0,
+      };
+      beginAimTransition(aim);
+      commitAimChrome();
+      scheduleDraw();
+    }
+
     function simpleZoom(pos, factor) {
       // Click zoom: center on point then scale.
       const dig = currentDigits(mul(aim.hx, bd(Math.min(factor, 1 / factor))));
       const r = rounding(dig);
-      aim.x = pos.x;
-      aim.y = pos.y;
-      aim.hx = mul(aim.hx, bd(factor), r);
-      aim.hy = mul(aim.hy, bd(factor), r);
-      commitAimChrome();
-      scheduleDraw();
+      commitAimAndDraw({
+        x: pos.x,
+        y: pos.y,
+        hx: mul(aim.hx, bd(factor), r),
+        hy: mul(aim.hy, bd(factor), r),
+        phi: aim.phi || 0,
+      });
     }
 
     function aimZoom(pos, proposed) {
@@ -575,15 +785,13 @@
       ) {
         simpleZoom(mouseDownPos, 1 / 8);
       } else {
-        aim = {
+        commitAimAndDraw({
           x: proposed.x,
           y: proposed.y,
           hx: proposed.hx,
           hy: proposed.hy,
           phi: proposed.phi,
-        };
-        commitAimChrome();
-        scheduleDraw();
+        });
       }
     }
 
@@ -658,13 +866,17 @@
 
     function onWheel(e) {
       e.preventDefault();
-      // Apply zoom live; full-res recompute after wheel idle.
+      // Apply zoom live; kick progressive after a short idle coalesce.
       const pos = getPos(e);
       const factor = Math.pow(2, e.deltaY / 200);
       applyZoomToward(pos, factor);
+      beginAimTransition(aim);
       clearTimeout(wheelTimer);
       clearTimeout(redrawTimer);
-      wheelTimer = setTimeout(() => runDraw(), WHEEL_DEBOUNCE_MS);
+      wheelTimer = setTimeout(() => {
+        beginAimTransition(aim);
+        runDraw();
+      }, WHEEL_DEBOUNCE_MS);
     }
 
     function onContextMenu(e) {
@@ -700,6 +912,11 @@
       showIters = 2048;
       showDigits = digitsForScale(aim.hx);
       clearRefCache();
+      screenReady = false;
+      prevScreenAim = null;
+      screenAim = null;
+      firstFrame = true;
+      beginAimTransition(aim);
       syncLocLabels(aim);
       persistUrl();
       scheduleDraw();
@@ -721,6 +938,7 @@
           showDigits = digitsForScale(aim.hx);
           prevPhi = null;
           clearRefCache();
+          beginAimTransition(aim);
           syncLocLabels(aim);
           scheduleDraw();
         }
@@ -746,6 +964,7 @@
       preparedCache.entry = null;
       searchProbes = [];
       // Keep prevGbuffer so the new URL can still probe the last image.
+      beginAimTransition(aim);
       syncLocLabels(aim);
       scheduleDraw();
     }

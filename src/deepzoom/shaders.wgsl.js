@@ -8,14 +8,20 @@ import { ARITH_F32E } from './f32e.wgsl.js';
  * BLA A,B are scale-invariant; radius uses |W| = s|w|.
  *
  * Two compute variants share one body (SCALAR → f32 | f32e):
- *   COMPUTE_SHADER      — f32 scales (zoom ≥ ~1e-18)
- *   COMPUTE_SHADER_EXT  — f32e mantissa+exp (mid-deep and deeper)
+ *   COMPUTE_SHADER      — f32 scales (σ ≥ ~1e-18)
+ *   COMPUTE_SHADER_EXT  — f32e mantissa+exp (deeper; needed once s² underflows)
  *
- * Compute writes rgba32float G-buffer: (lognu, N.x, N.y, mask).
- * Present samples that buffer and colors with lognu+time (+ HDRI in lolipop).
+ * Compute writes rgba16float pass textures: (lognu, N.x, N.y, mask).
+ * Progressive: one full-grid dispatch per stride; even×even texels copy from
+ * the coarser pass, all other threads recalculate.
+ * Present: one or two content quads; VS forward-maps baked → display aim.
+ *
  */
 
-/** Below ~1e-18, f32 cannot add σ·ĉ into O(1) w terms after renorm — use f32e. */
+/**
+ * Below this σ, use f32e (mantissa+exp) for scales / BLA radius.
+ * f32 s² underflows near ~1e-19, which makes every BLA skip look valid.
+ */
 export const EXTENDED_SCALE_THRESHOLD = 1e-18;
 
 const COMPUTE_HEAD = /* wgsl */ `
@@ -26,13 +32,17 @@ struct ComputeUniforms {
   imax: u32,
   orbit_len: u32,
   square_radius: f32,
-  width: u32,
-  height: u32,
+  width: u32,          // pass width
+  height: u32,         // pass height
   bla_enabled: u32,
   pixel_scale: f32,    // σ as f32, or f32e mantissa
   pixel_scale_exp: i32,// 0 in f32 mode; base-2 exp in f32e mode
   track_winner: u32,   // 1 → contribute to winner atomic reduction
-  _pad2: f32,
+  stride: u32,         // screen pixels per pass texel (8/4/2/1); scout uses 1
+  canvas_w: u32,       // real canvas width (clip ±1 spans this, not padded tex)
+  canvas_h: u32,       // real canvas height
+  reuse_prev: u32,     // 1 → even×even threads copy from prev_tex
+  row_offset: u32,     // reserved (always 0; kept for UBO size)
 };
 
 // Scout / feedback: race-free packed winner (8 bytes).
@@ -43,16 +53,18 @@ struct Winner {
   _pad: u32,
 };
 
-const WIN_ITER_SHIFT: u32 = 14u;       // 18-bit iter → max 262143
-const WIN_INDEX_MASK: u32 = 0x3FFFu;   // 14-bit index → max 16383 (128²)
+const WIN_ITER_SHIFT: u32 = 16u;       // 16-bit iter → max 65535 (scout cap)
+const WIN_INDEX_MASK: u32 = 0xFFFFu;   // 16-bit index → max 65535
 
 @group(0) @binding(0) var<uniform> u: ComputeUniforms;
 // Double-single orbit: xy = hi, zw = lo (Z ≈ hi + lo, ~48 bits in 2 Z w).
 @group(0) @binding(1) var<storage, read> orbit: array<vec4f>;
-@group(0) @binding(2) var gbuffer: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(2) var gbuffer: texture_storage_2d<rgba16float, write>;
 // BLA buffer: u32 L, M, minLevel, entryCount; u32 offsets[64]; f32 entries[N*8]
 @group(0) @binding(3) var<storage, read> bla_raw: array<u32>;
 @group(0) @binding(4) var<storage, read_write> winner: Winner;
+// Previous coarser pass (or 1×1 dummy). Sampled when reuse_prev != 0.
+@group(0) @binding(5) var prev_tex: texture_2d<f32>;
 
 const BLA_HEADER_U32: u32 = 68u; // 4 + 64
 // Cap BLA applications (between unlimited and strict 1024) for deep high-iter views.
@@ -89,14 +101,25 @@ struct BlaHit {
 
 /** BLA helpers after ARITH so radius can use SCALAR (f32 or f32e). */
 const BLA_FUNCS = /* wgsl */ `
-// |s · w| < R. R==0 must reject (packed merges keep l>0 with R=0).
+// |s·w| < R  ⟺  s²|w|² < R² (no sqrt). r2==0 must reject.
+// Vacuous accept: if even |w|=1e6 cannot fail the radius test (deep soft s),
+// every skip looks valid — reject (same failure mode as f32 s² flush).
 fn bla_w_ok(s: SCALAR, w_hat: vec2f, r2: f32) -> bool {
-  let R = sqrt(max(r2, 0.0));
-  if (!(R > 0.0)) {
+  if (!(r2 > 0.0) || s_is_zero(s)) {
     return false;
   }
-  let prod: SCALAR = mul_f(s, length(w_hat));
-  return soft_lt_r(prod, R);
+  let s2: SCALAR = mul(s, s);
+  if (s_is_zero(s2)) {
+    return false;
+  }
+  // |w| is renorm-capped near 1e6 → |w|² ≤ 1e12.
+  let max_lhs: SCALAR = mul_f(s2, 1e12);
+  if (!soft_lt_s(from_f32(r2), max_lhs)) {
+    return false;
+  }
+  let w2 = dot(w_hat, w_hat);
+  let lhs: SCALAR = mul_f(s2, w2);
+  return soft_lt_s(lhs, from_f32(r2));
 }
 
 fn lookup_bla(m: u32, w_hat: vec2f, s: SCALAR) -> BlaHit {
@@ -139,12 +162,11 @@ fn lookup_bla(m: u32, w_hat: vec2f, s: SCALAR) -> BlaHit {
   return hit;
 }
 
-fn bla_band_ok(s: SCALAR, wlen: f32) -> bool {
-  // Early-out above any packed R; ε=2^-24 → R ≪ 1e-2.
-  return bla_w_ok(s, vec2f(wlen, 0.0), 1.0e-4); // R=1e-2 → r2=1e-4
+fn bla_band_ok(s: SCALAR, w_hat: vec2f) -> bool {
+  // Early-out above any packed R; ε=2^-24 → R ≪ 1e-2 → r2=1e-4.
+  return bla_w_ok(s, w_hat, 1.0e-4);
 }
 `;
-
 /** f32 scale helpers — same roles as f32e add/sub/mul, identity conversions. */
 const ARITH_F32 = /* wgsl */ `
 fn add(a: f32, b: f32) -> f32 { return a + b; }
@@ -155,7 +177,6 @@ fn mul_f(a: f32, b: f32) -> f32 { return a * b; }
 fn from_f32(x: f32) -> f32 { return x; }
 fn to_f32(a: f32) -> f32 { return a; }
 fn smax(a: f32, b: f32) -> f32 { return max(a, b); }
-fn soft_lt_r(prod: f32, R: f32) -> bool { return prod < R; }
 fn soft_lt_s(a: f32, b: f32) -> bool { return a < b; }
 fn mag2_e(x: f32, y: f32) -> f32 { return x * x + y * y; }
 fn sqrt_e(a: f32) -> f32 { return sqrt(max(a, 0.0)); }
@@ -192,15 +213,36 @@ fn cs_main(
 
   var n = 0.0;
   var rebase_count = 0u;
-  let in_bounds = gid.x < u.width && gid.y < u.height;
+  let gy = gid.y + u.row_offset;
+  let in_bounds = gid.x < u.width && gy < u.height;
+  var did_reuse = false;
 
   if (in_bounds) {
+  let coord = vec2i(i32(gid.x), i32(gy));
+  // Same for every reuse step: even×even = exact ancestor from coarser pass.
+  if (u.reuse_prev != 0u && (gid.x & 1u) == 0u && (gy & 1u) == 0u) {
+    let prev = textureLoad(prev_tex, vec2i(i32(gid.x >> 1u), i32(gy >> 1u)), 0);
+    textureStore(gbuffer, coord, prev);
+    did_reuse = true;
+  }
+
+  if (!did_reuse) {
   let sigma: SCALAR = load_sigma();
 
-  // Match previous fullscreen-triangle mapping: row 0 → clip y ≈ +1
-  // center/size are already /σ, so pixel_delta is ĉ = c/σ.
-  let ax = 2.0 * (f32(gid.x) + 0.5) / f32(u.width) - 1.0;
-  let ay = 1.0 - 2.0 * (f32(gid.y) + 0.5) / f32(u.height);
+  // Screen pixel for pass_SxS texel (i,j) is (i*S, j*S). Clip ±1 spans the
+  // canvas (not padded tex) so the aim center stays at the canvas center.
+  // Scout uses stride=1 with canvas_w=width (scout grid = full view).
+  let stride = max(u.stride, 1u);
+  let cw = max(u.canvas_w, 1u);
+  let ch = max(u.canvas_h, 1u);
+  let sx = f32(gid.x * stride) + 0.5;
+  let sy = f32(gy * stride) + 0.5;
+  // Padding past the canvas: leave empty so present never samples junk.
+  if (sx > f32(cw) || sy > f32(ch)) {
+    textureStore(gbuffer, coord, vec4f(0.0, 0.0, 0.0, 0.0));
+  } else {
+  let ax = 2.0 * sx / f32(cw) - 1.0;
+  let ay = 1.0 - 2.0 * sy / f32(ch);
   let zmap = u.size * vec2f(ax, ay);
   let pixel_delta = u.center + vec2f(
     zmap.x * u.rotor.y - zmap.y * u.rotor.x,
@@ -218,7 +260,8 @@ fn cs_main(
   var ops = 0u;
   var bla_steps = 0u;
   var z_esc = vec2f(0.0, 0.0);
-  let esc_r = sqrt(max(u.square_radius, 16.0));
+  // Bailout as R² — compare |W|² without sqrt.
+  let esc2 = max(u.square_radius, 16.0);
 
   loop {
     if (n >= f32(steps) || ops >= steps) {
@@ -227,14 +270,18 @@ fn cs_main(
     ops = ops + 1u;
 
     // Keep |w| moderate so s can grow into the escape-representable range.
-    var wl = length(vec2f(uu, vv));
-    if (wl > 1e6) {
-      let inv = 1e-6;
-      uu = uu * inv;
-      vv = vv * inv;
-      s = mul(s, from_f32(1e6)); // s *= 1e6
-      wl = wl * inv;
-    }
+    // Soft s (e ≲ -149, σ ≲ 1e-45): normal 1e6 renorm leaves |W|=s|w| ≪ bailout
+    // for many iterations, so exterior pixels never escape → solid black L5+.
+    // Absorb |w| into s more aggressively until s leaves soft.
+    let w2f = uu * uu + vv * vv;
+    let soft_pre = soft_underflow(s);
+    let big_w = select(w2f > 1e12, w2f > 1.0, soft_pre); // |w|>1e6 normally; |w|>1 when soft
+    let grow = select(1e6, max(sqrt(w2f), 1.0), soft_pre && big_w);
+    let inv = select(1.0, 1.0 / grow, big_w);
+    uu = uu * inv;
+    vv = vv * inv;
+    s = mul(s, from_f32(select(1.0, grow, big_w)));
+    let wl = sqrt(w2f) * inv;
 
     let Od = orbit_ds(m);
     var Zhi = vec2f(Od.x, Od.y);
@@ -247,8 +294,6 @@ fn cs_main(
     let Wx: SCALAR = mul_f(s, uu);
     let Wy: SCALAR = mul_f(s, vv);
     let W2: SCALAR = mag2_e(Wx, Wy);
-    let Wabs_s: SCALAR = sqrt_e(W2);
-    let Wabs = to_f32(Wabs_s); // may be 0 when s is sub-f32
 
     // Prefer |Z+W|² when representable (needed for smooth iter). Only fall back
     // to |W| when s·w overflows — never a constant zz (that bands the palette).
@@ -261,63 +306,58 @@ fn cs_main(
     let z2_soft: SCALAR = mag2_e(zx_s, zy_s);
     zz = dot(z_full, z_full);
     // If f32 z_full collapsed but SCALAR |Z+W| is live, use a finite stand-in.
-    if (!(zz == zz) || (zz == 0.0 && !s_is_zero(z2_soft))) {
-      let zf = to_f32(z2_soft);
-      if (zf > 0.0) {
-        zz = zf;
-      }
-    }
+    let zf = to_f32(z2_soft);
+    let zz_bad = !(zz == zz) || (zz == 0.0 && !s_is_zero(z2_soft));
+    zz = select(zz, zf, zz_bad && zf > 0.0);
     z_esc = z_full;
 
-    if (wl > 1e30 || (Wabs > esc_r && (!(zz == zz) || zz > 1e30))) {
-      zz = max(Wabs * Wabs, u.square_radius * 4.0);
+    // |W| > esc_r  ⟺  |W|² > esc2 (and zz already overflowed / NaN).
+    if (wl > 1e30 || (soft_lt_s(from_f32(esc2), W2) && (!(zz == zz) || zz > 1e30))) {
+      zz = max(to_f32(W2), u.square_radius * 4.0);
       z_esc = W;
       break;
     }
 
     // Glitch: |Z+W|² < 2 |W|²  ⟺  |Z|² + 2 Re(Z·W) < |W|²
     // Evaluate in SCALAR so sf2==0 (s subnormal) still rebases.
+    // Skip glitch/tiny-Z rebase while soft — |W|≪|Z| makes tests noisy and
+    // can zero w (solid black at σ ≲ 1e-45). Orbit-end rebase still allowed.
     var resume_at_z1 = false;
     let z2 = dot(Z, Z);
     let reZW: SCALAR = add(mul_f(Wx, Z.x), mul_f(Wy, Z.y));
     let lhs: SCALAR = add(from_f32(z2), mul_f(reZW, 2.0));
-    var want_rebase = m + 1u >= u.orbit_len;
-    want_rebase = want_rebase || soft_lt_s(lhs, W2);
     // Conservative Pauldelbrot: |Z+W|² < G |Z|² with G=1e-2 (tiny Z only).
-    if (z2 > 0.0 && z2 < 1.0e-8) {
-      want_rebase = want_rebase || soft_lt_s(z2_soft, from_f32(z2 * 1.0e-2));
-    }
+    let want_rebase = (m + 1u >= u.orbit_len)
+      || (!soft && soft_lt_s(lhs, W2))
+      || (!soft && z2 > 0.0 && z2 < 1.0e-8 && soft_lt_s(z2_soft, from_f32(z2 * 1.0e-2)));
     if (want_rebase) {
       rebase_count = rebase_count + 1u;
       let zl_s: SCALAR = sqrt_e(z2_soft);
-      let zl = to_f32(zl_s);
       // Black-diamond guard: soft |Z+W|==0 but w live and s subnormal → keep w.
-      if (s_is_zero(zl_s) && wl > 0.0 && (s_f == 0.0 || soft)) {
-        Zhi = vec2f(0.0);
-        Zlo = vec2f(0.0);
-        Z = vec2f(0.0);
-        resume_at_z1 = true;
-      } else if (s_is_zero(zl_s)) {
+      let zl_zero = s_is_zero(zl_s);
+      let keep_w = zl_zero && wl > 0.0 && (s_f == 0.0 || soft);
+      if (zl_zero && !keep_w) {
         s = sigma;
         uu = 0.0;
         vv = 0.0;
-        Zhi = vec2f(0.0);
-        Zlo = vec2f(0.0);
-        Z = vec2f(0.0);
-        resume_at_z1 = true;
-      } else {
+      } else if (!zl_zero) {
         // SCALAR divide for s/w — do not force Z=0 critical traps via f32-only zl.
         s = smax(zl_s, sigma);
         uu = to_f32(div(zx_s, s));
         vv = to_f32(div(zy_s, s));
-        Zhi = vec2f(0.0);
-        Zlo = vec2f(0.0);
-        Z = vec2f(0.0);
-        resume_at_z1 = true;
       }
+      Zhi = vec2f(0.0);
+      Zlo = vec2f(0.0);
+      Z = vec2f(0.0);
+      resume_at_z1 = true;
     }
 
-    if (zz > u.square_radius) {
+    // f32 zz can miss escape while s is soft (to_f32(W) flushed); trust SCALAR |Z+W|.
+    if (zz > u.square_radius || soft_lt_s(from_f32(u.square_radius), z2_soft)) {
+      if (!(zz > u.square_radius)) {
+        let zf = to_f32(z2_soft);
+        zz = select(u.square_radius * 4.0, zf, zf == zf && zf > 0.0);
+      }
       break;
     }
 
@@ -328,7 +368,7 @@ fn cs_main(
     let ratio: SCALAR = div(sigma, s);
     if (!soft && !resume_at_z1 && m > 0u && bla_steps < BLA_MAX_STEPS && z2 > 1.0e-8) {
       let Wcur = vec2f(uu, vv);
-      if (bla_band_ok(s, length(Wcur))) {
+      if (bla_band_ok(s, Wcur)) {
         let b = lookup_bla(m, Wcur, s);
         if (b.ok != 0u) {
           let A = vec2f(b.ax, b.ay);
@@ -354,28 +394,29 @@ fn cs_main(
       }
     }
 
-    // Tiny-|Z| / post-rebase: one full soft PT step in SCALAR, then rescale.
-    // Gate carefully — z2 < 1e-6 regresses to solid frames.
-    let tiny_z = resume_at_z1 || z2 < 1.0e-16;
+    // Tiny-|Z| / post-rebase / soft-s: full SCALAR PT step, then rescale.
+    // While soft, prefer SCALAR: fast-path to_f32 drops δc against O(1) 2Z·w.
+    // Gate z2 carefully — z2 < 1e-6 regresses to solid frames.
+    let tiny_z = resume_at_z1 || soft || z2 < 1.0e-16;
     if (tiny_z) {
       let cx: SCALAR = mul_f(sigma, pixel_delta.x);
       let cy: SCALAR = mul_f(sigma, pixel_delta.y);
       // After rebase, perturbation holds full Z+W and local Z is 0 → square zx_s.
       // Otherwise W' = 2 Z W + W² + σ ĉ with live Z.
+      // Black-diamond: zx_s≈0 but w live — keep s·w.
+      let bd = resume_at_z1 && s_is_zero(zx_s) && s_is_zero(zy_s) && wl > 0.0;
+      let use_zx = resume_at_z1 && !bd;
       var Ux: SCALAR = Wx;
       var Uy: SCALAR = Wy;
-      var Zw_x: SCALAR = sub(mul_f(Wx, Z.x), mul_f(Wy, Z.y));
-      var Zw_y: SCALAR = add(mul_f(Wx, Z.y), mul_f(Wy, Z.x));
-      if (resume_at_z1) {
+      if (use_zx) {
         Ux = zx_s;
         Uy = zy_s;
-        // Black-diamond: zx_s≈0 but w live — keep s·w.
-        if (s_is_zero(zx_s) && s_is_zero(zy_s) && wl > 0.0) {
-          Ux = Wx;
-          Uy = Wy;
-        }
-        Zw_x = from_f32(0.0);
-        Zw_y = from_f32(0.0);
+      }
+      var Zw_x: SCALAR = from_f32(0.0);
+      var Zw_y: SCALAR = from_f32(0.0);
+      if (!resume_at_z1) {
+        Zw_x = sub(mul_f(Wx, Z.x), mul_f(Wy, Z.y));
+        Zw_y = add(mul_f(Wx, Z.y), mul_f(Wy, Z.x));
       }
       let U2x: SCALAR = sub(mul(Ux, Ux), mul(Uy, Uy));
       let U2y: SCALAR = mul_f(mul(Ux, Uy), 2.0);
@@ -383,21 +424,31 @@ fn cs_main(
       let ny: SCALAR = add(add(mul_f(Zw_y, 2.0), U2y), cy);
       let n2: SCALAR = mag2_e(nx, ny);
       let nm: SCALAR = sqrt_e(n2);
+      // Soft |W'|==0 is underflow, not bailout — reseed δc and keep iterating.
       if (s_is_zero(nm)) {
-        zz = max(Wabs * Wabs, u.square_radius * 4.0);
+        if (soft) {
+          s = sigma;
+          uu = pixel_delta.x;
+          vv = pixel_delta.y;
+          n += 1.0;
+          m = select(m + 1u, 0u, resume_at_z1);
+          continue;
+        }
+        zz = max(to_f32(W2), u.square_radius * 4.0);
         z_esc = vec2f(uu, vv);
         break;
       }
       s = smax(nm, sigma);
-      uu = to_f32(div(nx, s));
-      vv = to_f32(div(ny, s));
+      let wu_f = to_f32(div(nx, s));
+      let wv_f = to_f32(div(ny, s));
+      // Overflow while soft: leave w for the aggressive renorm at loop head.
+      if (wu_f == wu_f && wv_f == wv_f) {
+        uu = wu_f;
+        vv = wv_f;
+      }
       n += 1.0;
       // orbit[0] = Z_1 = C — resume there after rebase.
-      if (resume_at_z1) {
-        m = 0u;
-      } else {
-        m += 1u;
-      }
+      m = select(m + 1u, 0u, resume_at_z1);
       continue;
     }
 
@@ -415,7 +466,7 @@ fn cs_main(
     let nuu = to_f32(nux);
     let nvv = to_f32(nuy);
     if (nuu != nuu || nvv != nvv) {
-      zz = max(Wabs * Wabs, u.square_radius * 4.0);
+      zz = max(to_f32(W2), u.square_radius * 4.0);
       z_esc = Wcur;
       break;
     }
@@ -426,30 +477,23 @@ fn cs_main(
     m += 1u;
   }
 
-  let coord = vec2i(i32(gid.x), i32(gid.y));
   // Deep zoom can leave zz=Inf; that makes log/log → NaN and kills smooth bands.
   // Cap only overflow — keep real |z|² when finite so the fractional iter stays smooth.
   zz = min(zz, 1e30);
-  if (zz != zz) {
-    zz = u.square_radius * 4.0;
-  }
-  if (n >= f32(steps) - 0.5 && zz <= u.square_radius) {
-    textureStore(gbuffer, coord, vec4f(0.0, 0.0, 0.0, 0.0));
-  } else {
-    let nu = n - log2(log2(max(zz, 1.0001))) + 4.0;
-    let lognu = log(nu + 1.0) * 5.0;
-
-    // Deferred normal: radial exterior direction at escape (skips per-step D).
-    var N = z_esc;
-    let Nm = length(N);
-    if (Nm > 1e-20) {
-      N = N / Nm;
-    } else {
-      N = vec2f(0.0, 0.0);
-    }
-
-    textureStore(gbuffer, coord, vec4f(lognu, N.x, N.y, 1.0));
-  }
+  zz = select(u.square_radius * 4.0, zz, zz == zz);
+  let nu = n - log2(log2(max(zz, 1.0001))) + 4.0;
+  let lognu = log(nu + 1.0) * 5.0;
+  // Deferred normal: radial exterior direction at escape (skips per-step D).
+  let Nm = length(z_esc);
+  let N = select(vec2f(0.0), z_esc / Nm, Nm > 1e-20);
+  let interior = n >= f32(steps) - 0.5 && zz <= u.square_radius;
+  textureStore(gbuffer, coord, select(
+    vec4f(lognu, N.x, N.y, 1.0),
+    vec4f(0.0, 0.0, 0.0, 0.0),
+    interior,
+  ));
+  } // in canvas
+  } // !did_reuse
   } // in_bounds
 
   // Workgroup max → one race-free atomicMax into the packed global winner.
@@ -457,11 +501,11 @@ fn cs_main(
   if (u.track_winner != 0u) {
     var my_iter = 0u;
     var my_key = 0u;
-    if (in_bounds) {
-      my_iter = min(u32(n), 0x3FFFFu); // fits WIN_ITER_SHIFT packing
-      let idx = gid.y * u.width + gid.x;
+    if (in_bounds && !did_reuse) {
+      my_iter = min(u32(n), 0xFFFFu); // fits WIN_ITER_SHIFT packing
+      let idx = gy * u.width + gid.x;
       let rb = min(rebase_count, 255u);
-      my_key = ((255u - rb) << 24u) | (idx & 0x00FFFFFFu);
+      my_key = ((255u - rb) << 16u) | (idx & WIN_INDEX_MASK);
     }
     atomicMax(&wg_best_iter, my_iter);
     workgroupBarrier();
@@ -491,40 +535,33 @@ function buildComputeShader(arith) {
 export const COMPUTE_SHADER = buildComputeShader(ARITH_F32);
 export const COMPUTE_SHADER_EXT = buildComputeShader(ARITH_F32E);
 
+/** One content quad per texture; VS forward-maps baked → display aim. */
 export const PRESENT_SHADER = /* wgsl */ `
-const PI: f32 = 3.141592653589793;
-
 struct PresentUniforms {
   time: f32,
   color_mode: u32,
-  _pad0: f32,
-  _pad1: f32,
+  discard_empty: u32,
+  _pad0: u32,
+  content_scale: vec2f,       // canvas / padded-tex
+  _pad1: vec2f,
+  // CPU-baked clip = M·a + off (O(1); never upload absolute hx ~1e-38).
+  map_mat: vec4f,             // (m00, m10, m01, m11)
+  map_off: vec2f,
+  _pad2: vec2f,
 };
 
 struct VSOut {
   @builtin(position) pos: vec4f,
-  @location(0) uv: vec2f,
+  @location(0) tex_uv: vec2f, // padded-tex UV for content
 };
 
 @group(0) @binding(0) var<uniform> u: PresentUniforms;
-@group(0) @binding(1) var gbuffer_tex: texture_2d<f32>;
-@group(0) @binding(2) var env_map: texture_2d<f32>;
-@group(0) @binding(3) var env_samp: sampler;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var tex_samp: sampler;
+@group(0) @binding(3) var env_map: texture_2d<f32>;
+@group(0) @binding(4) var env_samp: sampler;
 
-@vertex
-fn vs_quad(@builtin(vertex_index) vi: u32) -> VSOut {
-  var p = array<vec2f, 3>(
-    vec2f(-1.0, -1.0),
-    vec2f( 3.0, -1.0),
-    vec2f(-1.0,  3.0),
-  );
-  let a = p[vi];
-  var out: VSOut;
-  out.pos = vec4f(a, 0.0, 1.0);
-  // Clip y=+1 → uv.y=0 (texture top)
-  out.uv = vec2f(a.x * 0.5 + 0.5, 0.5 - a.y * 0.5);
-  return out;
-}
+const PI: f32 = 3.141592653589793;
 
 fn sample_env(dir: vec3f) -> vec3f {
   let d = normalize(dir);
@@ -559,40 +596,60 @@ fn lolipop(x: f32) -> vec3f {
   return mix(vec3f(1.0), col, 1. - smoothstep(.0, .03, bu) + smoothstep(.07, .1, bu));
 }
 
+fn colorize(g: vec4f) -> vec4f {
+  let live = g.a >= 0.5;
+  let lognu = g.r + u.time;
+  var rgb = 0.5 + 0.5 * cos(3.0 + lognu + vec3f(0.0, 0.6, 1.0));
+  // Skip env PBR for interior / palette mode.
+  if (live && u.color_mode != 0u) {
+    let albedo = lolipop(lognu);
+    let N = normalize(vec3f(g.g, g.b, 1.0));
+    let V = normalize(vec3f(0.0, 0.1, 1.0));
+    let NdotV = max(dot(N, V), 1e-4);
+    let R = reflect(-V, N);
+    let F0 = vec3f(0.04);
+    let roughness = 0.2;
+    let F = F0 + (max(vec3f(1.0 - roughness), F0) - F0) * pow(1.0 - NdotV, 5.0);
+    rgb = (vec3f(1.0) - F) * albedo * sample_env(N) + F * sample_env(R);
+  }
+  return vec4f(select(vec3f(0.0), rgb, live), 1.0);
+}
+
+/** Baked content clip a → display clip (CPU affine; identity when baked == display). */
+fn forward_clip(a: vec2f) -> vec2f {
+  return vec2f(
+    u.map_mat.x * a.x + u.map_mat.z * a.y + u.map_off.x,
+    u.map_mat.y * a.x + u.map_mat.w * a.y + u.map_off.y,
+  );
+}
+
+@vertex
+fn vs_quad(@builtin(vertex_index) vi: u32) -> VSOut {
+  // Two triangles → content quad in baked UV [0,1]² (y down).
+  var corners = array<vec2f, 6>(
+    vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
+    vec2f(1.0, 0.0), vec2f(1.0, 1.0), vec2f(0.0, 1.0),
+  );
+  let uv = corners[vi];
+  let a = vec2f(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y);
+  var out: VSOut;
+  out.pos = vec4f(forward_clip(a), 0.0, 1.0);
+  out.tex_uv = uv * u.content_scale;
+  return out;
+}
+
 @fragment
 fn fs_present(in: VSOut) -> @location(0) vec4f {
-  // rgba32float is unfilterable — use textureLoad, not textureSample*
-  let dims = vec2f(textureDimensions(gbuffer_tex));
-  let px = vec2i(min(in.uv * dims, dims - 1.0));
-  let g = textureLoad(gbuffer_tex, px, 0);
-  if (g.a < 0.5) {
-    return vec4f(0.0, 0.0, 0.0, 1.0);
+  // Content lives in [0, content_scale); padded texels past the canvas are 0.
+  // Linear filter at the right/bottom content edge otherwise bleeds those zeros
+  // → dark fringe on the prev_screen inset during zoom-out (looks like z-fight).
+  let dims = vec2f(textureDimensions(tex));
+  let half = 0.5 / dims;
+  let uv = clamp(in.tex_uv, half, max(half, u.content_scale - half));
+  let g = textureSampleLevel(tex, tex_samp, uv, 0.0);
+  if (u.discard_empty != 0u && g.a < 0.5) {
+    discard;
   }
-
-  let lognu = g.r + u.time;
-
-  if (u.color_mode == 0u) {
-    let palette = 0.5 + 0.5 * cos(3.0 + lognu + vec3f(0.0, 0.6, 1.0));
-    return vec4f(palette, 1.0);
-  }
-
-  let albedo = lolipop(lognu);
-  let N = normalize(vec3f(g.g, g.b, 1.0));
-  let V = normalize(vec3f(0.0, 0.1, 1.0));
-  let NdotV = max(dot(N, V), 1e-4);
-  let R = reflect(-V, N);
-
-  // Glossy plastic / candy: dielectric F0, diffuse albedo + env specular
-  let metallic = 0.0;
-  let roughness = 0.2;
-  let F0 = mix(vec3f(0.04), albedo, metallic);
-  // Lagarde roughness-aware Schlick for image-based lighting
-  let F = F0 + (max(vec3f(1.0 - roughness), F0) - F0) * pow(1.0 - NdotV, 5.0);
-  let kd = (vec3f(1.0) - F) * (1.0 - metallic);
-
-  let irradiance = sample_env(N);   // cheap diffuse irradiance
-  let radiance = sample_env(R);     // glossy specular lobe (mirror approx)
-  let color = kd * albedo * irradiance + F * radiance;
-  return vec4f(color, 1.0);
+  return colorize(g);
 }
 `;

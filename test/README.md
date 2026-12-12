@@ -11,7 +11,7 @@ Progressive Mandelbrot deep-zoom POIs (L1 easy → L6 ~1e-150).
 - `e2e/e2e.mjs` — snapshot old goldens → recapture → regression (`npm run test:e2e`; BLA↔PT via `test:bla`)
 - `e2e/make-screenshots.mjs` — Playwright capture → goldens
 - `e2e/screenshots/<id>-BLA.png` / `<id>-PT.png` — regenerated goldens (160×120)
-- `e2e/screenshots/timings.json` — cpu/gpu ms per fixture/mode from capture
+- `e2e/screenshots/timings.json` — prep/gpu ms per fixture/mode from capture
 
 ## Capture G-buffer `lognu` (console)
 

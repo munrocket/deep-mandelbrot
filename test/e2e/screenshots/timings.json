@@ -1,133 +1,133 @@
 {
   "l1-spine": {
     "BLA": {
-      "cpu": 2000,
-      "gpu": 269,
-      "ref": 297,
-      "bla": 1442
+      "prep": 2065,
+      "gpu": 445,
+      "ref": 396,
+      "bla": 1047
     },
     "PT": {
-      "cpu": 296,
-      "gpu": 185,
-      "ref": 214,
-      "bla": 0
+      "prep": 537,
+      "gpu": 18,
+      "ref": 365,
+      "bla": 42
     }
   },
   "l1-seahorse": {
     "BLA": {
-      "cpu": 595,
-      "gpu": 74,
-      "ref": 174,
-      "bla": 390
+      "prep": 530,
+      "gpu": 21,
+      "ref": 198,
+      "bla": 296
     },
     "PT": {
-      "cpu": 84,
-      "gpu": 33,
-      "ref": 82,
+      "prep": 95,
+      "gpu": 25,
+      "ref": 92,
       "bla": 0
     }
   },
   "l2-spine": {
     "BLA": {
-      "cpu": 571,
-      "gpu": 167,
-      "ref": 353,
-      "bla": 200
+      "prep": 931,
+      "gpu": 417,
+      "ref": 492,
+      "bla": 394
     },
     "PT": {
-      "cpu": 584,
-      "gpu": 1022,
-      "ref": 578,
+      "prep": 402,
+      "gpu": 405,
+      "ref": 363,
       "bla": 0
     }
   },
   "l2-elephant": {
     "BLA": {
-      "cpu": 302,
-      "gpu": 32,
-      "ref": 72,
-      "bla": 128
+      "prep": 116,
+      "gpu": 3,
+      "ref": 82,
+      "bla": 17
     },
     "PT": {
-      "cpu": 550,
-      "gpu": 14,
-      "ref": 80,
+      "prep": 118,
+      "gpu": 6,
+      "ref": 74,
       "bla": 0
     }
   },
   "l2-bla": {
     "BLA": {
-      "cpu": 288,
-      "gpu": 168,
-      "ref": 221,
-      "bla": 60
+      "prep": 354,
+      "gpu": 563,
+      "ref": 295,
+      "bla": 47
     },
     "PT": {
-      "cpu": 266,
-      "gpu": 546,
-      "ref": 262,
-      "bla": 0
+      "prep": 339,
+      "gpu": 545,
+      "ref": 295,
+      "bla": 1
     }
   },
   "l2-rot": {
     "BLA": {
-      "cpu": 502,
-      "gpu": 247,
-      "ref": 354,
-      "bla": 136
+      "prep": 472,
+      "gpu": 383,
+      "ref": 314,
+      "bla": 77
     },
     "PT": {
-      "cpu": 425,
-      "gpu": 373,
-      "ref": 421,
+      "prep": 442,
+      "gpu": 376,
+      "ref": 353,
       "bla": 0
     }
   },
   "l3-spine": {
     "BLA": {
-      "cpu": 1615,
-      "gpu": 246,
-      "ref": 1491,
-      "bla": 115
+      "prep": 842,
+      "gpu": 1282,
+      "ref": 640,
+      "bla": 145
     },
     "PT": {
-      "cpu": 634,
-      "gpu": 1369,
-      "ref": 577,
-      "bla": 6
+      "prep": 481,
+      "gpu": 1250,
+      "ref": 437,
+      "bla": 0
     }
   },
   "l3-bla": {
     "BLA": {
-      "cpu": 414,
-      "gpu": 56,
-      "ref": 364,
-      "bla": 46
+      "prep": 417,
+      "gpu": 497,
+      "ref": 331,
+      "bla": 61
     },
     "PT": {
-      "cpu": 700,
-      "gpu": 590,
-      "ref": 697,
+      "prep": 359,
+      "gpu": 504,
+      "ref": 329,
       "bla": 0
     }
   },
   "l4-spine": {
     "BLA": {
-      "cpu": 1832,
-      "gpu": 965,
-      "ref": 1402,
-      "bla": 381
+      "prep": 7332,
+      "gpu": 2944,
+      "ref": 1471,
+      "bla": 5217
     },
     "PT": {
-      "cpu": 2459,
-      "gpu": 2956,
-      "ref": 1947,
-      "bla": 13
+      "prep": 4512,
+      "gpu": 2796,
+      "ref": 2882,
+      "bla": 69
     }
   },
   "l5-spine": {
     "BLA": {
-      "cpu": 564,
+      "prep": 564,
       "gpu": 131,
       "ref": 226,
       "bla": 222
@@ -135,7 +135,7 @@
   },
   "l6-spine-100": {
     "BLA": {
-      "cpu": 683,
+      "prep": 683,
       "gpu": 143,
       "ref": 126,
       "bla": 545
@@ -143,7 +143,7 @@
   },
   "l6-spine-150": {
     "BLA": {
-      "cpu": 433,
+      "prep": 433,
       "gpu": 113,
       "ref": 210,
       "bla": 215

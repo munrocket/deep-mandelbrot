@@ -42,7 +42,7 @@ function readTiming(id, mode) {
   }
   const entry = timingsCache[id] && timingsCache[id][mode];
   if (!entry) return null;
-  return { cpuMs: entry.cpu, gpuMs: entry.gpu };
+  return { prepMs: entry.prep, gpuMs: entry.gpu };
 }
 
 function comparePair(fixture) {

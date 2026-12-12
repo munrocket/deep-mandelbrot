@@ -83,21 +83,10 @@ fn from_f32(x: f32) -> f32e {
 
 // Scales are ≥ 0 — compare exponent then mantissa.
 fn smax(a: f32e, b: f32e) -> f32e {
-  if (a.m == 0.0) {
-    return b;
-  }
-  if (b.m == 0.0) {
-    return a;
-  }
-  if (a.e != b.e) {
-    if (a.e > b.e) {
-      return a;
-    }
-    return b;
-  }
-  if (a.m > b.m) {
-    return a;
-  }
+  if (a.m == 0.0) { return b; }
+  if (b.m == 0.0) { return a; }
+  let prefer_a = select(a.m > b.m, a.e > b.e, a.e != b.e);
+  if (prefer_a) { return a; }
   return b;
 }
 
@@ -110,12 +99,9 @@ fn sqrt_e(a: f32e) -> f32e {
   if (a.m == 0.0) {
     return f32e(0.0, 0);
   }
-  var e = a.e;
-  var m = a.m;
-  if ((e & 1) != 0) {
-    m = m * 0.5;
-    e = e + 1;
-  }
+  let odd = (a.e & 1) != 0;
+  let m = select(a.m, a.m * 0.5, odd);
+  let e = select(a.e, a.e + 1, odd);
   return fnorm(f32e(sqrt(m), e / 2));
 }
 
@@ -128,33 +114,13 @@ fn s_is_zero(a: f32e) -> bool {
   return a.m == 0.0;
 }
 
-// prod < R with full f32e range (σ below f32 true-min still compares).
-fn soft_lt_r(prod: f32e, R: f32) -> bool {
-  if (!(R > 0.0)) {
-    return false;
-  }
-  if (prod.m == 0.0) {
-    return true;
-  }
-  let t = to_f32e(R);
-  if (prod.e != t.e) {
-    return prod.e < t.e;
-  }
-  return prod.m < t.m;
-}
-
 /** SCALAR a < SCALAR b (full f32e range). */
 fn soft_lt_s(a: f32e, b: f32e) -> bool {
-  if (a.m == 0.0) {
-    return b.m != 0.0;
-  }
-  if (b.m == 0.0) {
-    return false;
-  }
-  if (a.e != b.e) {
-    return a.e < b.e;
-  }
-  return a.m < b.m;
+  let az = a.m == 0.0;
+  let bz = b.m == 0.0;
+  let cmp = select(a.m < b.m, a.e < b.e, a.e != b.e);
+  // az → !bz; bz → false; else cmp. (select cannot return f32e structs.)
+  return select(select(false, cmp, !bz), !bz, az);
 }
 
 fn load_sigma() -> f32e {

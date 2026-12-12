@@ -1,5 +1,17 @@
 /**
- * WebGPU renderer: compute G-buffer (lognu, N.x, N.y, mask) + cheap present pass.
+ * WebGPU renderer: progressive rgba16float + one/two content-quad present.
+ *
+ * Textures (padded divisible by 16):
+ *   prev_screen — last committed frame (transition underlay quad)
+ *   screen — full-res progressive destination
+ *   coarse_2x2 / coarse_4x4 / coarse_8x8
+ *   scouts_16x16
+ *
+ * Progressive (stride 8/4/2/1): one full-grid dispatch each; finer steps set
+ * reusePrev so even×even threads copy from coarser, others recalculate.
+ *
+ * Transition: VS forward_clip places quads. Zoom-in: prev under, new over.
+ * Zoom-out: new under, prev over (old view shrinks as inset).
  */
 import {
   COMPUTE_SHADER,
@@ -7,19 +19,29 @@ import {
   EXTENDED_SCALE_THRESHOLD,
   PRESENT_SHADER,
 } from './shaders.wgsl.js';
+import { bd, sub, toNumber, digitsForScale, rounding } from './bd.js';
 
-// rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+pixel_scale+exp+track(16)=64
-const COMPUTE_UNIFORM_SIZE = 64;
-const PRESENT_UNIFORM_SIZE = 16;
-const WINNER_BYTES = 8; // packed atomic + pad
-const SCOUT_W = 128;
-const SCOUT_H = 128;
-/** Scout iter ceiling: fits 18-bit packed winner and keeps the 128² pass snappy. */
+// rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+scale/exp/track/stride(16)+canvas/reuse(16)=80
+const COMPUTE_UNIFORM_SIZE = 80;
+// time/mode/discard/pad(16)+content/aspect(16)+delta/disp(16)+baked/pad(16)=64
+const PRESENT_UNIFORM_SIZE = 64;
+const WINNER_BYTES = 8;
+/** Scout iter ceiling: matches 16-bit packed winner. */
 const SCOUT_IMAX_CAP = 65535;
-const WIN_ITER_SHIFT = 14;
-const WIN_INDEX_MASK = 0x3fff;
+const WIN_ITER_SHIFT = 16;
+const WIN_INDEX_MASK = 0xffff;
 const ENV_URL = 'images/reflection.jpg';
 const WORKGROUP = 8;
+const GBUFFER_FORMAT = 'rgba16float';
+const GBUFFER_BYTES_PER_PIXEL = 8;
+/** Present: static = one content quad; transition = prev under + screen/coarse over. */
+export const PRESENT_MODE_STATIC = 1;
+export const PRESENT_MODE_TRANSITION = 2;
+
+/** Pad so tex divides by 8 (passes) and 16 (scouts). */
+function padTex(n) {
+  return Math.max(16, Math.ceil(Math.max(1, n) / 16) * 16);
+}
 
 /** IEEE-like frexp: x = m · 2^e with m ∈ [0.5, 1) (or negative). */
 function frexp64(x) {
@@ -117,17 +139,15 @@ export async function createRenderer(canvas) {
     },
     primitive: { topology: 'triangle-list' },
   });
+
   const pipelineErr = await device.popErrorScope();
-  const [computeInfo, computeExtInfo, presentInfo] = await Promise.all([
+  const infos = await Promise.all([
     computeModule.getCompilationInfo(),
     computeModuleExt.getCompilationInfo(),
     presentModule.getCompilationInfo(),
   ]);
-  const shaderMsgs = [
-    ...computeInfo.messages,
-    ...computeExtInfo.messages,
-    ...presentInfo.messages,
-  ]
+  const shaderMsgs = infos
+    .flatMap((info) => info.messages)
     .filter((m) => m.type !== 'info')
     .map((m) => `${m.type}: ${m.message} @${m.lineNum}:${m.linePos}`)
     .join('\n');
@@ -145,12 +165,17 @@ export async function createRenderer(canvas) {
     size: COMPUTE_UNIFORM_SIZE,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  const presentUniformBuffer = device.createBuffer({
+  // Two present UBO slots so transition can draw two quads in one pass
+  // without the second writeBuffer clobbering the first draw's uniforms.
+  const presentUniformBuffer0 = device.createBuffer({
+    size: PRESENT_UNIFORM_SIZE,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const presentUniformBuffer1 = device.createBuffer({
     size: PRESENT_UNIFORM_SIZE,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
 
-  // Staging reused every frame — avoid per-frame ArrayBuffer allocs.
   const computeUniformBytes = new ArrayBuffer(COMPUTE_UNIFORM_SIZE);
   const computeUniformF32 = new Float32Array(computeUniformBytes);
   const computeUniformU32 = new Uint32Array(computeUniformBytes);
@@ -168,42 +193,62 @@ export async function createRenderer(canvas) {
     addressModeV: 'clamp-to-edge',
   });
 
+  const linearSampler = device.createSampler({
+    magFilter: 'linear',
+    minFilter: 'linear',
+    addressModeU: 'clamp-to-edge',
+    addressModeV: 'clamp-to-edge',
+  });
+  const nearestSampler = device.createSampler({
+    magFilter: 'nearest',
+    minFilter: 'nearest',
+    addressModeU: 'clamp-to-edge',
+    addressModeV: 'clamp-to-edge',
+  });
+
   let orbitBuffer = null;
   let orbitCapacity = 0;
   let blaBuffer = null;
   let blaCapacity = 0;
-  let gbuffer = null;
-  let gbufferView = null;
-  let gbufferW = 0;
-  let gbufferH = 0;
+
+  let canvasW = 0;
+  let canvasH = 0;
+  let texW = 0;
+  let texH = 0;
+
+  let prevScreen = null;
+  let prevScreenView = null;
+  let screen = null;
+  let screenStoreView = null;
+  let screenSampleView = null;
+  /** @type {GPUTexture[]} coarse_2x2, coarse_4x4, coarse_8x8 */
+  let coarse = [null, null, null];
+  /** @type {GPUTextureView[]} */
+  let coarseStoreViews = [null, null, null];
+  /** @type {GPUTextureView[]} */
+  let coarseSampleViews = [null, null, null];
+  let scouts = null;
+  let scoutsStoreView = null;
+  let dummyPrev = null;
+  let dummyPrevView = null;
+
   let gbufferReadBuffer = null;
   let gbufferReadCapacity = 0;
-  let scoutGbuffer = null;
-  let scoutGbufferView = null;
   let winnerBuffer = null;
   let winnerReadBuffer = null;
   let lastWinnerW = 0;
   let lastWinnerH = 0;
   let configuredW = 0;
   let configuredH = 0;
-  let computeBindGroup = null;
-  let computeBindGroupExt = null;
-  let scoutBindGroup = null;
-  let scoutBindGroupExt = null;
-  let presentBindGroup = null;
 
-  function invalidateComputeGroups() {
-    computeBindGroup = null;
-    computeBindGroupExt = null;
-    scoutBindGroup = null;
-    scoutBindGroupExt = null;
-  }
-  let hasGbuffer = false;
-  /** Last uploaded CPU arrays — skip writeBuffer when identical references. */
+  let hasScreen = false;
+  let hasPrevScreen = false;
+  let bestPassStride = 0;
+  let writingStride = 0;
+
   let uploadedOrbit = null;
   let uploadedBla = null;
 
-  // Persistent 8-byte winner atomics + MAP_READ staging.
   winnerBuffer = device.createBuffer({
     size: WINNER_BYTES,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
@@ -212,22 +257,134 @@ export async function createRenderer(canvas) {
     size: WINNER_BYTES,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
   });
-  scoutGbuffer = device.createTexture({
-    size: [SCOUT_W, SCOUT_H],
-    format: 'rgba32float',
-    usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
-  });
-  scoutGbufferView = scoutGbuffer.createView();
 
-  // Always-valid empty BLA header so binding 3 is never unbound.
+  dummyPrev = device.createTexture({
+    size: [1, 1],
+    format: GBUFFER_FORMAT,
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  dummyPrevView = dummyPrev.createView();
+  device.queue.writeTexture(
+    { texture: dummyPrev },
+    new Uint16Array(4),
+    { bytesPerRow: 8 },
+    [1, 1],
+  );
+
   const emptyBla = new Float32Array(new ArrayBuffer(16 + 64 * 4 + 32));
-  /** Optional fixed compute size (e.g. fixture export=lognu → 160×120). */
   let forceSize = null;
 
   function setForceSize(size) {
     forceSize = size && size.width > 0 && size.height > 0
       ? { width: size.width | 0, height: size.height | 0 }
       : null;
+  }
+
+  function destroyPool() {
+    if (prevScreen) prevScreen.destroy();
+    if (screen) screen.destroy();
+    for (const t of coarse) {
+      if (t) t.destroy();
+    }
+    if (scouts) scouts.destroy();
+    prevScreen = null;
+    prevScreenView = null;
+    screen = null;
+    screenStoreView = null;
+    screenSampleView = null;
+    coarse = [null, null, null];
+    coarseStoreViews = [null, null, null];
+    coarseSampleViews = [null, null, null];
+    scouts = null;
+    scoutsStoreView = null;
+    hasScreen = false;
+    hasPrevScreen = false;
+    bestPassStride = 0;
+    writingStride = 0;
+  }
+
+  /** coarse index for stride 2/4/8; stride 1 uses screen. */
+  function coarseIndexForStride(stride) {
+    if (stride === 2) return 0;
+    if (stride === 4) return 1;
+    if (stride === 8) return 2;
+    return -1;
+  }
+
+  function createComputeTexture(w, h, extraUsage = 0) {
+    return device.createTexture({
+      size: [w, h],
+      format: GBUFFER_FORMAT,
+      mipLevelCount: 1,
+      usage:
+        GPUTextureUsage.STORAGE_BINDING |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.COPY_DST |
+        extraUsage,
+    });
+  }
+
+  function ensureTexturePool(width, height) {
+    const tw = padTex(width);
+    const th = padTex(height);
+    if (screen && texW === tw && texH === th && canvasW === width && canvasH === height) {
+      return;
+    }
+    destroyPool();
+    canvasW = width;
+    canvasH = height;
+    texW = tw;
+    texH = th;
+
+    prevScreen = device.createTexture({
+      size: [texW, texH],
+      format: GBUFFER_FORMAT,
+      mipLevelCount: 1,
+      usage:
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.COPY_SRC,
+    });
+    prevScreenView = prevScreen.createView();
+
+    screen = createComputeTexture(texW, texH, GPUTextureUsage.RENDER_ATTACHMENT);
+    screenStoreView = screen.createView({
+      format: GBUFFER_FORMAT,
+      dimension: '2d',
+      baseMipLevel: 0,
+      mipLevelCount: 1,
+    });
+    screenSampleView = screen.createView();
+
+    const sizes = [
+      [texW / 2, texH / 2],
+      [texW / 4, texH / 4],
+      [texW / 8, texH / 8],
+    ];
+    for (let i = 0; i < 3; i++) {
+      coarse[i] = createComputeTexture(sizes[i][0], sizes[i][1]);
+      coarseStoreViews[i] = coarse[i].createView({
+        format: GBUFFER_FORMAT,
+        dimension: '2d',
+        baseMipLevel: 0,
+        mipLevelCount: 1,
+      });
+      coarseSampleViews[i] = coarse[i].createView();
+    }
+
+    const sw = Math.max(1, texW / 16);
+    const sh = Math.max(1, texH / 16);
+    if (sw * sh > WIN_INDEX_MASK + 1) {
+      throw new Error(`scout ${sw}×${sh} exceeds winner index capacity`);
+    }
+    scouts = createComputeTexture(sw, sh);
+    scoutsStoreView = scouts.createView({
+      format: GBUFFER_FORMAT,
+      dimension: '2d',
+      baseMipLevel: 0,
+      mipLevelCount: 1,
+    });
   }
 
   function configureDisplay() {
@@ -242,8 +399,6 @@ export async function createRenderer(canvas) {
       canvas.width = w;
       canvas.height = h;
     }
-    // Reconfigure only on size change — calling every present frame
-    // recreates the swapchain and pollutes GPU memory.
     if (configuredW !== w || configuredH !== h) {
       context.configure({
         device,
@@ -253,37 +408,36 @@ export async function createRenderer(canvas) {
       configuredW = w;
       configuredH = h;
     }
-    return { width: w, height: h };
+    ensureTexturePool(w, h);
+    return { width: w, height: h, texW, texH };
   }
 
   function configure() {
-    const size = configureDisplay();
-    ensureGbuffer(size.width, size.height);
-    return size;
+    return configureDisplay();
   }
 
-  function ensureGbuffer(width, height) {
-    if (gbuffer && gbufferW === width && gbufferH === height) return;
-    if (gbuffer) gbuffer.destroy();
-    gbufferW = width;
-    gbufferH = height;
-    gbuffer = device.createTexture({
-      size: [width, height],
-      format: 'rgba32float',
-      usage:
-        GPUTextureUsage.STORAGE_BINDING |
-        GPUTextureUsage.TEXTURE_BINDING |
-        GPUTextureUsage.COPY_SRC,
-    });
-    gbufferView = gbuffer.createView();
-    computeBindGroup = null;
-    computeBindGroupExt = null;
-    presentBindGroup = null;
-    hasGbuffer = false;
+  function getTextureSizes() {
+    return {
+      canvasW,
+      canvasH,
+      texW,
+      texH,
+      scoutW: Math.max(1, texW / 16),
+      scoutH: Math.max(1, texH / 16),
+    };
   }
 
   function gbufferBytesPerRow(width) {
-    return (width * 16 + 255) & ~255;
+    return (width * GBUFFER_BYTES_PER_PIXEL + 255) & ~255;
+  }
+
+  function f16ToF32(h) {
+    const sign = h & 0x8000 ? -1 : 1;
+    const exp = (h >> 10) & 0x1f;
+    const frac = h & 0x3ff;
+    if (exp === 0) return sign * frac * 5.960464477539063e-8;
+    if (exp === 31) return frac ? NaN : sign * Infinity;
+    return sign * (1024 + frac) * Math.pow(2, exp - 25);
   }
 
   function ensureGbufferReadBuffer(byteLength) {
@@ -299,7 +453,6 @@ export async function createRenderer(canvas) {
     });
   }
 
-  /** Next power of two: 2^ceil(log2(n)). Nearby lengths share one allocation. */
   function nextPow2(n) {
     let v = Math.max(1, n >>> 0);
     if ((v & (v - 1)) === 0) return v;
@@ -331,11 +484,6 @@ export async function createRenderer(canvas) {
     return Math.max(need, cap);
   }
 
-  /**
-   * Orbit storage stays at one size while it still fits the upload.
-   * New allocations round sample count up to 2^ceil(log2(n)) so probe
-   * origins that escape early do not shrink and rebuild the buffer.
-   */
   function ensureOrbitBuffer(byteLength) {
     const bytes = Math.max(16, (byteLength + 15) & ~15);
     if (orbitBuffer && orbitCapacity >= bytes) return;
@@ -347,13 +495,10 @@ export async function createRenderer(canvas) {
     });
     orbitCapacity = cap;
     uploadedOrbit = null;
-    invalidateComputeGroups();
   }
 
   function ensureBlaBuffer(byteLength) {
     const bytes = Math.max(16, (byteLength + 15) & ~15);
-    // BLA tables grow and shrink with the orbit. Keep the allocation while
-    // it fits so probe redraws do not destroy and recreate the buffer.
     if (blaBuffer && blaCapacity >= bytes) return;
     const cap = pow2Capacity(bytes, 16);
     if (blaBuffer) blaBuffer.destroy();
@@ -363,7 +508,6 @@ export async function createRenderer(canvas) {
     });
     blaCapacity = cap;
     uploadedBla = null;
-    invalidateComputeGroups();
   }
 
   function uploadFrame(frame) {
@@ -422,7 +566,7 @@ export async function createRenderer(canvas) {
 
   function writeComputeUniforms({
     rotor, center, size, imax, orbitLen, squareRadius, width, height, blaEnabled,
-    pixelScale, extended, trackWinner,
+    pixelScale, extended, trackWinner, stride, canvasWidth, canvasHeight, reusePrev,
   }) {
     const f32 = computeUniformF32;
     const u32 = computeUniformU32;
@@ -449,100 +593,203 @@ export async function createRenderer(canvas) {
       i32[13] = 0;
     }
     u32[14] = trackWinner ? 1 : 0;
-    f32[15] = 0;
+    u32[15] = Math.max(1, stride | 0);
+    // Clip ±1 must span the canvas, not the padded texture (keeps center aligned).
+    u32[16] = Math.max(1, canvasWidth | 0);
+    u32[17] = Math.max(1, canvasHeight | 0);
+    u32[18] = reusePrev ? 1 : 0;
+    u32[19] = 0; // row_offset reserved
     device.queue.writeBuffer(computeUniformBuffer, 0, computeUniformBytes);
   }
 
   function clearWinnerBuffer() {
-    const zeros = new Uint32Array([0, 0]);
-    device.queue.writeBuffer(winnerBuffer, 0, zeros);
-  }
-
-  function writePresentUniforms({ time, colorMode }) {
-    presentUniformF32[0] = time;
-    presentUniformU32[1] = colorMode ? 1 : 0;
-    presentUniformF32[2] = 0;
-    presentUniformF32[3] = 0;
-    device.queue.writeBuffer(presentUniformBuffer, 0, presentUniformBytes);
-  }
-
-  function computeEntries(gView) {
-    return [
-      { binding: 0, resource: { buffer: computeUniformBuffer } },
-      { binding: 1, resource: { buffer: orbitBuffer } },
-      { binding: 2, resource: gView },
-      { binding: 3, resource: { buffer: blaBuffer } },
-      { binding: 4, resource: { buffer: winnerBuffer } },
-    ];
-  }
-
-  function makeComputeGroup(extended, view) {
-    return device.createBindGroup({
-      layout: (extended ? computePipelineExt : computePipeline).getBindGroupLayout(0),
-      entries: computeEntries(view),
-    });
-  }
-
-  function getComputeBindGroup(extended) {
-    if (extended) {
-      if (!computeBindGroupExt) computeBindGroupExt = makeComputeGroup(true, gbufferView);
-      return computeBindGroupExt;
-    }
-    if (!computeBindGroup) computeBindGroup = makeComputeGroup(false, gbufferView);
-    return computeBindGroup;
-  }
-
-  function getScoutBindGroup(extended) {
-    if (extended) {
-      if (!scoutBindGroupExt) scoutBindGroupExt = makeComputeGroup(true, scoutGbufferView);
-      return scoutBindGroupExt;
-    }
-    if (!scoutBindGroup) scoutBindGroup = makeComputeGroup(false, scoutGbufferView);
-    return scoutBindGroup;
-  }
-
-  function getPresentBindGroup() {
-    if (!presentBindGroup) {
-      device.pushErrorScope('validation');
-      presentBindGroup = device.createBindGroup({
-        layout: presentPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: presentUniformBuffer } },
-          { binding: 1, resource: gbufferView },
-          { binding: 2, resource: envView },
-          { binding: 3, resource: envSampler },
-        ],
-      });
-      device.popErrorScope().then((err) => {
-        if (err) console.error('present bind group:', err.message);
-      });
-    }
-    return presentBindGroup;
+    device.queue.writeBuffer(winnerBuffer, 0, new Uint32Array([0, 0]));
   }
 
   /**
-   * Heavy pass: perturbation (+BLA) → G-buffer (lognu, N.x, N.y, mask).
-   * @param {{
-   *   rotor: [number, number],
-   *   center: [number, number],
-   *   size: [number, number],
-   *   imax: number,
-   *   squareRadius?: number,
-   *   orbit: Float32Array,
-   *   blaBuffer?: Float32Array|null,
-   *   pixelScale?: number,
-   * }} frame
+   * baked − display via BD (never subtract absolute centers in f32).
+   * Returns f64; may be ~1e-38 — only used before dividing by disp hx.
    */
-  function recompute(frame) {
-    const display = configureDisplay();
-    if (display.width < 1 || display.height < 1) return { width: 0, height: 0 };
+  function centerDelta(baked, disp) {
+    const hx = Math.min(
+      Math.abs(disp.hx != null ? disp.hx : 1),
+      Math.abs(baked.hx != null ? baked.hx : 1),
+    );
+    const dig = Math.max(16, digitsForScale(hx > 0 ? hx : 1e-16));
+    const r = rounding(dig);
+    const bx = baked.xBd != null ? baked.xBd : bd(baked.x || 0);
+    const by = baked.yBd != null ? baked.yBd : bd(baked.y || 0);
+    const dx = disp.xBd != null ? disp.xBd : bd(disp.x || 0);
+    const dy = disp.yBd != null ? disp.yBd : bd(disp.y || 0);
+    return [toNumber(sub(bx, dx, r)), toNumber(sub(by, dy, r))];
+  }
 
-    const width = display.width;
-    const height = display.height;
-    ensureGbuffer(width, height);
+  /**
+   * Forward map as O(1) clip affine in f64: clip = M·a + off.
+   * Absolute hx ~1e-38 must not enter f32 uniforms (underflow → wrong verts).
+   */
+  function buildForwardMap(baked, disp, aspect) {
+    const asp = Math.max(aspect > 0 ? aspect : 1, 1e-6);
+    const dHx = disp.hx != null && Number.isFinite(disp.hx) && disp.hx !== 0 ? disp.hx : 1;
+    const bHx = baked.hx != null && Number.isFinite(baked.hx) && baked.hx !== 0 ? baked.hx : dHx;
+    const dsx = dHx;
+    const dsy = dHx / asp;
+    const bsx = bHx;
+    const bsy = bHx / asp;
+    const dsxA = Math.max(Math.abs(dsx), Number.MIN_VALUE);
+    const dsyA = Math.max(Math.abs(dsy), Number.MIN_VALUE);
+    const [ddx, ddy] = centerDelta(baked, disp);
+    const dsin = Math.sin(disp.phi || 0);
+    const dcos = Math.cos(disp.phi || 0);
+    const bsin = Math.sin(baked.phi || 0);
+    const bcos = Math.cos(baked.phi || 0);
+    // Columns of R_baked · diag(baked_size), then R_disp⁻¹ / disp_size (f64).
+    const c0x = bsx * bcos;
+    const c0y = bsx * bsin;
+    const c1x = -bsy * bsin;
+    const c1y = bsy * bcos;
+    return {
+      mapMat: [
+        (c0x * dcos + c0y * dsin) / dsxA,
+        (-c0x * dsin + c0y * dcos) / dsyA,
+        (c1x * dcos + c1y * dsin) / dsxA,
+        (-c1x * dsin + c1y * dcos) / dsyA,
+      ],
+      mapOff: [
+        (ddx * dcos + ddy * dsin) / dsxA,
+        (-ddx * dsin + ddy * dcos) / dsyA,
+      ],
+    };
+  }
+
+  function writePresentUniforms(buffer, {
+    time,
+    colorMode,
+    discardEmpty,
+    contentScale,
+    aspect,
+    displayAim,
+    bakedAim,
+  }) {
+    const disp = displayAim || { x: 0, y: 0, hx: 1, phi: 0 };
+    const baked = bakedAim || disp;
+    const { mapMat, mapOff } = buildForwardMap(baked, disp, aspect);
+    presentUniformF32[0] = time || 0;
+    presentUniformU32[1] = colorMode ? 1 : 0;
+    presentUniformU32[2] = discardEmpty ? 1 : 0;
+    presentUniformU32[3] = 0;
+    presentUniformF32[4] = contentScale ? contentScale[0] : 1;
+    presentUniformF32[5] = contentScale ? contentScale[1] : 1;
+    presentUniformF32[6] = 0;
+    presentUniformF32[7] = 0;
+    presentUniformF32[8] = mapMat[0];
+    presentUniformF32[9] = mapMat[1];
+    presentUniformF32[10] = mapMat[2];
+    presentUniformF32[11] = mapMat[3];
+    presentUniformF32[12] = mapOff[0];
+    presentUniformF32[13] = mapOff[1];
+    presentUniformF32[14] = 0;
+    presentUniformF32[15] = 0;
+    device.queue.writeBuffer(buffer, 0, presentUniformBytes);
+  }
+
+  /** Invalidate screen before a new progressive run so stale 1×1 never overlays. */
+  function beginProgressive() {
+    hasScreen = false;
+    bestPassStride = 0;
+    writingStride = 0;
+    if (!screen || !screenSampleView) return;
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: screenSampleView,
+        clearValue: { r: 0, g: 0, b: 0, a: 0 },
+        loadOp: 'clear',
+        storeOp: 'store',
+      }],
+    });
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+  }
+
+  function makeComputeBindGroup(extended, storeView, prevView) {
+    return device.createBindGroup({
+      layout: (extended ? computePipelineExt : computePipeline).getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: computeUniformBuffer } },
+        { binding: 1, resource: { buffer: orbitBuffer } },
+        { binding: 2, resource: storeView },
+        { binding: 3, resource: { buffer: blaBuffer } },
+        { binding: 4, resource: { buffer: winnerBuffer } },
+        { binding: 5, resource: prevView },
+      ],
+    });
+  }
+
+  /**
+   * Dispatch one progressive (or scout) compute pass.
+   * One full pass-grid dispatch: with reusePrev, even×even threads copy from
+   * the coarser texture and the rest recalculate (same path for 4/2/1).
+   * @param {object} frame
+   * @param {{
+   *   stride: number,
+   *   reusePrev?: boolean,
+   *   trackWinner?: boolean,
+   *   scout?: boolean,
+   * }} opts
+   */
+  function computePass(frame, opts = {}) {
+    const display = configureDisplay();
+    if (display.width < 1 || display.height < 1) {
+      return { width: 0, height: 0 };
+    }
+
+    const scout = !!opts.scout;
+    const stride = scout ? 1 : Math.max(1, opts.stride | 0);
+    const reusePrev = !scout && !!opts.reusePrev;
+    const trackWinner = !!opts.trackWinner || scout;
+
+    let width;
+    let height;
+    let storeView;
+    let prevView = dummyPrevView;
+    let outStride = stride;
+
+    if (scout) {
+      width = Math.max(1, texW / 16);
+      height = Math.max(1, texH / 16);
+      storeView = scoutsStoreView;
+      writingStride = -1;
+      outStride = 1;
+    } else if (stride === 1) {
+      width = texW;
+      height = texH;
+      storeView = screenStoreView;
+      writingStride = 1;
+      if (reusePrev) {
+        prevView = coarseSampleViews[coarseIndexForStride(2)];
+      }
+    } else {
+      const idx = coarseIndexForStride(stride);
+      if (idx < 0) throw new Error(`invalid coarse stride ${stride}`);
+      width = texW / stride;
+      height = texH / stride;
+      storeView = coarseStoreViews[idx];
+      writingStride = stride;
+      if (reusePrev) {
+        const prevIdx = coarseIndexForStride(stride * 2);
+        if (prevIdx < 0) throw new Error(`no coarser pass for stride ${stride}`);
+        prevView = coarseSampleViews[prevIdx];
+      }
+    }
 
     const prep = uploadFrame(frame);
-    const imax = Math.max(1, frame.imax | 0);
+    const imax = trackWinner
+      ? Math.max(1, Math.min(SCOUT_IMAX_CAP, frame.imax | 0))
+      : Math.max(1, frame.imax | 0);
+
+    if (trackWinner) clearWinnerBuffer();
+
     writeComputeUniforms({
       rotor: frame.rotor,
       center: prep.center,
@@ -555,84 +802,58 @@ export async function createRenderer(canvas) {
       blaEnabled: prep.blaEnabled,
       pixelScale: prep.scale,
       extended: prep.extended,
-      trackWinner: false,
+      trackWinner,
+      stride: outStride,
+      canvasWidth: scout ? width : canvasW,
+      canvasHeight: scout ? height : canvasH,
+      reusePrev,
     });
 
+    const bindGroup = makeComputeBindGroup(prep.extended, storeView, prevView);
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();
     pass.setPipeline(prep.extended ? computePipelineExt : computePipeline);
-    pass.setBindGroup(0, getComputeBindGroup(prep.extended));
+    pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(
       Math.ceil(width / WORKGROUP),
       Math.ceil(height / WORKGROUP),
     );
     pass.end();
     device.queue.submit([encoder.finish()]);
-    hasGbuffer = true;
+
+    if (scout) {
+      lastWinnerW = width;
+      lastWinnerH = height;
+      writingStride = 0;
+    }
+    // bestPassStride / writingStride cleared in finishPass() after GPU idle.
 
     return {
       width,
       height,
       imax,
       orbitLen: prep.orbitLen,
+      stride: outStride,
+      scout,
     };
   }
 
-  /**
-   * Low-res scout pass: same perturbation kernel on a tiny grid with winner atomics.
-   * Does not replace the display G-buffer.
-   * @param {object} frame same shape as recompute()
-   * @param {{ width?: number, height?: number }} [opts]
-   */
-  function scout(frame, opts = {}) {
-    const width = Math.max(1, Math.min(256, (opts.width != null ? opts.width : SCOUT_W) | 0));
-    const height = Math.max(1, Math.min(256, (opts.height != null ? opts.height : SCOUT_H) | 0));
-    if (width !== SCOUT_W || height !== SCOUT_H) {
-      // Only the fixed 128×128 scout texture is allocated; callers should use defaults.
-      if (width > SCOUT_W || height > SCOUT_H) {
-        throw new Error(`scout size ${width}×${height} exceeds ${SCOUT_W}×${SCOUT_H}`);
-      }
-    }
-
-    const prep = uploadFrame(frame);
-    const imax = Math.max(1, Math.min(SCOUT_IMAX_CAP, frame.imax | 0));
-
-    clearWinnerBuffer();
-    writeComputeUniforms({
-      rotor: frame.rotor,
-      center: prep.center,
-      size: prep.size,
-      imax,
-      orbitLen: prep.orbitLen,
-      squareRadius: prep.squareRadius,
-      width,
-      height,
-      blaEnabled: prep.blaEnabled,
-      pixelScale: prep.scale,
-      extended: prep.extended,
-      trackWinner: true,
-    });
-
-    const encoder = device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(prep.extended ? computePipelineExt : computePipeline);
-    pass.setBindGroup(0, getScoutBindGroup(prep.extended));
-    pass.dispatchWorkgroups(
-      Math.ceil(width / WORKGROUP),
-      Math.ceil(height / WORKGROUP),
-    );
-    pass.end();
-    device.queue.submit([encoder.finish()]);
-
-    lastWinnerW = width;
-    lastWinnerH = height;
-    return { width, height, imax, orbitLen: prep.orbitLen };
+  /** Call after onSubmittedWorkDone() for a progressive pass. */
+  function finishPass(stride) {
+    writingStride = 0;
+    if (stride > 0) bestPassStride = stride;
+    if (stride === 1) hasScreen = true;
   }
 
-  /**
-   * Read back the packed winner { maxIter, pixelIndex } from the last scout.
-   * @returns {Promise<{ maxIter: number, pixelIndex: number, width: number, height: number }|null>}
-   */
+  /** @deprecated use computePass — kept for callers that still expect full-res. */
+  function recompute(frame) {
+    return computePass(frame, { stride: 1, reusePrev: false });
+  }
+
+  function scout(frame, _opts = {}) {
+    return computePass(frame, { scout: true, trackWinner: true });
+  }
+
   async function readWinner() {
     if (lost) throw new Error(lostReason || 'GPU device lost');
     if (lastWinnerW < 1 || lastWinnerH < 1) return null;
@@ -655,18 +876,88 @@ export async function createRenderer(canvas) {
     };
   }
 
-  /**
-   * Cheap pass: sample G-buffer, animate with lognu+time, optional HDRI.
-   * @param {{ time: number, colorMode?: number }} opts
-   */
-  function present(opts) {
-    const { width, height } = configureDisplay();
-    if (width < 1 || height < 1 || !hasGbuffer) return { width, height };
+  /** Copy finished screen into prev_screen for the next transition underlay. */
+  function commitPrevScreen() {
+    if (!screen || !prevScreen || !hasScreen) return;
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToTexture(
+      { texture: screen },
+      { texture: prevScreen },
+      [texW, texH],
+    );
+    device.queue.submit([encoder.finish()]);
+    hasPrevScreen = true;
+  }
 
-    writePresentUniforms({
-      time: opts.time || 0,
-      colorMode: opts.colorMode | 0,
+  function drawTexturedQuad(pass, uniformBuffer, {
+    texView,
+    sampler,
+    time,
+    colorMode,
+    discardEmpty,
+    contentScale,
+    aspect,
+    displayAim,
+    bakedAim,
+  }) {
+    writePresentUniforms(uniformBuffer, {
+      time,
+      colorMode,
+      discardEmpty,
+      contentScale,
+      aspect,
+      displayAim,
+      bakedAim,
     });
+    const bindGroup = device.createBindGroup({
+      layout: presentPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuffer } },
+        { binding: 1, resource: texView },
+        { binding: 2, resource: sampler },
+        { binding: 3, resource: envView },
+        { binding: 4, resource: envSampler },
+      ],
+    });
+    pass.setPipeline(presentPipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.draw(6); // two-triangle content quad
+  }
+
+  /**
+   * @param {{
+   *   time: number,
+   *   colorMode?: number,
+   *   presentMode?: number,
+   *   displayAim?: { x: number, y: number, hx: number, phi?: number },
+   *   prevAim?: { x: number, y: number, hx: number, phi?: number },
+   *   overlayAim?: { x: number, y: number, hx: number, phi?: number },
+   *   zoomOut?: boolean,
+   * }} opts
+   */
+  function present(opts = {}) {
+    const { width, height } = configureDisplay();
+    if (width < 1 || height < 1) return { width, height };
+
+    const mode = opts.presentMode != null ? opts.presentMode | 0 : PRESENT_MODE_STATIC;
+    const canShowScreen = hasScreen && writingStride !== 1;
+    const canShowCoarse = bestPassStride > 1;
+    const useTransition = mode === PRESENT_MODE_TRANSITION && hasPrevScreen;
+
+    // Cold start: no prev_screen and no 1×1 yet — still show coarse (nearest).
+    if (!canShowScreen && !canShowCoarse && !useTransition) return { width, height };
+
+    const contentScale = [
+      canvasW / Math.max(1, texW),
+      canvasH / Math.max(1, texH),
+    ];
+    const aspect = canvasW / Math.max(1, canvasH);
+    const time = opts.time || 0;
+    const colorMode = opts.colorMode | 0;
+    const displayAim = opts.displayAim || { x: 0, y: 0, hx: 1, phi: 0 };
+    const prevAim = opts.prevAim || displayAim;
+    const overlayAim = opts.overlayAim || displayAim;
+    const zoomOut = !!opts.zoomOut;
 
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginRenderPass({
@@ -677,74 +968,127 @@ export async function createRenderer(canvas) {
         storeOp: 'store',
       }],
     });
-    pass.setPipeline(presentPipeline);
-    pass.setBindGroup(0, getPresentBindGroup());
-    pass.draw(3);
+
+    const quadBase = {
+      time,
+      colorMode,
+      discardEmpty: false,
+      contentScale,
+      aspect,
+      displayAim,
+    };
+
+    function drawCoarse(uniformBuffer, bakedAim) {
+      const idx = coarseIndexForStride(bestPassStride);
+      if (idx < 0 || !coarseSampleViews[idx]) return;
+      drawTexturedQuad(pass, uniformBuffer, {
+        texView: coarseSampleViews[idx],
+        sampler: nearestSampler,
+        ...quadBase,
+        bakedAim: bakedAim || displayAim,
+      });
+    }
+
+    function drawNew(uniformBuffer) {
+      if (canShowScreen) {
+        drawTexturedQuad(pass, uniformBuffer, {
+          texView: screenSampleView,
+          sampler: nearestSampler,
+          ...quadBase,
+          bakedAim: overlayAim,
+        });
+      } else if (canShowCoarse) {
+        drawCoarse(uniformBuffer, overlayAim);
+      }
+    }
+
+    function drawPrev(uniformBuffer) {
+      drawTexturedQuad(pass, uniformBuffer, {
+        texView: prevScreenView,
+        sampler: linearSampler,
+        ...quadBase,
+        bakedAim: prevAim,
+      });
+    }
+
+    if (useTransition) {
+      if (zoomOut) {
+        // Zoom-out: new wide underlay, old tight overlay (shrinking inset on top).
+        drawNew(presentUniformBuffer0);
+        drawPrev(presentUniformBuffer1);
+      } else {
+        // Zoom-in: old underlay fills→magnifies, new overlay inset→full.
+        drawPrev(presentUniformBuffer0);
+        drawNew(presentUniformBuffer1);
+      }
+    } else if (canShowScreen) {
+      // Static: baked == display → identity forward map.
+      drawTexturedQuad(pass, presentUniformBuffer0, {
+        texView: screenSampleView,
+        sampler: linearSampler,
+        ...quadBase,
+        bakedAim: displayAim,
+      });
+    } else if (canShowCoarse) {
+      // Cold start / progressive refine before 1×1: nearest-upsampled coarse.
+      drawCoarse(presentUniformBuffer0, displayAim);
+    }
+
     pass.end();
     device.queue.submit([encoder.finish()]);
 
-    return { width, height };
+    return { width, height, presentMode: useTransition ? PRESENT_MODE_TRANSITION : PRESENT_MODE_STATIC };
   }
 
-  /**
-   * CPU readback of G-buffer (lognu, Nx, Ny, mask) for image-based probe search.
-   * @returns {Promise<{ width: number, height: number, data: Float32Array }|null>}
-   */
+  /** Read screen (full-res) for image-search / export. */
   async function readGbuffer() {
     if (lost) throw new Error(lostReason || 'GPU device lost');
-    if (!gbuffer || !hasGbuffer || gbufferW < 1 || gbufferH < 1) return null;
-    const width = gbufferW;
-    const height = gbufferH;
-    const bytesPerRow = gbufferBytesPerRow(width);
-    const tightlyPacked = width * 16;
-    ensureGbufferReadBuffer(bytesPerRow * height);
+    if (!screen || !hasScreen) return null;
+
+    const readW = canvasW;
+    const readH = canvasH;
+    const bytesPerRow = gbufferBytesPerRow(readW);
+    ensureGbufferReadBuffer(bytesPerRow * readH);
 
     const encoder = device.createCommandEncoder();
     encoder.copyTextureToBuffer(
-      { texture: gbuffer },
-      { buffer: gbufferReadBuffer, bytesPerRow, rowsPerImage: height },
-      { width, height },
+      { texture: screen, mipLevel: 0 },
+      { buffer: gbufferReadBuffer, bytesPerRow, rowsPerImage: readH },
+      { width: readW, height: readH },
     );
     device.queue.submit([encoder.finish()]);
     await mapRead(gbufferReadBuffer);
 
     const mapped = new Uint8Array(gbufferReadBuffer.getMappedRange());
-    const data = new Float32Array(width * height * 4);
-    if (bytesPerRow === tightlyPacked) {
-      data.set(new Float32Array(mapped.buffer, mapped.byteOffset, data.length));
-    } else {
-      const src = mapped;
-      const dst = new Uint8Array(data.buffer);
-      for (let y = 0; y < height; y++) {
-        dst.set(
-          src.subarray(y * bytesPerRow, y * bytesPerRow + tightlyPacked),
-          y * tightlyPacked,
-        );
+    const view = new DataView(mapped.buffer, mapped.byteOffset, mapped.byteLength);
+    const data = new Float32Array(readW * readH * 4);
+    const rowFloats = readW * 4;
+    for (let y = 0; y < readH; y++) {
+      const rowOff = y * bytesPerRow;
+      const dstOff = y * rowFloats;
+      for (let i = 0; i < rowFloats; i++) {
+        data[dstOff + i] = f16ToF32(view.getUint16(rowOff + i * 2, true));
       }
     }
     gbufferReadBuffer.unmap();
-    return { width, height, data };
+    return { width: readW, height: readH, data };
   }
 
   function destroy() {
     if (orbitBuffer) orbitBuffer.destroy();
     if (blaBuffer) blaBuffer.destroy();
-    if (gbuffer) gbuffer.destroy();
     if (gbufferReadBuffer) gbufferReadBuffer.destroy();
-    if (scoutGbuffer) scoutGbuffer.destroy();
+    destroyPool();
+    if (dummyPrev) dummyPrev.destroy();
     if (winnerBuffer) winnerBuffer.destroy();
     if (winnerReadBuffer) winnerReadBuffer.destroy();
     orbitBuffer = null;
     blaBuffer = null;
-    gbuffer = null;
-    gbufferView = null;
     gbufferReadBuffer = null;
-    scoutGbuffer = null;
-    scoutGbufferView = null;
+    dummyPrev = null;
+    dummyPrevView = null;
     winnerBuffer = null;
     winnerReadBuffer = null;
-    invalidateComputeGroups();
-    presentBindGroup = null;
     uploadedOrbit = null;
     uploadedBla = null;
     orbitCapacity = 0;
@@ -754,9 +1098,9 @@ export async function createRenderer(canvas) {
     configuredH = 0;
     lastWinnerW = 0;
     lastWinnerH = 0;
-    hasGbuffer = false;
     computeUniformBuffer.destroy();
-    presentUniformBuffer.destroy();
+    presentUniformBuffer0.destroy();
+    presentUniformBuffer1.destroy();
     envTexture.destroy();
     if (typeof device.destroy === 'function') device.destroy();
   }
@@ -765,8 +1109,13 @@ export async function createRenderer(canvas) {
   return {
     device,
     recompute,
+    computePass,
+    finishPass,
+    beginProgressive,
+    commitPrevScreen,
     scout,
     present,
+    getTextureSizes,
     readGbuffer,
     readWinner,
     configureDisplay,
@@ -777,6 +1126,15 @@ export async function createRenderer(canvas) {
     },
     get lostReason() {
       return lostReason;
+    },
+    get hasScreen() {
+      return hasScreen;
+    },
+    get hasPrevScreen() {
+      return hasPrevScreen;
+    },
+    get bestPassStride() {
+      return bestPassStride;
     },
   };
 }

@@ -61,8 +61,10 @@ export function originFromScoutPixel(
 
 /**
  * Whether the scout winner is worth upgrading the seed origin.
- * Upgrade when the winner survived meaningfully longer than a shallow escape,
- * or hit the iteration ceiling (interior / deep filament).
+ * Scout already picked the deepest pixel in-view — take it unless the dwell is
+ * trivially shallow. Do not require a large fraction of scoutImax (65535): deep
+ * filaments without a nucleus often escape well below that and still need the
+ * reference moved (otherwise only a reload-from-center works).
  */
 export function shouldUpgradeOrigin(winner, imax, opts = {}) {
   if (!winner || !(winner.maxIter > 0)) return false;
@@ -70,23 +72,28 @@ export function shouldUpgradeOrigin(winner, imax, opts = {}) {
   if (winner.maxIter < minIters) return false;
   // Interior / near-max: always take it.
   if (winner.maxIter >= (imax | 0) - 1) return true;
-  // Exterior: upgrade if clearly deep relative to budget.
+  // Exterior: upgrade if clearly deeper than noise. Cap the ratio threshold so
+  // a 65535 scout ceiling does not demand ~16k dwell for filament views.
   const ratio = opts.ratio != null ? opts.ratio : 0.25;
-  return winner.maxIter >= Math.max(minIters, ((imax | 0) * ratio) | 0);
+  const ratioFloor = Math.min(4096, ((imax | 0) * ratio) | 0);
+  return winner.maxIter >= Math.max(minIters, ratioFloor);
 }
 
 /**
  * True when a pending temporal winner still looks useful for the new aim.
- * Requires the point to lie inside the new viewport and survive enough iters.
+ * Requires the point near the view center (not merely inside the rectangle —
+ * a leftover nucleus in the corner must not skip scout on a filament pan).
  */
 export function pendingWinnerStillDeep(pending, imax, aim, opts = {}) {
   if (!pending || pending.maxIter == null || !pending.origin || !aim) return false;
   const ratio = opts.ratio != null ? opts.ratio : 0.5;
   if (pending.maxIter < Math.max(64, ((imax | 0) * ratio) | 0)) return false;
-  return originInView(pending.origin, aim, opts.margin);
+  // Default half-view: must stay a central reference, not an edge leftover.
+  const margin = opts.margin != null ? opts.margin : 0.5;
+  return originInView(pending.origin, aim, margin);
 }
 
-/** Rough f64 test: origin inside aim rectangle (with margin on half-width). */
+/** Rough f64 test: origin inside aim rectangle (margin scales half-width). */
 export function originInView(origin, aim, margin = 1.05) {
   const m = margin != null ? margin : 1.05;
   const hx = Math.abs(toNumber(bd(aim.hx))) * m;

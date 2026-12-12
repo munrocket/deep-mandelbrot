@@ -3,4 +3,6 @@ public/build
 reference
 .certs
 .DS_Store
-test/e2e/screenshots
+# Regenerated goldens — keep timings.json in git for BLA↔PT speed gates
+test/e2e/screenshots/*
+!test/e2e/screenshots/timings.json

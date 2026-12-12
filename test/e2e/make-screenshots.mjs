@@ -67,7 +67,7 @@ if (BROWSER_RAW !== 'chrome' && BROWSER !== 'safari') {
   console.error(`Invalid --browser=${BROWSER_RAW} (use chrome or safari)`);
   process.exit(1);
 }
-/** Safety caps — ready signal is footer `.hud` showing `Nms cpu + Mms gpu`. */
+/** Safety caps — ready signal is footer `.hud` showing `Nms prep + Mms gpu`. */
 const TIMEOUT_OVERRIDE_MS = arg('timeout-ms', null);
 const TIMEOUT_DEFAULT_MS = 60_000;  // L1–L4
 const TIMEOUT_DEEP_MS = 300_000;    // L5–L6 soft path
@@ -177,7 +177,7 @@ function chromeSession(page, state = {}) {
         () => {
           if (window.__gpuDeviceLost) return true;
           const hud = document.querySelector('footer.statusbar .hud');
-          const ready = hud && /^\d+ms(?:\s+scout\s*\+\s*\d+ms)?\s+cpu\s*\+\s*\d+ms\s+gpu$/.test(hud.textContent.trim());
+          const ready = hud && /^\d+ms\s+(?:prep\s*\+\s*\d+ms\s+gpu|(?:scout\s*\+\s*\d+ms\s+)?cpu\s*\+\s*\d+ms\s+gpu)$/.test(hud.textContent.trim());
           const cap = window.__gbufferCapture;
           return !!(ready && cap && cap.rgba && cap.width > 0 && cap.height > 0);
         },
@@ -209,7 +209,7 @@ function chromeSession(page, state = {}) {
           height: c.height,
           maxIters: c.maxIters,
           mode: c.mode,
-          cpuMs: c.cpuMs,
+          prepMs: c.prepMs,
           gpuMs: c.gpuMs,
           refMs: c.refMs | 0,
           blaMs: c.blaMs | 0,
@@ -242,11 +242,11 @@ async function captureOne(session, fixture, mode) {
   const expectedBlack = Boolean(byId.get(id)?.expectedBlack);
   const flat = stats.unique <= 1 && exterior > 0;
   const black = exterior === 0;
-  const cpuMs = raw.cpuMs | 0;
+  const prepMs = raw.prepMs | 0;
   const gpuMs = raw.gpuMs | 0;
   const refMs = raw.refMs | 0;
   const blaMs = raw.blaMs | 0;
-  const timing = `${cpuMs}ms + ${gpuMs}ms`;
+  const timing = `${prepMs}ms + ${gpuMs}ms`;
   const breakdown = `ref ${refMs}ms bla ${blaMs}ms`;
   const wall = ((Date.now() - t0) / 1000).toFixed(1);
   const meta =
@@ -272,7 +272,7 @@ async function captureOne(session, fixture, mode) {
       flat,
       black,
       expectedBlack,
-      cpuMs,
+      prepMs,
       gpuMs,
       error: 'unexpected black screen (not written)',
     };
@@ -304,7 +304,7 @@ async function captureOne(session, fixture, mode) {
     flat,
     black,
     expectedBlack,
-    cpuMs,
+    prepMs,
     gpuMs,
     refMs,
     blaMs,
@@ -322,14 +322,14 @@ function loadTimings() {
   }
 }
 
-/** Merge successful captures into screenshots/timings.json: { id: { MODE: { cpu, gpu, ref?, bla? } } }. */
+/** Merge successful captures into screenshots/timings.json: { id: { MODE: { prep, gpu, ref?, bla? } } }. */
 function writeTimings(results) {
   const timings = loadTimings();
   for (const r of results) {
     if (r.error) continue;
     if (!timings[r.id]) timings[r.id] = {};
     timings[r.id][r.mode] = {
-      cpu: r.cpuMs | 0,
+      prep: r.prepMs | 0,
       gpu: r.gpuMs | 0,
       ref: r.refMs | 0,
       bla: r.blaMs | 0,
