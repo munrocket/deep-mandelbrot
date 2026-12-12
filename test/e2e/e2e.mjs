@@ -5,11 +5,13 @@
  * Usage:
  *   npm run test:e2e
  *   npm run test:e2e -- --only=l4-spine
+ *   npm run test:e2e -- --only=l1
  *
  * Requires HTTPS server (npm start) with a built bundle.
  *
  * Options (forwarded to capture / compares):
- *   --only=l1-spine,l4-spine
+ *   --only=l1-spine,l4-spine   (exact ids)
+ *   --only=l1                  (band shorthand)
  *   --dir=test/e2e/screenshots
  *   --tol=16
  *   --mask-max=0.02
@@ -22,7 +24,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { spawnSync } from 'child_process';
 import { decodePngGray } from './packing.mjs';
-import { arg, onlyIds } from '../args.mjs';
+import { arg, filterFixtures, onlyIds } from '../args.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
@@ -178,13 +180,10 @@ function forwardArgs() {
 }
 
 function main() {
-  let fixtures = FIXTURES;
-  if (ONLY) {
-    fixtures = FIXTURES.filter((f) => ONLY.includes(f.id));
-    if (!fixtures.length) {
-      console.error(`No fixtures match --only=${ONLY.join(',')}`);
-      process.exit(1);
-    }
+  const fixtures = filterFixtures(FIXTURES, ONLY);
+  if (ONLY && !fixtures.length) {
+    console.error(`No fixtures match --only=${ONLY.join(',')} (id or band like l1)`);
+    process.exit(1);
   }
 
   fs.mkdirSync(DIR, { recursive: true });

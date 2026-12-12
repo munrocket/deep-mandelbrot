@@ -21,7 +21,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { decodePngGray, sampleGray } from '../e2e/packing.mjs';
-import { arg, onlyIds } from '../args.mjs';
+import { arg, filterFixtures, onlyIds } from '../args.mjs';
 import {
   EXPORT_W,
   EXPORT_H,
@@ -173,13 +173,10 @@ function checkFixture(fixture) {
 }
 
 function main() {
-  let fixtures = FIXTURES;
-  if (ONLY) {
-    fixtures = FIXTURES.filter((f) => ONLY.includes(f.id));
-    if (!fixtures.length) {
-      console.error(`No fixtures match --only=${ONLY.join(',')}`);
-      process.exit(1);
-    }
+  const fixtures = filterFixtures(FIXTURES, ONLY);
+  if (ONLY && !fixtures.length) {
+    console.error(`No fixtures match --only=${ONLY.join(',')} (id or band like l1)`);
+    process.exit(1);
   }
 
   console.log(

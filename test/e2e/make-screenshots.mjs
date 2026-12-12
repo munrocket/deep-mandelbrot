@@ -8,7 +8,8 @@
  * Options:
  *   --base=https://localhost:8443
  *   --out=test/e2e/screenshots
- *   --only=l1-spine,l4-spine
+ *   --only=l1-spine,l4-spine   (exact ids)
+ *   --only=l1                  (band shorthand → all L1 fixtures)
  *   --modes=BLA,PT          (default: both for normal fixtures; BLA-only if expectedBlack)
  *   --browser=chrome|safari (default: chrome; safari uses system Safari + safaridriver)
  *   --headed
@@ -20,15 +21,26 @@ import { fileURLToPath } from 'url';
 import { chromium } from 'playwright';
 import { gbufferLognuToGray8, gray8ToPngBuffer, grayStats } from './packing.mjs';
 import { startSafariDriver, openSafariSession } from './safariDriver.mjs';
-import { arg } from '../args.mjs';
+import { arg, filterFixtures, onlyIds } from '../args.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
 
 /** Format scale like the app URL serializer (3 significant fraction digits). */
 function formatScale(v) {
+  const s = String(v).trim();
+  // Deep scales (e.g. 2.667e-1000) underflow Number() to 0 — keep the string.
+  const expMatch = /^([+-]?\d*\.?\d+)e([+-]?\d+)$/i.exec(s);
+  if (expMatch) {
+    const exp = Number(expMatch[2]);
+    if (Number.isFinite(exp) && exp <= -300) {
+      const mant = Number(expMatch[1]);
+      if (!Number.isFinite(mant)) return s;
+      return `${mant.toFixed(3).replace(/\.?0+$/, '')}e${exp}`.replace(/e\+/i, 'e');
+    }
+  }
   const n = Number(v);
-  if (!Number.isFinite(n)) return String(v);
+  if (!Number.isFinite(n) || n === 0 && /e-/i.test(s)) return s;
   const a = Math.abs(n);
   if (a !== 0 && (a < 1e-2 || a >= 1e4)) {
     return n.toExponential(3).replace(/e\+/i, 'e');
@@ -55,10 +67,7 @@ function captureUrl(base, f, mode) {
 
 const BASE = arg('base', process.env.FIXTURE_BASE || 'https://localhost:8443');
 const OUT_DIR = path.resolve(ROOT, arg('out', 'test/e2e/screenshots'));
-const ONLY = (arg('only', '') || '')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
+const ONLY = onlyIds(arg('only', '') || '');
 const MODES_ARG = arg('modes', null);
 const HEADED = Boolean(arg('headed', false));
 const BROWSER_RAW = String(arg('browser', process.env.FIXTURE_BROWSER || 'chrome')).toLowerCase();
@@ -67,7 +76,7 @@ if (BROWSER_RAW !== 'chrome' && BROWSER !== 'safari') {
   console.error(`Invalid --browser=${BROWSER_RAW} (use chrome or safari)`);
   process.exit(1);
 }
-/** Safety caps — ready signal is footer `.hud` showing `Nms cpu + Mms gpu`. */
+/** Safety caps — ready signal is footer `.hud` showing `PT: 12ms cpu + 34ms gpu` (or `20.2s`). */
 const TIMEOUT_OVERRIDE_MS = arg('timeout-ms', null);
 const TIMEOUT_DEFAULT_MS = 60_000;  // L1–L4
 const TIMEOUT_DEEP_MS = 300_000;    // L5–L6 soft path
@@ -88,12 +97,12 @@ const ladder = JSON.parse(
   fs.readFileSync(path.join(ROOT, 'test/e2e/fixtures.json'), 'utf8'),
 );
 const allFixtures = Array.isArray(ladder) ? ladder : (ladder.fixtures || []);
-const fixtures = ONLY.length
-  ? allFixtures.filter((f) => ONLY.includes(f.id))
-  : allFixtures;
+const fixtures = filterFixtures(allFixtures, ONLY);
 
 if (!fixtures.length) {
-  console.error('No fixtures to capture. Check --only=… against fixtures.json');
+  console.error(
+    `No fixtures to capture. Check --only=${(ONLY || []).join(',') || '…'} (id or band like l1)`,
+  );
   process.exit(1);
 }
 
@@ -177,7 +186,8 @@ function chromeSession(page, state = {}) {
         () => {
           if (window.__gpuDeviceLost) return true;
           const hud = document.querySelector('footer.statusbar .hud');
-          const ready = hud && /^\d+ms(?:\s+scout\s*\+\s*\d+ms)?\s+cpu\s*\+\s*\d+ms\s+gpu$/.test(hud.textContent.trim());
+          // Desktop HUD is `BLA: 12ms cpu + 34ms gpu` (space after colon from formatTiming).
+          const ready = hud && /^(?:BLA|PT):\s*\d+(?:\.\d+)?(?:ms|s)(?:\s+scout\s*\+\s*\d+(?:\.\d+)?(?:ms|s))?\s+cpu\s*\+\s*\d+(?:\.\d+)?(?:ms|s)\s+gpu$/.test(hud.textContent.trim());
           const cap = window.__gbufferCapture;
           return !!(ready && cap && cap.rgba && cap.width > 0 && cap.height > 0);
         },

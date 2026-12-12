@@ -13,38 +13,56 @@
   } from './deepzoom/webgpu.js';
   import {
     readAimFromLocation, writeAimToLocation, parseAim, formatXY, formatScalePhi,
-    hashHasMode,
+    hashHasMode, defaultHomeHx, DEFAULT_SCALE_MIN,
   } from './deepzoom/urlAim.js';
 
   const MAX_ITERS = 10000000;
   const MIN_DIGITS = 2; // allow very low precision for testing
-  const MAX_DIGITS = 256;
+  const MAX_DIGITS = 1100;
   /** Fixed compute size for `?export=lognu` console capture. */
   const EXPORT_W = 160;
   const EXPORT_H = 120;
-  const DEFAULT_AIM = () => ({
-    x: bd('-0.75'),
-    y: bd('0'),
-    hx: bd('3'),
-    hy: bd('3'),
-    phi: 0,
-  });
 
-  export let showLoc = 'center (-0.75, 0) scale 3';
+  /** Guess CSS aspect before the control canvas exists (cold start). */
+  function guessAspect() {
+    if (typeof window === 'undefined') return 1;
+    const w = window.innerWidth || 1;
+    // Header + footer ~4rem; keep the set framed in the stage.
+    const h = Math.max(1, (window.innerHeight || 1) - 64);
+    return w / h;
+  }
+
+  /**
+   * Cold-start / reset aim: min(hx, hy) = 2 so the Mandelbrot fits
+   * very wide and very tall screens (hx = 2·max(1, aspect)).
+   */
+  const DEFAULT_AIM = (aspect = guessAspect()) => {
+    const a = aspect > 0 && Number.isFinite(aspect) ? aspect : 1;
+    const hx = defaultHomeHx(a);
+    return {
+      x: bd('-0.75'),
+      y: bd('0'),
+      hx: bd(hx),
+      hy: bd(hx / a),
+      phi: 0,
+    };
+  };
+
+  export let showLoc = `center (-0.75, 0) scale ${DEFAULT_SCALE_MIN}`;
   export let onReset = () => {};
   export let showIters = 2048;
-  export let showDigits = 20;
   export let showMode = 'PT';
   export let showTiming = '…';
   export let coloring = 'smooth';
   export let onBumpIters = (_dir) => {};
-  export let onBumpDigits = (_dir) => {};
   export let onColoringChange = () => {};
 
   let gpuCanvas;
   let controlCanvas;
   let scheduleDraw = () => {};
   let persistUrl = () => {};
+  /** Phone / iPad zoom-out control (assigned in onMount). */
+  let onMobileZoomOut = () => {};
 
   // Console capture: ?export=lognu forces 160×120 and locks hash #mode (skip auto-BLA).
   const searchParams = typeof location !== 'undefined'
@@ -66,9 +84,25 @@
     showMode = shouldAutoBla(aim.hx) ? 'BLA' : 'PT';
   }
 
+  /** Label scale = shorter half-extent: hy on wide screens, hx on tall. */
+  function displayScale(a = aim) {
+    const hxN = Math.abs(toNumber(bd(a.hx)));
+    if (!(hxN > 0) || !Number.isFinite(hxN)) return DEFAULT_SCALE_MIN;
+    let aspect = guessAspect();
+    if (typeof document !== 'undefined') {
+      const el = document.getElementById('glcontrol');
+      if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+        aspect = el.clientWidth / el.clientHeight;
+      }
+    }
+    const hyN = hxN / Math.max(aspect, 1e-9);
+    // wide (aspect>1): hy < hx → show hy; tall: hx < hy → show hx
+    return Math.min(hxN, hyN);
+  }
+
   function syncLocLabels(a = aim) {
-    const dig = Math.max(2, showDigits | 0);
-    showLoc = `center (${formatXY(a.x, dig)}, ${formatXY(a.y, dig)}) scale ${formatScalePhi(a.hx)}`;
+    const dig = Math.max(2, digitsForScale(a.hx) | 0);
+    showLoc = `center (${formatXY(a.x, dig)}, ${formatXY(a.y, dig)}) scale ${formatScalePhi(displayScale(a))}`;
   }
   syncLocLabels(aim);
 
@@ -77,10 +111,18 @@
     let redrawTimer = null;
     let resizeRequestId = 0;
     let dead = false;
-    let prevIters = loadedIters != null ? loadedIters : 2048;
-    let itersOverride = loadedIters; // null → auto; else floor for budget
-    let digitBoost = 0; // offset vs digitsForScale (can be negative)
-    const DIGIT_STEP = 4;
+    const ITER_STEP = 1.3;
+    const MIN_ITERS = 2048;
+    let prevIters = loadedIters != null ? loadedIters : MIN_ITERS;
+    /** Last unscaled autoIterations result (before itersMult). */
+    let prevAuto = loadedIters != null ? loadedIters : MIN_ITERS;
+    /** User magnification of the auto heuristic: imax ≈ round(auto · itersMult). Default 0.5. */
+    const ITERS_MULT_DEFAULT = 0.7;
+    let itersMult = ITERS_MULT_DEFAULT;
+    /** Hash `iters=` restore: use exact count once; set itersMult = exact/auto. */
+    let pendingHashIters = exportLognu ? null : loadedIters;
+    /** Export fixtures: exact hash iters (no auto / mult). */
+    let exportItersExact = exportLognu && loadedIters != null ? loadedIters : null;
     let writingUrl = false;
     let presentRaf = 0;
 
@@ -111,8 +153,13 @@
     const ctx = control.getContext('2d');
 
     function syncControlSize() {
-      control.width = control.clientWidth;
-      control.height = control.clientHeight;
+      const { w, h } = viewPixelSize();
+      const bw = Math.max(1, Math.round(w));
+      const bh = Math.max(1, Math.round(h));
+      if (control.width !== bw || control.height !== bh) {
+        control.width = bw;
+        control.height = bh;
+      }
       ctx.clearRect(0, 0, control.width, control.height);
     }
 
@@ -128,26 +175,105 @@
       }
     }
 
-    function currentDigits(hx = aim.hx) {
-      const auto = digitsForScale(hx);
-      return Math.max(MIN_DIGITS, Math.min(MAX_DIGITS, auto + digitBoost));
+    /**
+     * Layout box for pointer mapping — same client box the GPU canvas paints into.
+     * Aspect follows the GPU buffer (after DPR), matching draw()/configureDisplay.
+     */
+    function viewPixelSize() {
+      const el = (gpuCanvas && gpuCanvas.clientWidth > 0) ? gpuCanvas : control;
+      const w = Math.max(1, el.clientWidth || 1);
+      const h = Math.max(1, el.clientHeight || 1);
+      let aspect = w / h;
+      if (gpuCanvas && gpuCanvas.width > 0 && gpuCanvas.height > 0) {
+        aspect = gpuCanvas.width / Math.max(1, gpuCanvas.height);
+      }
+      return { w, h, aspect };
     }
 
-    function getPos(e) {
-      trig();
+    /** Canvas CSS-pixel width P for ΔC = 2|hx|/P (our half-width hx). */
+    function digitPixels() {
+      return Math.max(1, Math.round(viewPixelSize().w));
+    }
+
+    function autoDigitsFor(hx) {
+      return digitsForScale(hx, { pixels: digitPixels() });
+    }
+
+    function currentDigits(hx = aim.hx) {
+      return Math.max(MIN_DIGITS, Math.min(MAX_DIGITS, autoDigitsFor(hx)));
+    }
+
+    /**
+     * Half-extents matching compute + present: hy = hx / aspect.
+     * Never use raw aim.hy (URL often sets hy=hx) — that only feels right near center.
+     */
+    function aimHalfExtents() {
+      const { w, h, aspect } = viewPixelSize();
       const dig = currentDigits();
       const r = rounding(dig);
-      const dx = mul(aim.hx, bd(2 * e.offsetX / control.width - 1), r);
-      const dy = mul(aim.hy, bd(2 * e.offsetY / control.height - 1), r);
+      const hx = aim.hx;
+      const hy = div(hx, bd(aspect), r);
+      aim.hy = hy;
+      return { w, h, aspect, hx, hy, dig, r };
+    }
+
+    /**
+     * clientXY → canvas CSS pixels in clientWidth/Height space.
+     * Must NOT use raw (client - rect) with clientWidth: under browser zoom /
+     * subpixel layout, rect.size ≠ clientSize and Y systematically drifts.
+     */
+    function clientToCanvas(clientX, clientY) {
+      const el = (gpuCanvas && gpuCanvas.clientWidth > 0) ? gpuCanvas : control;
+      const rect = el.getBoundingClientRect();
+      const { w, h } = viewPixelSize();
+      const rw = rect.width > 0 ? rect.width : w;
+      const rh = rect.height > 0 ? rect.height : h;
       return {
-        x: add(aim.x, add(mul(dx, bd(prevCos), r), mul(dy, bd(prevSin), r), r), r),
-        y: add(aim.y, sub(mul(dx, bd(prevSin), r), mul(dy, bd(prevCos), r), r), r),
-        px: e.offsetX,
-        py: e.offsetY,
+        offsetX: ((clientX - rect.left) / rw) * w,
+        offsetY: ((clientY - rect.top) / rh) * h,
       };
     }
 
+    function eventOffsets(e) {
+      return clientToCanvas(
+        e.clientX != null ? e.clientX : 0,
+        e.clientY != null ? e.clientY : 0,
+      );
+    }
+
+    /**
+     * Screen CSS pixel → complex plane. Matches shaders.wgsl.js / scout.js:
+     *   ax = 2*x/w - 1
+     *   ay = 1 - 2*y/h          (Y-up clip; top of screen → +ay)
+     *   Δ = R_φ · (hx·ax, hy·ay)
+     *   R_φ via rotor (sin φ, cos φ): (zx cos − zy sin, zx sin + zy cos)
+     */
+    function getPosFromXY(offsetX, offsetY) {
+      trig();
+      const { w, h, hx, hy, r } = aimHalfExtents();
+      const ax = 2 * offsetX / w - 1;
+      const ay = 1 - 2 * offsetY / h;
+      const zx = mul(hx, bd(ax), r);
+      const zy = mul(hy, bd(ay), r);
+      return {
+        x: add(aim.x, sub(mul(zx, bd(prevCos), r), mul(zy, bd(prevSin), r), r), r),
+        y: add(aim.y, add(mul(zx, bd(prevSin), r), mul(zy, bd(prevCos), r), r), r),
+        px: offsetX,
+        py: offsetY,
+      };
+    }
+
+    function getPos(e) {
+      const { offsetX, offsetY } = eventOffsets(e);
+      return getPosFromXY(offsetX, offsetY);
+    }
+
     const WHEEL_DEBOUNCE_MS = 120;
+    /** Left/right click (and mobile tap / − button) zoom step. */
+    const CLICK_ZOOM_IN = 1 / 9;
+    const CLICK_ZOOM_OUT = 9;
+    /** Pinch zoom gain: PC trackpad + mobile two-finger (rotation stays 1:1). */
+    const PINCH_ZOOM_GAIN = 3;
 
     function aimKey(a) {
       return `${a.x}|${a.y}|${a.hx}|${a.phi || 0}`;
@@ -175,9 +301,13 @@
 
     /** Canvas W/H — same aspect draw() uses for hy = hx / ratio. */
     function viewAspect() {
-      const w = control.clientWidth || control.width || 1;
-      const h = control.clientHeight || control.height || 1;
-      return w / Math.max(1, h);
+      return viewPixelSize().aspect;
+    }
+
+    // Cold start with empty hash: fit min(hx,hy)=2 to the real canvas aspect.
+    if (!loadedAim) {
+      aim = DEFAULT_AIM(viewAspect());
+      syncLocLabels(aim);
     }
 
     /**
@@ -229,7 +359,7 @@
       // Relative to `a` as origin — keeps deep Δc out of absolute f64 cancellation.
       const dig = Math.max(
         16,
-        digitsForScale(Math.min(Math.abs(a.hx), Math.abs(b.hx)) || 1e-16),
+        autoDigitsFor(Math.min(Math.abs(a.hx), Math.abs(b.hx)) || 1e-16),
       );
       const r = rounding(dig);
       const ax = a.xBd != null ? a.xBd : bd(a.x);
@@ -258,6 +388,7 @@
     }
 
     function beginAimTransition(nextAim) {
+      preferProgressive = false;
       const fromLive = transitionActive && displayAim
         ? displayAim
         : (screenAim || prevScreenAim || floatAim(aim));
@@ -287,13 +418,6 @@
         return;
       }
       displayAim = lerpAim(transitionFrom, transitionTo, t);
-    }
-
-    function resolvePresentMode() {
-      if (!renderer || !renderer.hasPrevScreen) return PRESENT_MODE_STATIC;
-      // Stay on two-quad transition while tweening or until 1×1 has landed.
-      if (transitionActive || !renderer.hasScreen) return PRESENT_MODE_TRANSITION;
-      return PRESENT_MODE_STATIC;
     }
 
     function runDraw() {
@@ -452,6 +576,38 @@
       });
     }
 
+    /** Coarse pointer / no-hover → compact timing (phones, tablets). */
+    function isCompactTimingUi() {
+      return typeof matchMedia === 'function'
+        && matchMedia('(hover: none), (any-pointer: coarse)').matches;
+    }
+
+    /** Format a duration for the footer HUD: `12ms` or `20.2s` when ≥1s. */
+    function formatDuration(ms) {
+      const v = Math.max(0, +ms || 0);
+      if (v >= 1000) return `${(v / 1000).toFixed(1)}s`;
+      return `${v | 0}ms`;
+    }
+
+    /**
+     * Footer shows `MODE:showTiming`.
+     * Mobile: `12ms+34ms` → `PT:12ms+34ms`
+     * Desktop: `12ms cpu + 34ms gpu` → `PT: 12ms cpu + 34ms gpu`
+     * Durations ≥1s use seconds (`20.2s`).
+     * @param {number} cpu
+     * @param {number|null} gpu null while GPU pass is still running
+     */
+    function formatTiming(cpu, gpu) {
+      const c = formatDuration(cpu);
+      if (gpu == null) {
+        return isCompactTimingUi() ? c : ` ${c} cpu`;
+      }
+      const g = formatDuration(gpu);
+      return isCompactTimingUi()
+        ? `${c}+${g}`
+        : ` ${c} cpu + ${g} gpu`;
+    }
+
     /** One present with fresh displayAim + time (keeps coloring alive between GPU waits). */
     function presentOnce(now = performance.now()) {
       if (!renderer || dead) return;
@@ -540,6 +696,12 @@
       if (exportLognu) {
         renderer.setForceSize({ width: EXPORT_W, height: EXPORT_H });
       }
+      // Resize settle: drop the freeze here so the last warped present stays until
+      // this pass rebuilds the pool at the new size.
+      if (unfreezePoolOnDraw) {
+        unfreezePoolOnDraw = false;
+        renderer.unfreezeTexturePool();
+      }
       const { width, height } = renderer.configureDisplay();
       const ratio = width / Math.max(1, height);
       // Snapshot aim for this pass — wheel can mutate live aim during long BLA prep.
@@ -552,17 +714,44 @@
       const key = aimKey(snap);
       const sameView = cachedOrigin && cachedAimKey === key;
 
-      let imax = prevIters;
+      let autoBase = prevAuto;
       if (!sameView) {
-        imax = autoIterations(snap, prevIters, { maxIters: MAX_ITERS, minIters: 2048, grid: 8 });
+        const peakHint = pendingWinner && pendingWinner.maxIter > 0
+          ? pendingWinner.maxIter
+          : 0;
+        // Zoom-in: seed probes from last unscaled auto (not multiplied budget).
+        const hxNow = Math.abs(toNumber(bd(snap.hx)));
+        const zoomIn = Number.isFinite(prevHx) && prevHx > 0 && Number.isFinite(hxNow)
+          && hxNow > 0 && (hxNow / prevHx) < ZOOM_IN_RATIO;
+        autoBase = autoIterations(snap, prevAuto, {
+          maxIters: MAX_ITERS,
+          minIters: MIN_ITERS,
+          grid: 8,
+          pixels: digitPixels(),
+          seedIters: zoomIn ? prevAuto : 0,
+          peakHint,
+        });
+        prevAuto = autoBase;
       }
-      // Interactive: hash iters is a floor. Export (`?export=lognu`): use the
-      // hash value exactly so fixtures are reproducible and L5/L6 stay at 8192
-      // instead of auto-inflating into Metal stalls.
-      if (itersOverride != null) {
-        imax = exportLognu ? itersOverride : Math.max(imax, itersOverride);
+      // Export (`?export=lognu`): hash iters exactly so fixtures stay reproducible.
+      // Interactive: apply user mult; on hash load use exact iters once and set
+      // magnifier = hashIters / auto so later +/- stay relative to the heuristic.
+      let imax;
+      if (exportItersExact != null) {
+        imax = exportItersExact;
+      } else if (pendingHashIters != null) {
+        imax = pendingHashIters | 0;
+        if (autoBase > 0) {
+          const raw = imax / autoBase;
+          const lo = Math.pow(ITER_STEP, -24);
+          const hi = Math.pow(ITER_STEP, 40);
+          itersMult = Math.max(lo, Math.min(hi, raw));
+        }
+        pendingHashIters = null;
+      } else {
+        imax = Math.round(autoBase * itersMult);
       }
-      imax = Math.min(MAX_ITERS, imax);
+      imax = Math.max(MIN_ITERS, Math.min(MAX_ITERS, imax | 0));
       // Auto PT↔BLA by zoom depth (|hx| ≤ 1e-20); skipped when export/hash/footer pins mode.
       if (!lockMode && !modePinned) {
         const nextMode = shouldAutoBla(snap.hx) ? 'BLA' : 'PT';
@@ -574,7 +763,6 @@
       }
       prevIters = imax;
       showIters = imax;
-      showDigits = dig;
 
       // Same view + higher imax → skip already-escaped pixels from last frame.
       const refineEscaped = sameView && screenImax > 0 && imax > screenImax && !exportLognu;
@@ -610,14 +798,14 @@
         const preparedSnap = prepareForOrigin(originInfo.origin, imax, dig, snap);
         cpuMs = sameView ? 0 : (performance.now() - tCpu0);
         // Scout/CPU done — show cpu only until the last progressive lands.
-        showTiming = `${cpuMs | 0}ms cpu`;
+        showTiming = formatTiming(cpuMs, null);
         presentOnce();
         await yieldFrame();
 
         gpuMs = await gpuProgressive(preparedSnap, imax, snap, gen, refineEscaped);
+        // Cancelled by a newer gesture/draw — do not reschedule (that raced pan and
+        // inflated iters / broke the second pan).
         if (gpuMs < 0 || dead || gen !== drawGen) {
-          commitAimChrome();
-          scheduleDraw();
           return;
         }
 
@@ -626,8 +814,9 @@
         firstFrame = false;
         // Always remember what aim the new screen texture was baked at.
         screenAim = floatAim(snap);
+        preferProgressive = false;
         // If the camera has already settled, promote to prev for the next transition.
-        if (!transitionActive) {
+        if (!transitionActive && !interactiveWarp) {
           commitScreenToPrev();
         }
 
@@ -637,7 +826,7 @@
           cachedAimKey = key;
         } else {
           cachedAimKey = null;
-          scheduleDraw();
+          if (!interactiveWarp) scheduleDraw();
         }
         const hxCommitted = Math.abs(toNumber(bd(snap.hx)));
         if (Number.isFinite(hxCommitted) && hxCommitted > 0) prevHx = hxCommitted;
@@ -647,8 +836,6 @@
         if (exportLognu) {
           const buf = await renderer.readGbuffer();
           if (dead || gen !== drawGen) {
-            commitAimChrome();
-            scheduleDraw();
             return;
           }
           if (buf) {
@@ -667,8 +854,8 @@
           }
         }
         // Final: cpu (scout→orbit) + progressive GPU passes.
-        showTiming = `${cpuMs | 0}ms cpu + ${gpuMs | 0}ms gpu`;
-        persistUrl();
+        showTiming = formatTiming(cpuMs, gpuMs);
+        persistUrl({ replace: true });
       } catch (err) {
         const msg = String(err && err.message ? err.message : err);
         if (/is lost|DeviceLost|device lost/i.test(msg) || (renderer && renderer.lost)) {
@@ -685,11 +872,16 @@
       presentOnce(now);
     }
 
-    /** Push scale/center to header+URL immediately (deep BLA draws can take seconds). */
-    function commitAimChrome() {
-      showDigits = currentDigits();
+    /**
+     * Sync header (+ optional URL history).
+     * @param {{ push?: boolean, replace?: boolean }} [opts]
+     *   push → new history entry (Back/Forward between zooms)
+     *   replace → update current entry (no spam)
+     *   neither → labels only (live pan/wheel; push once when the gesture ends)
+     */
+    function commitAimChrome(opts = {}) {
       syncLocLabels(aim);
-      persistUrl();
+      if (opts.push || opts.replace) persistUrl(opts);
       // Stale cache key would make the next draw look like sameView incorrectly.
       cachedAimKey = null;
     }
@@ -704,7 +896,7 @@
       commitAimChrome();
     }
 
-    function commitAimAndDraw(nextAim) {
+    function commitAimAndDraw(nextAim, hist = { push: true }) {
       aim = {
         x: nextAim.x,
         y: nextAim.y,
@@ -713,99 +905,496 @@
         phi: nextAim.phi || 0,
       };
       beginAimTransition(aim);
-      commitAimChrome();
+      commitAimChrome(hist);
       scheduleDraw();
     }
 
     function simpleZoom(pos, factor) {
-      // Click zoom: center on point then scale.
+      // Click zoom: center on point then scale (used for reset/resize and tap-in).
       const dig = currentDigits(mul(aim.hx, bd(Math.min(factor, 1 / factor))));
       const r = rounding(dig);
+      // factor === 1 (resize) updates URL in place; real zooms push history.
       commitAimAndDraw({
         x: pos.x,
         y: pos.y,
         hx: mul(aim.hx, bd(factor), r),
         hy: mul(aim.hy, bd(factor), r),
         phi: aim.phi || 0,
-      });
+      }, factor === 1 ? { replace: true } : { push: true });
+    }
+
+    /** Zoom about a screen/complex point — point stays under the cursor (wheel-style). */
+    function zoomAbout(pos, factor, hist = { push: true }) {
+      if (!pos) return;
+      applyZoomToward(pos, factor);
+      beginAimTransition(aim);
+      commitAimChrome(hist);
+      scheduleDraw();
+    }
+
+    /** Set aim.phi absolutely and keep a complex point glued to a screen pixel. */
+    function setPhiAbout(pos, nextPhi) {
+      if (!pos || !Number.isFinite(nextPhi)) return;
+      aim.phi = nextPhi;
+      trig();
+      anchorPointAtPixel(pos, pos.px, pos.py);
+      displayAim = floatAim(aim);
+      commitAimChrome();
     }
 
     function aimZoom(pos, proposed) {
+      const press = mouseDownPos || pos;
       if (!proposed.hx) {
-        simpleZoom(pos, 1 / 8);
+        // Left click: center on press point, then zoom in.
+        simpleZoom(press, CLICK_ZOOM_IN);
       } else if (
-        Math.abs(mouseDownPos.px - pos.px) + Math.abs(mouseDownPos.py - pos.py) < 10
+        Math.abs(press.px - pos.px) + Math.abs(press.py - pos.py) < 10
       ) {
-        simpleZoom(mouseDownPos, 1 / 8);
+        simpleZoom(press, CLICK_ZOOM_IN);
       } else {
-        commitAimAndDraw({
-          x: proposed.x,
-          y: proposed.y,
-          hx: proposed.hx,
-          hy: proposed.hy,
-          phi: proposed.phi,
-        });
+        const oldHx = Math.abs(toNumber(aim.hx)) || 1;
+        const newHx = Math.abs(toNumber(proposed.hx)) || oldHx;
+        if (newHx >= oldHx) {
+          // Left-drag zoom out / rotate: keep the press point fixed on screen.
+          zoomAbout(press, newHx / oldHx);
+          aim.phi = proposed.phi || 0;
+          anchorPointAtPixel(press, press.px, press.py);
+          beginAimTransition(aim);
+          commitAimChrome({ push: true });
+          scheduleDraw();
+        } else {
+          // Zoom in to the drawn box (center at press).
+          commitAimAndDraw({
+            x: proposed.x,
+            y: proposed.y,
+            hx: proposed.hx,
+            hy: proposed.hy,
+            phi: proposed.phi,
+          });
+        }
       }
+    }
+
+    /**
+     * Touch: live prev_screen warp while dragging; after release, progressive
+     * only (no underlay) so coarse→fine does not flicker at the old zoom.
+     */
+    let interactiveWarp = false;
+    let preferProgressive = false;
+    /** Unfreeze GPU pool on the next draw (resize settle) so present keeps the warp until then. */
+    let unfreezePoolOnDraw = false;
+    let ignoreMouseUntil = 0;
+    let touchMode = null; // null | 'pan' | 'pinch'
+    let touchPanLast = null;
+    let touchPanOrigin = null;
+    let touchMoved = false;
+    /**
+     * Two-finger pinch baseline (by touch id) at gesture start:
+     * mid complex under finger midpoint, hx/hy/phi, finger dist + angle.
+     */
+    let pinchAnchors = null;
+    /**
+     * Two-finger tap → zoom out about midpoint when fingers barely move.
+     * { mid, midPx, midPy, dist, t, moved }
+     */
+    let pinchTap = null;
+    let pendingPinchZoomOut = null;
+    const TAP_MOVE_PX = 12;
+    const PINCH_TAP_SCALE = 1.08; // |dist ratio| beyond this ⇒ real pinch
+    const TAP_MS = 350;
+    const PINCH_TAP_MS = 450;
+
+    function startInteractiveWarp() {
+      preferProgressive = false;
+      if (!interactiveWarp) {
+        // Abort in-flight progressive — otherwise it stomps screen/prev mid-gesture.
+        drawGen += 1;
+        clearTimeout(wheelTimer);
+        clearTimeout(redrawTimer);
+        wheelTimer = null;
+        redrawTimer = null;
+
+        // Snapshot the latest finished frame into prev (skip if still refining).
+        if (renderer && renderer.hasScreen && screenAim) {
+          commitScreenToPrev();
+        }
+        // Hide 1×1 overlay only when we have a prev underlay to warp.
+        if (renderer && renderer.hasPrevScreen) {
+          renderer.beginProgressive();
+          screenReady = false;
+          screenAim = null;
+        }
+        interactiveWarp = true;
+      }
+      transitionActive = false;
+      transitionFrom = null;
+      transitionTo = null;
+      displayAim = floatAim(aim);
+    }
+
+    function endInteractiveWarp() {
+      interactiveWarp = false;
+      preferProgressive = true;
+      transitionActive = false;
+      transitionFrom = null;
+      transitionTo = null;
+      displayAim = floatAim(aim);
+      // One history entry for the finished pan/pinch/wheel gesture.
+      commitAimChrome({ push: true });
+      clearTimeout(wheelTimer);
+      clearTimeout(redrawTimer);
+      wheelTimer = null;
+      redrawTimer = null;
+      runDraw();
+    }
+
+    function resolvePresentMode() {
+      if (!renderer) return PRESENT_MODE_STATIC;
+      // Finger down: warp the last frame with the camera.
+      if (interactiveWarp && renderer.hasPrevScreen) return PRESENT_MODE_TRANSITION;
+      if (preferProgressive) {
+        // Keep warped prev until coarse/1×1 exists — avoids a black hole that
+        // also breaks the next pan (nothing left to commit into prev).
+        const hasCoarse = renderer.bestPassStride > 1;
+        if (!renderer.hasScreen && !hasCoarse && renderer.hasPrevScreen) {
+          return PRESENT_MODE_TRANSITION;
+        }
+        return PRESENT_MODE_STATIC;
+      }
+      if (!renderer.hasPrevScreen) return PRESENT_MODE_STATIC;
+      if (transitionActive || !renderer.hasScreen) return PRESENT_MODE_TRANSITION;
+      return PRESENT_MODE_STATIC;
+    }
+
+    function fingerPixel(touch) {
+      const { offsetX, offsetY } = clientToCanvas(touch.clientX, touch.clientY);
+      return { px: offsetX, py: offsetY };
+    }
+
+    /** Capture pinch baseline: midpoint complex + scale/angle at gesture start. */
+    function beginPinchAnchors(touches) {
+      if (touches.length < 2) {
+        pinchAnchors = null;
+        pinchTap = null;
+        return;
+      }
+      const t0 = touches[0];
+      const t1 = touches[1];
+      const p0 = fingerPixel(t0);
+      const p1 = fingerPixel(t1);
+      const midPx = (p0.px + p1.px) * 0.5;
+      const midPy = (p0.py + p1.py) * 0.5;
+      const dist = Math.hypot(p1.px - p0.px, p1.py - p0.py) || 1;
+      const ang = Math.atan2(p1.py - p0.py, p1.px - p0.px);
+      const mid = getPosFromXY(midPx, midPy);
+      pinchAnchors = {
+        id0: t0.identifier,
+        id1: t1.identifier,
+        mid: { x: mid.x, y: mid.y },
+        hx0: aim.hx,
+        hy0: aim.hy,
+        phi0: aim.phi || 0,
+        dist0: dist,
+        ang0: ang,
+      };
+      pinchTap = {
+        mid,
+        midPx,
+        midPy,
+        dist,
+        t: performance.now(),
+        moved: false,
+      };
+      pendingPinchZoomOut = null;
+    }
+
+    function notePinchMotion(fingers) {
+      if (!pinchTap || !fingers) return true;
+      const midPx = (fingers.p0.px + fingers.p1.px) * 0.5;
+      const midPy = (fingers.p0.py + fingers.p1.py) * 0.5;
+      const dist = Math.hypot(
+        fingers.p1.px - fingers.p0.px,
+        fingers.p1.py - fingers.p0.py,
+      ) || 1;
+      const midMove = Math.hypot(midPx - pinchTap.midPx, midPy - pinchTap.midPy);
+      const scale = dist / pinchTap.dist;
+      const scaleRatio = scale > 1 ? scale : (scale > 0 ? 1 / scale : 1);
+      if (midMove > TAP_MOVE_PX || scaleRatio > PINCH_TAP_SCALE) {
+        pinchTap.moved = true;
+      }
+      return pinchTap.moved;
+    }
+
+    function pinchFingerPixels(touches) {
+      if (!pinchAnchors || touches.length < 2) return null;
+      let t0 = null;
+      let t1 = null;
+      for (let i = 0; i < touches.length; i++) {
+        const t = touches[i];
+        if (t.identifier === pinchAnchors.id0) t0 = t;
+        else if (t.identifier === pinchAnchors.id1) t1 = t;
+      }
+      if (!t0 || !t1) return null;
+      return { p0: fingerPixel(t0), p1: fingerPixel(t1) };
+    }
+
+    /** Shortest signed angle delta in (−π, π]. */
+    function angleDelta(a, b) {
+      let d = a - b;
+      while (d > Math.PI) d -= 2 * Math.PI;
+      while (d < -Math.PI) d += 2 * Math.PI;
+      return d;
+    }
+
+    /**
+     * Mobile pinch: zoom with PINCH_ZOOM_GAIN about finger midpoint,
+     * rotation 1:1, midpoint complex glued under current finger midpoint.
+     */
+    function setAimFromPinch(fingers) {
+      const a = pinchAnchors;
+      if (!a) return;
+      const sx = fingers.p1.px - fingers.p0.px;
+      const sy = fingers.p1.py - fingers.p0.py;
+      const dist = Math.hypot(sx, sy);
+      if (!(dist > 1e-3)) return;
+
+      const raw = a.dist0 / dist;
+      const factor = Math.pow(raw, PINCH_ZOOM_GAIN);
+      if (!(factor > 0) || !Number.isFinite(factor)) return;
+
+      const dig = currentDigits(mul(a.hx0, bd(Math.min(factor, 1 / factor))));
+      const r = rounding(dig);
+      aim.hx = mul(a.hx0, bd(factor), r);
+      aim.hy = mul(a.hy0, bd(factor), r);
+      aim.phi = a.phi0 + angleDelta(Math.atan2(sy, sx), a.ang0);
+      trig();
+
+      const midPx = (fingers.p0.px + fingers.p1.px) * 0.5;
+      const midPy = (fingers.p0.py + fingers.p1.py) * 0.5;
+      anchorPointAtPixel(a.mid, midPx, midPy);
+    }
+
+    function panByPixels(dpx, dpy) {
+      if (!dpx && !dpy) return;
+      trig();
+      const { w, h, hx, hy, r } = aimHalfExtents();
+      // Clip delta: dax = 2·dpx/w, day = −2·dpy/h (Y-up). Keep point under finger.
+      const dax = (2 * dpx) / w;
+      const day = (-2 * dpy) / h;
+      const zx = mul(hx, bd(dax), r);
+      const zy = mul(hy, bd(day), r);
+      const sx = sub(mul(zx, bd(prevCos), r), mul(zy, bd(prevSin), r), r);
+      const sy = add(mul(zx, bd(prevSin), r), mul(zy, bd(prevCos), r), r);
+      aim.x = sub(aim.x, sx, r);
+      aim.y = sub(aim.y, sy, r);
+      commitAimChrome();
+      startInteractiveWarp();
+    }
+
+    /** Keep a complex point glued to a screen pixel (used after pinch rotate). */
+    function anchorPointAtPixel(point, offsetX, offsetY) {
+      trig();
+      const { w, h, hx, hy, r } = aimHalfExtents();
+      const ax = 2 * offsetX / w - 1;
+      const ay = 1 - 2 * offsetY / h;
+      const zx = mul(hx, bd(ax), r);
+      const zy = mul(hy, bd(ay), r);
+      aim.x = sub(
+        point.x,
+        sub(mul(zx, bd(prevCos), r), mul(zy, bd(prevSin), r), r),
+        r,
+      );
+      aim.y = sub(
+        point.y,
+        add(mul(zx, bd(prevSin), r), mul(zy, bd(prevCos), r), r),
+        r,
+      );
+    }
+
+    /** Latest mouse position on the canvas — used as the “two-finger midpoint” on PC. */
+    let lastMouse = null;
+    let isMousePanning = false;
+    let mousePanLast = null;
+    let mousePanMoved = false;
+
+    function noteMousePos(e) {
+      const { offsetX, offsetY } = eventOffsets(e);
+      lastMouse = { px: offsetX, py: offsetY };
+    }
+
+    /** Complex point under the cursor (fallback: view center). */
+    function mousePivot() {
+      const { w, h } = viewPixelSize();
+      const px = lastMouse ? lastMouse.px : w * 0.5;
+      const py = lastMouse ? lastMouse.py : h * 0.5;
+      return getPosFromXY(px, py);
+    }
+
+    function stopAimWindowTracking() {
+      window.removeEventListener('mousemove', onAimDragMove);
+      window.removeEventListener('mouseup', onAimDragUp);
+    }
+
+    function stopMousePanTracking() {
+      window.removeEventListener('mousemove', onMousePanMove);
+      window.removeEventListener('mouseup', onMousePanUp);
     }
 
     function onMouseDown(e) {
+      if (performance.now() < ignoreMouseUntil) return;
+      noteMousePos(e);
       mouseDownPos = getPos(e);
+
+      // Middle button: pan with grab under cursor (mouse = two-finger midpoint).
+      if (e.button === 1) {
+        e.preventDefault();
+        isDrawingAim = false;
+        stopAimWindowTracking();
+        isMousePanning = true;
+        mousePanMoved = false;
+        const { offsetX, offsetY } = eventOffsets(e);
+        mousePanLast = { px: offsetX, py: offsetY };
+        stopMousePanTracking();
+        window.addEventListener('mousemove', onMousePanMove);
+        window.addEventListener('mouseup', onMousePanUp);
+        return;
+      }
+
       if (e.button === 0) {
         isDrawingAim = true;
         newAim = {};
+        // Track beyond the canvas — window listeners until mouseup.
+        stopAimWindowTracking();
+        window.addEventListener('mousemove', onAimDragMove);
+        window.addEventListener('mouseup', onAimDragUp);
       }
+    }
+
+    function onMousePanMove(e) {
+      if (!isMousePanning || !mousePanLast) return;
+      noteMousePos(e);
+      const { offsetX, offsetY } = eventOffsets(e);
+      const dpx = offsetX - mousePanLast.px;
+      const dpy = offsetY - mousePanLast.py;
+      if (Math.abs(dpx) + Math.abs(dpy) > 0) {
+        mousePanMoved = true;
+        // Keep the complex point under the cursor glued (same as finger pan).
+        panByPixels(dpx, dpy);
+        mousePanLast = { px: offsetX, py: offsetY };
+      }
+    }
+
+    function onMousePanUp(e) {
+      if (e.button !== 1 && isMousePanning) {
+        // Allow button-agnostic mouseup if capture was lost.
+      } else if (e.button !== 1) {
+        return;
+      }
+      isMousePanning = false;
+      mousePanLast = null;
+      stopMousePanTracking();
+      if (mousePanMoved && interactiveWarp) endInteractiveWarp();
+      mousePanMoved = false;
+    }
+
+    function finishAimDrag(e) {
+      if (!isDrawingAim) return;
+      isDrawingAim = false;
+      stopAimWindowTracking();
+      const pos = getPos(e);
+      // Shift/Alt+left click = zoom out about the press point.
+      if (
+        (e.shiftKey || e.altKey) &&
+        mouseDownPos &&
+        Math.abs(mouseDownPos.px - pos.px) + Math.abs(mouseDownPos.py - pos.py) < 10
+      ) {
+        zoomAbout(mouseDownPos, CLICK_ZOOM_OUT);
+        clearOverlay();
+        newAim = {};
+        return;
+      }
+      aimZoom(pos, newAim);
+      clearOverlay();
     }
 
     function onMouseUp(e) {
-      const pos = getPos(e);
+      if (performance.now() < ignoreMouseUntil) return;
       if (e.button === 0 && isDrawingAim) {
-        isDrawingAim = false;
-        aimZoom(pos, newAim);
+        finishAimDrag(e);
       } else if (e.button === 2) {
-        simpleZoom(pos, 8);
+        const pos = getPos(e);
+        zoomAbout(mouseDownPos || pos, CLICK_ZOOM_OUT);
       }
     }
 
-    function onWindowMouseUp(e) {
-      if (isDrawingAim && e.target !== control) {
+    function onAimDragUp(e) {
+      if (e.button !== 0) return;
+      if (performance.now() < ignoreMouseUntil) {
+        stopAimWindowTracking();
         isDrawingAim = false;
-        clearOverlay();
-        if (mouseDownPos) aimZoom(mouseDownPos, newAim);
+        return;
       }
+      finishAimDrag(e);
+    }
+
+    function onAimDragMove(e) {
+      if (performance.now() < ignoreMouseUntil) return;
+      if (!isDrawingAim || !mouseDownPos) return;
+      noteMousePos(e);
+      updateAimOverlay(e);
     }
 
     function onMouseMove(e) {
+      noteMousePos(e);
+      // Inside-canvas moves while not window-tracking (fallback).
       if (!isDrawingAim || !mouseDownPos) return;
+      if (performance.now() < ignoreMouseUntil) return;
+      updateAimOverlay(e);
+    }
 
+    function updateAimOverlay(e) {
       clearOverlay();
       const dpos = mouseDownPos;
-      const mx = e.offsetX - dpos.px;
-      const my = e.offsetY - dpos.py;
-      const ww = control.width;
-      const wh = control.height;
+      // clientXY → canvas space; may be outside [0,w]×[0,h] when dragged off-canvas.
+      const { offsetX, offsetY } = eventOffsets(e);
+      const mx = offsetX - dpos.px;
+      const my = offsetY - dpos.py;
+      const { w: ww, h: wh, hx: aimHx, hy: aimHy, r } = aimHalfExtents();
       const ratio = Math.sqrt((mx * mx + my * my) * 4 / ww / ww);
-      const dig = currentDigits();
-      const r = rounding(dig);
-      const hx = mul(aim.hx, bd(ratio), r);
-      const hy = mul(aim.hy, bd(ratio), r);
+      const hx = mul(aimHx, bd(ratio), r);
+      const hy = mul(aimHy, bd(ratio), r);
       const alpha = -Math.atan2(my, mx);
       const px = (ww / 2) * ratio;
       const py = (wh / 2) * ratio;
 
       ctx.save();
-      ctx.beginPath();
       ctx.translate(dpos.px, dpos.py);
       ctx.rotate(-alpha);
-      ctx.rect(-px, -py, 2 * px, 2 * py);
-      ctx.moveTo(0, 0);
-      ctx.lineTo(px, 0);
-      ctx.fillRect(-px - 1, -py - 1, 2, 2);
-      ctx.fillRect(-px - 1, py - 1, 2, 2);
-      ctx.fillRect(px - 1, py - 1, 2, 2);
-      ctx.fillRect(px - 1, -py - 1, 2, 2);
-      ctx.strokeStyle = '#000000';
-      ctx.fillStyle = '#000000';
+      // Black 1px stroke with white 1px border (draw white halo, then black).
+      const drawAimPath = () => {
+        ctx.beginPath();
+        ctx.rect(-px, -py, 2 * px, 2 * py);
+        ctx.moveTo(0, 0);
+        ctx.lineTo(px, 0);
+      };
+      drawAimPath();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 3;
       ctx.stroke();
+      drawAimPath();
+      ctx.strokeStyle = '#000000';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      // Corner ticks: white border then black.
+      const corners = [
+        [-px, -py], [-px, py], [px, py], [px, -py],
+      ];
+      for (const [cx, cy] of corners) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(cx - 2, cy - 2, 4, 4);
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(cx - 1, cy - 1, 2, 2);
+      }
       ctx.restore();
 
       newAim = {
@@ -817,18 +1406,32 @@
       };
     }
 
+    /**
+     * Safari GestureEvent trackpad session (MacBook).
+     * e.rotation = clockwise degrees since gesturestart.
+     * +phi rotates the view clockwise (same as two-finger mobile pinch),
+     * so livePhi = gesturePhi0 + rad(e.rotation). Pivot = mouse cursor.
+     */
+    let gestureActive = false;
+    let gestureLastScale = 1;
+    let gesturePhi0 = 0; // aim.phi at gesturestart (radians)
+    let gesturePivot = null; // frozen complex+pixel pivot under the mouse
+
     function onWheel(e) {
       e.preventDefault();
-      // Apply zoom live; kick progressive after a short idle coalesce.
-      const pos = getPos(e);
-      const factor = Math.pow(2, e.deltaY / 200);
+      // Safari 15+ also emits wheel during trackpad pinch — gesture path owns that.
+      if (gestureActive) return;
+      noteMousePos(e);
+      // Pivot = mouse (as if two fingers met at the cursor). Chrome pinch = wheel only.
+      const pos = mousePivot();
+      const factor = Math.pow(2, (e.deltaY / 200) * PINCH_ZOOM_GAIN);
       applyZoomToward(pos, factor);
-      beginAimTransition(aim);
+      displayAim = floatAim(aim);
+      startInteractiveWarp();
       clearTimeout(wheelTimer);
       clearTimeout(redrawTimer);
       wheelTimer = setTimeout(() => {
-        beginAimTransition(aim);
-        runDraw();
+        endInteractiveWarp();
       }, WHEEL_DEBOUNCE_MS);
     }
 
@@ -836,44 +1439,436 @@
       e.preventDefault();
     }
 
+    /**
+     * Finger / pen contacts for pan+pinch.
+     * TouchEvents own real fingers (phones, iPad, tablet, PC touchscreen).
+     * PointerEvents own pen, and fingers only when TouchEvent is unavailable.
+     */
+    const activePointers = new Map(); // id -> { px, py, source: 'touch'|'pen' }
+    const supportsTouchEvents = typeof window !== 'undefined' && 'ontouchstart' in window;
+
+    function pointersAsTouches() {
+      // activePointers already store canvas CSS px; invent client coords that
+      // round-trip through clientToCanvas / fingerPixel.
+      const el = (gpuCanvas && gpuCanvas.clientWidth > 0) ? gpuCanvas : control;
+      const rect = el.getBoundingClientRect();
+      const { w, h } = viewPixelSize();
+      const rw = rect.width > 0 ? rect.width : w;
+      const rh = rect.height > 0 ? rect.height : h;
+      return [...activePointers.entries()].map(([id, p]) => ({
+        identifier: id,
+        clientX: rect.left + (p.px / w) * rw,
+        clientY: rect.top + (p.py / h) * rh,
+      }));
+    }
+
+    function suppressMouseCompat() {
+      // Block iPad/desktop-mode synthetic mouse aim after fingers.
+      ignoreMouseUntil = performance.now() + 800;
+      isDrawingAim = false;
+      clearOverlay();
+      stopAimWindowTracking();
+    }
+
+    /** Replace touch-sourced contacts from a TouchList; keep pen contacts. */
+    function syncTouchesFromList(touchList) {
+      const seen = new Set();
+      for (let i = 0; i < touchList.length; i++) {
+        const t = touchList[i];
+        seen.add(t.identifier);
+        const { offsetX, offsetY } = clientToCanvas(t.clientX, t.clientY);
+        activePointers.set(t.identifier, {
+          px: offsetX,
+          py: offsetY,
+          source: 'touch',
+        });
+      }
+      for (const [id, p] of [...activePointers.entries()]) {
+        if (p.source === 'touch' && !seen.has(id)) activePointers.delete(id);
+      }
+    }
+
+    function syncTouchModeFromPointers() {
+      const n = activePointers.size;
+      suppressMouseCompat();
+
+      if (n >= 2) {
+        touchMode = 'pinch';
+        beginPinchAnchors(pointersAsTouches());
+        touchPanLast = null;
+        return;
+      }
+
+      if (n === 1) {
+        const p = activePointers.values().next().value;
+        touchMode = 'pan';
+        pinchAnchors = null;
+        pinchTap = null;
+        pendingPinchZoomOut = null;
+        touchPanLast = { px: p.px, py: p.py };
+        touchPanOrigin = {
+          px: p.px,
+          py: p.py,
+          t: performance.now(),
+          pos: getPosFromXY(p.px, p.py),
+        };
+        touchMoved = false;
+        return;
+      }
+
+      // All contacts up — finish gesture.
+      const wasPinchTap =
+        pendingPinchZoomOut ||
+        (touchMode === 'pinch' &&
+          pinchTap &&
+          !pinchTap.moved &&
+          performance.now() - (pinchTap ? pinchTap.t : 0) < PINCH_TAP_MS);
+      const pinchZoomMid = pendingPinchZoomOut
+        ? pendingPinchZoomOut.mid
+        : (pinchTap && pinchTap.mid);
+
+      const wasTap =
+        touchMode === 'pan' &&
+        !touchMoved &&
+        !pendingPinchZoomOut &&
+        touchPanOrigin &&
+        performance.now() - touchPanOrigin.t < TAP_MS;
+
+      touchMode = null;
+      touchPanLast = null;
+      pinchAnchors = null;
+      pinchTap = null;
+      pendingPinchZoomOut = null;
+
+      if (wasPinchTap && pinchZoomMid) {
+        interactiveWarp = false;
+        zoomAbout(pinchZoomMid, CLICK_ZOOM_OUT);
+        touchPanOrigin = null;
+        return;
+      }
+
+      if (wasTap) {
+        // Same as PC left click: center on tap point, then zoom in.
+        simpleZoom(touchPanOrigin.pos, CLICK_ZOOM_IN);
+        touchPanOrigin = null;
+        return;
+      }
+
+      touchPanOrigin = null;
+      if (interactiveWarp) endInteractiveWarp();
+    }
+
+    function handleFingerLiftToOne() {
+      if (
+        touchMode === 'pinch' &&
+        pinchTap &&
+        !pinchTap.moved &&
+        performance.now() - pinchTap.t < PINCH_TAP_MS
+      ) {
+        pendingPinchZoomOut = pinchTap;
+        pinchAnchors = null;
+        pinchTap = null;
+        touchMode = 'pan';
+        touchPanLast = null;
+        return;
+      }
+      const p = activePointers.values().next().value;
+      touchMode = 'pan';
+      touchPanLast = { px: p.px, py: p.py };
+      pinchAnchors = null;
+      pinchTap = null;
+      pendingPinchZoomOut = null;
+    }
+
+    /** Shared pan / pinch move for TouchEvent + PointerEvent contacts. */
+    function handleContactsMove() {
+      suppressMouseCompat();
+      if (activePointers.size >= 2) {
+        if (touchMode !== 'pinch' || !pinchAnchors) {
+          touchMode = 'pinch';
+          beginPinchAnchors(pointersAsTouches());
+          return;
+        }
+        const fingers = pinchFingerPixels(pointersAsTouches());
+        if (!fingers) {
+          beginPinchAnchors(pointersAsTouches());
+          return;
+        }
+        if (!notePinchMotion(fingers)) return;
+        setAimFromPinch(fingers);
+        commitAimChrome();
+        startInteractiveWarp();
+        touchMoved = true;
+        return;
+      }
+
+      if (touchMode === 'pan' && activePointers.size === 1 && touchPanLast) {
+        if (pendingPinchZoomOut) return;
+        const p = activePointers.values().next().value;
+        const dpx = p.px - touchPanLast.px;
+        const dpy = p.py - touchPanLast.py;
+        if (Math.abs(dpx) + Math.abs(dpy) > 0) {
+          if (
+            touchPanOrigin &&
+            Math.hypot(p.px - touchPanOrigin.px, p.py - touchPanOrigin.py) > TAP_MOVE_PX
+          ) {
+            touchMoved = true;
+          }
+          panByPixels(dpx, dpy);
+          touchPanLast = { px: p.px, py: p.py };
+        }
+      }
+    }
+
+    function onPointerDown(e) {
+      // Real mouse → aim box / middle-pan. Fingers go through TouchEvents when available.
+      if (e.pointerType === 'mouse') return;
+      if (supportsTouchEvents && e.pointerType === 'touch') return;
+      e.preventDefault();
+      try { control.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      const { offsetX, offsetY } = eventOffsets(e);
+      activePointers.set(e.pointerId, {
+        px: offsetX,
+        py: offsetY,
+        source: e.pointerType === 'pen' ? 'pen' : 'touch',
+      });
+      syncTouchModeFromPointers();
+    }
+
+    function onPointerMove(e) {
+      if (e.pointerType === 'mouse') return;
+      if (supportsTouchEvents && e.pointerType === 'touch') return;
+      if (!activePointers.has(e.pointerId)) return;
+      e.preventDefault();
+      const { offsetX, offsetY } = eventOffsets(e);
+      const prev = activePointers.get(e.pointerId);
+      activePointers.set(e.pointerId, {
+        px: offsetX,
+        py: offsetY,
+        source: prev && prev.source ? prev.source : 'pen',
+      });
+      handleContactsMove();
+    }
+
+    function onPointerUp(e) {
+      if (e.pointerType === 'mouse') return;
+      if (supportsTouchEvents && e.pointerType === 'touch') return;
+      if (!activePointers.has(e.pointerId)) return;
+      e.preventDefault();
+      try { control.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+      activePointers.delete(e.pointerId);
+
+      if (activePointers.size === 1) {
+        handleFingerLiftToOne();
+        return;
+      }
+      syncTouchModeFromPointers();
+    }
+
+    // Primary finger path: phones, iPad/tablet, PC multitouch screens.
+    function onTouchStart(e) {
+      e.preventDefault();
+      syncTouchesFromList(e.touches);
+      syncTouchModeFromPointers();
+    }
+
+    function onTouchMove(e) {
+      e.preventDefault();
+      syncTouchesFromList(e.touches);
+      handleContactsMove();
+    }
+
+    function onTouchEnd(e) {
+      e.preventDefault();
+      syncTouchesFromList(e.touches);
+      if (activePointers.size === 1) {
+        handleFingerLiftToOne();
+        return;
+      }
+      syncTouchModeFromPointers();
+    }
+
+    /** Freeze complex point under the mouse (not gesture.clientXY — often wrong on trackpads). */
+    function captureMousePivot() {
+      const p = mousePivot();
+      return { x: p.x, y: p.y, px: p.px, py: p.py };
+    }
+
+    function onGesture(e) {
+      // Claim the gesture (required) so Safari does not page-zoom.
+      e.preventDefault();
+      // Only yield to real finger/pen contacts — not a stale touchMode on MacBook.
+      if (activePointers.size > 0) return;
+
+      if (e.type === 'gesturestart') {
+        gestureActive = true;
+        gestureLastScale = 1;
+        gesturePhi0 = aim.phi || 0;
+        gesturePivot = captureMousePivot();
+        startInteractiveWarp();
+        return;
+      }
+
+      if (e.type === 'gesturechange') {
+        if (!gestureActive) {
+          gestureActive = true;
+          gestureLastScale = 1;
+          gesturePhi0 = aim.phi || 0;
+          gesturePivot = captureMousePivot();
+          startInteractiveWarp();
+        }
+        const pivot = gesturePivot || captureMousePivot();
+
+        // Pinch zoom (scale is ratio since gesturestart; we apply incrementally).
+        if (e.scale > 0 && Number.isFinite(e.scale)) {
+          const raw = gestureLastScale / e.scale;
+          gestureLastScale = e.scale;
+          const factor = Math.pow(raw, PINCH_ZOOM_GAIN);
+          if (factor !== 1 && Number.isFinite(factor)) {
+            applyZoomToward(pivot, factor);
+          }
+        }
+
+        // Twist around mouse: +rotation° (clockwise) → +phi (clockwise view).
+        if (typeof e.rotation === 'number' && Number.isFinite(e.rotation)) {
+          setPhiAbout(pivot, gesturePhi0 + e.rotation * (Math.PI / 180));
+        } else {
+          displayAim = floatAim(aim);
+        }
+
+        startInteractiveWarp();
+        clearTimeout(wheelTimer);
+        wheelTimer = setTimeout(() => endInteractiveWarp(), WHEEL_DEBOUNCE_MS);
+        return;
+      }
+
+      if (e.type === 'gestureend') {
+        if (gestureActive && typeof e.rotation === 'number' && Number.isFinite(e.rotation)) {
+          const pivot = gesturePivot || captureMousePivot();
+          setPhiAbout(pivot, gesturePhi0 + e.rotation * (Math.PI / 180));
+        }
+        gestureActive = false;
+        gesturePivot = null;
+        if (interactiveWarp && activePointers.size === 0) endInteractiveWarp();
+      }
+    }
+
+    /**
+     * Live window resize: keep the last frame (frozen GPU pool) and warp it
+     * like pan/pinch — center stays centered, texture aspect does not stretch.
+     * After debounce (release), unfreeze and recompute for the new size.
+     */
     function onResize() {
+      if (!interactiveWarp) {
+        startInteractiveWarp();
+        if (renderer) renderer.freezeTexturePool();
+      }
+      // Sync swapchain to the new CSS box while the texture pool stays frozen,
+      // then refresh displayAim.hy for the new aspect (baked hy stays on prev).
+      if (renderer) renderer.configureDisplay();
+      displayAim = floatAim(aim);
+      syncLocLabels(aim);
+
       resizeRequestId += 1;
       const crid = resizeRequestId;
       setTimeout(() => {
-        if (crid === resizeRequestId) simpleZoom(aim, 1);
+        if (crid !== resizeRequestId) return;
+        unfreezePoolOnDraw = true;
+        // Empty-hash home: re-fit min(hx,hy)=2 for the new aspect.
+        if (isHomeHash()) {
+          interactiveWarp = false;
+          preferProgressive = true;
+          transitionActive = false;
+          transitionFrom = null;
+          transitionTo = null;
+          aim = goHomeAim();
+          displayAim = floatAim(aim);
+          beginAimTransition(aim);
+          syncLocLabels(aim);
+          scheduleDraw();
+          return;
+        }
+        endInteractiveWarp();
       }, 500);
     }
 
-    persistUrl = () => {
+    persistUrl = (opts = {}) => {
       writingUrl = true;
       writeAimToLocation(aim, {
         coloring,
         digits: currentDigits(),
         iters: prevIters,
         mode: showMode,
+        push: !!opts.push,
+        aspect: viewAspect(),
       });
       writingUrl = false;
     };
 
+    function goHomeAim() {
+      return DEFAULT_AIM(viewAspect());
+    }
+
+    function isHomeHash() {
+      return !location.hash || location.hash === '#';
+    }
+
+    onMobileZoomOut = () => {
+      const { w, h } = viewPixelSize();
+      const mid = getPosFromXY(w * 0.5, h * 0.5);
+      zoomAbout(mid, CLICK_ZOOM_OUT);
+    };
+
     onReset = () => {
-      aim = DEFAULT_AIM();
+      // Cancel in-flight touch pan/pinch + debounced redraws so reset always wins.
+      interactiveWarp = false;
+      preferProgressive = false;
+      unfreezePoolOnDraw = false;
+      if (renderer) renderer.unfreezeTexturePool();
+      resizeRequestId += 1;
+      touchMode = null;
+      touchPanLast = null;
+      touchPanOrigin = null;
+      pinchAnchors = null;
+      pinchTap = null;
+      pendingPinchZoomOut = null;
+      touchMoved = false;
+      activePointers.clear();
+      gestureActive = false;
+      gesturePivot = null;
+      gestureLastScale = 1;
+      gesturePhi0 = 0;
+      isDrawingAim = false;
+      stopAimWindowTracking();
+      stopMousePanTracking();
+      isMousePanning = false;
+      mousePanLast = null;
+      clearOverlay();
+      clearTimeout(wheelTimer);
+      clearTimeout(redrawTimer);
+      wheelTimer = null;
+      redrawTimer = null;
+
+      aim = goHomeAim();
       coloring = 'smooth';
       modePinned = false;
       showMode = 'PT';
-      prevIters = 2048;
-      itersOverride = null;
-      digitBoost = 0;
-      showIters = 2048;
-      showDigits = digitsForScale(aim.hx);
+      prevIters = MIN_ITERS;
+      prevAuto = MIN_ITERS;
+      itersMult = ITERS_MULT_DEFAULT;
+      pendingHashIters = null;
+      exportItersExact = null;
+      showIters = MIN_ITERS;
       clearRefCache();
       screenReady = false;
       screenImax = 0;
       prevScreenAim = null;
       screenAim = null;
       firstFrame = true;
+      prevHx = NaN;
       beginAimTransition(aim);
       syncLocLabels(aim);
-      persistUrl();
+      persistUrl({ push: true });
       scheduleDraw();
     };
 
@@ -882,16 +1877,17 @@
       const next = parseAim(location.hash);
       if (!next) {
         // Empty / invalid hash → home defaults
-        if (!location.hash || location.hash === '#') {
-          aim = DEFAULT_AIM();
+        if (isHomeHash()) {
+          aim = goHomeAim();
           coloring = 'smooth';
           modePinned = false;
           showMode = 'PT';
-          prevIters = 2048;
-          itersOverride = null;
-          showIters = 2048;
-          digitBoost = 0;
-          showDigits = digitsForScale(aim.hx);
+          prevIters = MIN_ITERS;
+          prevAuto = MIN_ITERS;
+          itersMult = ITERS_MULT_DEFAULT;
+          pendingHashIters = null;
+          exportItersExact = null;
+          showIters = MIN_ITERS;
           screenImax = 0;
           prevPhi = null;
           clearRefCache();
@@ -904,11 +1900,20 @@
       aim = next;
       coloring = next.coloring || 'smooth';
       if (next.iters != null) {
-        itersOverride = next.iters;
         prevIters = next.iters;
         showIters = next.iters;
+        itersMult = ITERS_MULT_DEFAULT;
+        if (exportLognu) {
+          exportItersExact = next.iters;
+          pendingHashIters = null;
+        } else {
+          exportItersExact = null;
+          pendingHashIters = next.iters;
+        }
       } else {
-        itersOverride = null;
+        exportItersExact = null;
+        pendingHashIters = null;
+        itersMult = ITERS_MULT_DEFAULT;
       }
       if (lockMode || hashHasMode(location.hash)) {
         modePinned = !lockMode;
@@ -929,31 +1934,21 @@
     }
 
     onBumpIters = (dir) => {
-      const base = itersOverride != null ? itersOverride : prevIters;
+      pendingHashIters = null;
       if (dir > 0) {
-        itersOverride = Math.min(MAX_ITERS, Math.max(base + 2000, Math.ceil(base * 1.5)));
+        itersMult = Math.min(Math.pow(ITER_STEP, 40), itersMult * ITER_STEP);
       } else {
-        itersOverride = Math.max(2048, Math.floor(base / 1.5));
+        itersMult = Math.max(Math.pow(ITER_STEP, -24), itersMult / ITER_STEP);
       }
-      prevIters = itersOverride;
-      showIters = itersOverride;
-      persistUrl();
-      scheduleDraw();
-    };
-
-    onBumpDigits = (dir) => {
-      const auto = digitsForScale(aim.hx);
-      if (dir > 0) {
-        digitBoost = Math.min(MAX_DIGITS - auto, digitBoost + DIGIT_STEP);
-      } else {
-        digitBoost = Math.max(MIN_DIGITS - auto, digitBoost - DIGIT_STEP);
-      }
-      showDigits = currentDigits();
+      const next = Math.max(MIN_ITERS, Math.min(MAX_ITERS, Math.round(prevAuto * itersMult)));
+      prevIters = next;
+      showIters = next;
+      persistUrl({ replace: true });
       scheduleDraw();
     };
 
     onColoringChange = () => {
-      persistUrl();
+      persistUrl({ replace: true });
     };
 
     control.addEventListener('mousedown', onMouseDown);
@@ -961,9 +1956,21 @@
     control.addEventListener('mousemove', onMouseMove);
     control.addEventListener('wheel', onWheel, { passive: false });
     control.addEventListener('contextmenu', onContextMenu);
-    window.addEventListener('mouseup', onWindowMouseUp);
+    // Pointer events: PC touchscreen multitouch + phones (mouse still uses aim-box).
+    control.addEventListener('pointerdown', onPointerDown);
+    control.addEventListener('pointermove', onPointerMove);
+    control.addEventListener('pointerup', onPointerUp);
+    control.addEventListener('pointercancel', onPointerUp);
+    control.addEventListener('touchstart', onTouchStart, { passive: false });
+    control.addEventListener('touchmove', onTouchMove, { passive: false });
+    control.addEventListener('touchend', onTouchEnd, { passive: false });
+    control.addEventListener('touchcancel', onTouchEnd, { passive: false });
+    control.addEventListener('gesturestart', onGesture, { passive: false });
+    control.addEventListener('gesturechange', onGesture, { passive: false });
+    control.addEventListener('gestureend', onGesture, { passive: false });
     window.addEventListener('resize', onResize);
     window.addEventListener('hashchange', onHashChange);
+    window.addEventListener('popstate', onHashChange);
 
     (async () => {
       try {
@@ -992,9 +1999,22 @@
       control.removeEventListener('mousemove', onMouseMove);
       control.removeEventListener('wheel', onWheel);
       control.removeEventListener('contextmenu', onContextMenu);
-      window.removeEventListener('mouseup', onWindowMouseUp);
+      control.removeEventListener('pointerdown', onPointerDown);
+      control.removeEventListener('pointermove', onPointerMove);
+      control.removeEventListener('pointerup', onPointerUp);
+      control.removeEventListener('pointercancel', onPointerUp);
+      control.removeEventListener('touchstart', onTouchStart);
+      control.removeEventListener('touchmove', onTouchMove);
+      control.removeEventListener('touchend', onTouchEnd);
+      control.removeEventListener('touchcancel', onTouchEnd);
+      control.removeEventListener('gesturestart', onGesture);
+      control.removeEventListener('gesturechange', onGesture);
+      control.removeEventListener('gestureend', onGesture);
+      stopAimWindowTracking();
+      stopMousePanTracking();
       window.removeEventListener('resize', onResize);
       window.removeEventListener('hashchange', onHashChange);
+      window.removeEventListener('popstate', onHashChange);
       clearTimeout(redrawTimer);
       clearTimeout(wheelTimer);
       try { delete window.__gbufferCapture; } catch { /* ignore */ }
@@ -1008,6 +2028,12 @@
   <div class="stage">
     <canvas bind:this={gpuCanvas} id="gpumandel"></canvas>
     <canvas bind:this={controlCanvas} id="glcontrol"></canvas>
+    <button
+      type="button"
+      class="zoom-out-btn"
+      on:click={onMobileZoomOut}
+      aria-label="Zoom out"
+    ><span class="zoom-out-glyph">−</span></button>
   </div>
 </div>
 
@@ -1024,6 +2050,7 @@
     flex: 1;
     position: relative;
     min-height: 0;
+    touch-action: none;
   }
 
   canvas {
@@ -1036,5 +2063,62 @@
   #glcontrol {
     cursor: crosshair;
     z-index: 1;
+    touch-action: none;
+  }
+
+  /* Phone / iPad: overlay at bottom-left of the viewer canvas.
+     Hit target is larger than the visible circle. */
+  .zoom-out-btn {
+    display: none;
+    position: absolute;
+    left: 0.5rem;
+    bottom: 0.5rem;
+    z-index: 2;
+    align-items: center;
+    justify-content: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    margin: 0;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: #fff;
+    font-size: 1.1rem;
+    font-weight: 500;
+    line-height: 1;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+
+  .zoom-out-btn::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 1.75rem;
+    height: 1.75rem;
+    border: 1px solid #888;
+    border-radius: 50%;
+    background: #000;
+    pointer-events: none;
+  }
+
+  .zoom-out-glyph {
+    position: relative;
+    z-index: 1;
+  }
+
+  .zoom-out-btn:active::before {
+    background: #1a1a1a;
+  }
+
+  /* Hidden for now — keep markup/styles for a possible return. */
+  @media (hover: none), (any-pointer: coarse) {
+    .zoom-out-btn {
+      display: none;
+    }
   }
 </style>

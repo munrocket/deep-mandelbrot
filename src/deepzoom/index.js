@@ -22,22 +22,23 @@ function preparedCacheKey(origin, digits) {
 }
 
 /**
- * BLA validity ε — community / Fraktaler-3 / f32 mantissa: 2^-24.
+ * BLA validity ε — f32 mantissa: 2^-24.
  * (No depth ladder; number-type ε, not zoom-dependent.)
  */
 export function blaEpsForScale(_hx) {
   return Math.pow(2, -24);
 }
 
-/** BLA minLevel: pack from level 0 (1-step) like Fraktaler table construction. */
+/** BLA minLevel: pack from level 0 (1-step) table construction. */
 export function blaMinLevelForScale(_hx) {
   return 0;
 }
 
 /**
  * Auto-BLA when view |c| is small enough for skips to amortize O(M) table build.
- * Single-step R ≈ ε|A| − |c|/|A| (Fraktaler-3 / mathr); shallow |c| kills radii.
+ * Single-step R ≈ ε|A| − |c|/|A|; shallow |c| kills radii.
  * Depth gate (~L≥20), not iter budget — matches Very Plotter scale auto-BLA.
+ * See README: Thompson BLA, Very Plotter.
  */
 export const AUTO_BLA_SCALE = 1e-20;
 
@@ -177,7 +178,7 @@ export function prepareView(aim, maxIters, opts = {}) {
   const cAbs = opts.blaCAbs != null ? opts.blaCAbs : viewCAbs(view);
   const blaEps = opts.blaEps != null ? opts.blaEps : blaEpsForScale(view.hx);
 
-  // BLA is opt-in (PT default). ε / minLevel follow Fraktaler-3 (2^-24, level 0).
+  // BLA is opt-in (PT default). ε / minLevel: 2^-24, level 0.
   // Build BLA before packing the orbit so Z[] stays cache-hot.
   const useBla = opts.useBla === true && maxIters >= 4096;
   const blaMinLevel = opts.blaMinLevel != null

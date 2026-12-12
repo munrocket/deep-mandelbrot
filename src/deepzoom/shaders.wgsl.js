@@ -76,7 +76,7 @@ const WIN_INDEX_MASK: u32 = 0xFFFFu;   // 16-bit index → max 65535
 
 const BLA_HEADER_U32: u32 = 68u; // 4 + 64
 // Cap BLA applications (between unlimited and strict 1024) for deep high-iter views.
-const BLA_MAX_STEPS: u32 = 1024u; // Fraktaler-3 default
+const BLA_MAX_STEPS: u32 = 1024u;
 
 fn orbit_ds(i: u32) -> vec4f {
   let j = min(i, u.orbit_len - 1u);

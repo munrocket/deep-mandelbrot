@@ -10,7 +10,7 @@
  * — much faster for long orbits (L3/L4) without changing iteration count or BLA ε.
  */
 import {
-  BD1, C, toNumber, digitsForScale, bd,
+  BD1, C, digitsForScale, bd, negLog10Abs,
 } from './bd.js';
 
 const LOG2_10 = Math.log2(10); // ≈ 3.321928
@@ -321,20 +321,33 @@ export function packOrbitArray(ref) {
 }
 
 /**
- * Reference-orbit / max-iter budget from view scale:
- *   mag ≈ 1/hx, L = log10(mag)
- *   iters ≈ minIters + (55000 - minIters) · L / 15
- * so scale ~1e-15 (L=15) → ~55k.
+ * Soft max-iter floor from our half-width `hx` (BD-safe). Primary chooser is
+ * autoIterations (DE hybrid / Munafo dwell); this is only a floor.
  *
- * Examples (min=2048): 1e0→2k, 1e5→20k, 1e10→37k, 1e15→55k.
+ * Soft (pixel-aware, community ^1.25 shape):
+ *   minIters + 1750 · max(0, −log10(ΔC) − L0)^1.25
+ *   ΔC = 2|hx|/P, L0 = log10(P/4) so |hx|≈2 (home) stays near minIters;
+ *   1750 ≈ (55000−2048)/(−log10(2·1e-15/1024) − log10(256))^1.25
+ *   → hx~1e-15, P=1024 ≈ 55k (same deep anchor as before).
+ * Antenna lower bound (Heiland-Allen iters): N > log₄(48/ΔC) with our pixel size
+ *   ΔC = 2|hx|/P (not their Zoom). See README: Heiland-Allen iters, Munafo dwell.
+ *
+ * @param {*} hx half-view width (our scale)
+ * @param {{ minIters?: number, maxIters?: number, pixels?: number }} [opts]
  */
 export function itersForScale(hx, opts = {}) {
   const minIters = opts.minIters ?? 2048;
   const maxIters = opts.maxIters ?? 10000000;
-  const s = Math.abs(typeof hx === 'number' ? hx : toNumber(bd(hx)));
-  if (!(s > 0) || !Number.isFinite(s)) return minIters;
-  const mag = 1 / Math.max(s, 1e-300);
-  const L = Math.log10(Math.max(mag, 1));
-  const n = Math.ceil(minIters + (55000 - minIters) * (L / 15));
+  const P = Math.max(1, opts.pixels != null ? Number(opts.pixels) : 1024);
+  const lg = negLog10Abs(hx);
+  if (lg == null) return minIters;
+  // −log10(ΔC) = −log10(2|hx|/P) = −log10|hx| + log10(P/2)
+  const negLog10Dc = lg + Math.log10(P / 2);
+  const L0 = Math.log10(P / 4);
+  const deep = Math.max(0, negLog10Dc - L0);
+  const soft = Math.ceil(minIters + 1750 * (deep ** 1.25));
+  // log4(48/ΔC) = (log10(48) − log10(ΔC)) / log10(4)
+  const antenna = Math.ceil((Math.log10(48) + negLog10Dc) / Math.log10(4));
+  const n = Math.max(minIters, soft, antenna);
   return Math.max(minIters, Math.min(maxIters, n));
 }

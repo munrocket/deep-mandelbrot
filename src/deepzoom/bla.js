@@ -14,7 +14,7 @@
  * m ≡ 0 (mod 2^level).
  *
  * Levels below minLevel (default 0) are merged through then dropped from the
- * GPU pack. Default ε = 2^-24 (Fraktaler-3 / f32 mantissa).
+ * GPU pack. Default ε = 2^-24 (f32 mantissa).
  */
 
 /** @typedef {{ Ax: number, Ay: number, Bx: number, By: number, r2: number, l: number }} BlaEntry */

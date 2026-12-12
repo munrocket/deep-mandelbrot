@@ -1,4 +1,6 @@
+import fs from 'fs';
 import path from 'path';
+import { execSync } from 'child_process';
 import svelte from 'rollup-plugin-svelte';
 import resolve from '@rollup/plugin-node-resolve';
 import commonjs from '@rollup/plugin-commonjs';
@@ -15,6 +17,33 @@ function resolveNaviaryBigdecimal() {
 		resolveId(id) {
 			if (id === '@naviary/bigdecimal') return entry;
 			return null;
+		}
+	};
+}
+
+/** Stamp public/sw.js CACHE so each deploy installs a new SW and drops old caches. */
+function stampServiceWorker() {
+	return {
+		name: 'stamp-service-worker',
+		writeBundle() {
+			const swPath = path.resolve(__dirname, 'public/sw.js');
+			let sha = 'nogit';
+			try {
+				sha = execSync('git rev-parse --short HEAD', { encoding: 'utf8' }).trim();
+			} catch {
+				// Not a git checkout (or git missing) — still unique via timestamp.
+			}
+			const cache = `deepmandel-${sha}-${Date.now().toString(36)}`;
+			const src = fs.readFileSync(swPath, 'utf8');
+			const next = src.replace(
+				/const CACHE = '[^']*';/,
+				`const CACHE = '${cache}';`
+			);
+			if (next === src) {
+				throw new Error('stamp-service-worker: CACHE declaration not found in public/sw.js');
+			}
+			fs.writeFileSync(swPath, next);
+			console.log(`stamped service worker CACHE → ${cache}`);
 		}
 	};
 }
@@ -47,7 +76,8 @@ export default {
 
 		!production && serve(),
 		!production && livereload('public'),
-		production && terser()
+		production && terser(),
+		production && stampServiceWorker()
 	],
 	watch: {
 		clearScreen: false

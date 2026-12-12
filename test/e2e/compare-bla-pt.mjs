@@ -12,7 +12,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { decodePngGray } from './packing.mjs';
-import { arg, onlyIds } from '../args.mjs';
+import { arg, filterFixtures, onlyIds } from '../args.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
@@ -131,13 +131,12 @@ function comparePair(fixture) {
 }
 
 function main() {
-  let fixtures = FIXTURES.filter((f) => !f.expectedBlack);
-  if (ONLY) {
-    fixtures = FIXTURES.filter((f) => ONLY.includes(f.id));
-    if (!fixtures.length) {
-      console.error(`No fixtures match --only=${ONLY.join(',')}`);
-      process.exit(1);
-    }
+  let fixtures = ONLY
+    ? filterFixtures(FIXTURES, ONLY)
+    : FIXTURES.filter((f) => !f.expectedBlack);
+  if (ONLY && !fixtures.length) {
+    console.error(`No fixtures match --only=${ONLY.join(',')} (id or band like l1)`);
+    process.exit(1);
   }
 
   console.log(`BLA↔PT compare in ${path.relative(ROOT, DIR)}`);

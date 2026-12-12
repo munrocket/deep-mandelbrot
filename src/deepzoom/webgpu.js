@@ -195,12 +195,6 @@ export async function createRenderer(canvas) {
     addressModeV: 'clamp-to-edge',
   });
 
-  const linearSampler = device.createSampler({
-    magFilter: 'linear',
-    minFilter: 'linear',
-    addressModeU: 'clamp-to-edge',
-    addressModeV: 'clamp-to-edge',
-  });
   const nearestSampler = device.createSampler({
     magFilter: 'nearest',
     minFilter: 'nearest',
@@ -245,6 +239,11 @@ export async function createRenderer(canvas) {
   let hasPrevScreen = false;
   let bestPassStride = 0;
   let writingStride = 0;
+  /** Content size baked into the texture pool (may differ from canvas while frozen). */
+  let poolContentW = 0;
+  let poolContentH = 0;
+  /** During window resize: keep pool; only swapchain size tracks the window. */
+  let poolFrozen = false;
 
   let uploadedOrbit = null;
   let uploadedBla = null;
@@ -298,6 +297,8 @@ export async function createRenderer(canvas) {
     hasPrevScreen = false;
     bestPassStride = 0;
     writingStride = 0;
+    poolContentW = 0;
+    poolContentH = 0;
   }
 
   /** coarse index for stride 4/16; stride 1 uses screen. */
@@ -322,14 +323,25 @@ export async function createRenderer(canvas) {
   }
 
   function ensureTexturePool(width, height) {
+    if (poolFrozen) return;
     const tw = padTex(width);
     const th = padTex(height);
-    if (screen && texW === tw && texH === th && canvasW === width && canvasH === height) {
+    if (
+      screen
+      && texW === tw
+      && texH === th
+      && poolContentW === width
+      && poolContentH === height
+    ) {
+      canvasW = width;
+      canvasH = height;
       return;
     }
     destroyPool();
     canvasW = width;
     canvasH = height;
+    poolContentW = width;
+    poolContentH = height;
     texW = tw;
     texH = th;
 
@@ -396,8 +408,22 @@ export async function createRenderer(canvas) {
       configuredW = w;
       configuredH = h;
     }
-    ensureTexturePool(w, h);
+    if (poolFrozen) {
+      // Swapchain follows the window; pool (and baked content) stay put.
+      canvasW = w;
+      canvasH = h;
+    } else {
+      ensureTexturePool(w, h);
+    }
     return { width: w, height: h, texW, texH };
+  }
+
+  function freezeTexturePool() {
+    poolFrozen = true;
+  }
+
+  function unfreezeTexturePool() {
+    poolFrozen = false;
   }
 
   function configure() {
@@ -626,9 +652,14 @@ export async function createRenderer(canvas) {
     const dHx = disp.hx != null && Number.isFinite(disp.hx) && disp.hx !== 0 ? disp.hx : 1;
     const bHx = baked.hx != null && Number.isFinite(baked.hx) && baked.hx !== 0 ? baked.hx : dHx;
     const dsx = dHx;
-    const dsy = dHx / asp;
+    const dsy = disp.hy != null && Number.isFinite(disp.hy) && disp.hy !== 0
+      ? disp.hy
+      : dHx / asp;
     const bsx = bHx;
-    const bsy = bHx / asp;
+    // Prefer baked.hy so a frozen resize warp keeps the texture aspect (no stretch).
+    const bsy = baked.hy != null && Number.isFinite(baked.hy) && baked.hy !== 0
+      ? baked.hy
+      : bHx / asp;
     const dsxA = Math.max(Math.abs(dsx), Number.MIN_VALUE);
     const dsyA = Math.max(Math.abs(dsy), Number.MIN_VALUE);
     const [ddx, ddy] = centerDelta(baked, disp);
@@ -958,9 +989,10 @@ export async function createRenderer(canvas) {
     // Cold start: no prev_screen and no 1×1 yet — still show coarse (nearest).
     if (!canShowScreen && !canShowCoarse && !useTransition) return { width, height };
 
+    // UV extent of valid content in the padded pool (not the live swapchain size).
     const contentScale = [
-      canvasW / Math.max(1, texW),
-      canvasH / Math.max(1, texH),
+      (poolContentW || canvasW) / Math.max(1, texW),
+      (poolContentH || canvasH) / Math.max(1, texH),
     ];
     const aspect = canvasW / Math.max(1, canvasH);
     const time = opts.time || 0;
@@ -1016,7 +1048,7 @@ export async function createRenderer(canvas) {
     function drawPrev(uniformBuffer) {
       drawTexturedQuad(pass, uniformBuffer, {
         texView: prevScreenView,
-        sampler: linearSampler,
+        sampler: nearestSampler,
         ...quadBase,
         bakedAim: prevAim,
       });
@@ -1036,7 +1068,7 @@ export async function createRenderer(canvas) {
       // Static: baked == display → identity forward map.
       drawTexturedQuad(pass, presentUniformBuffer0, {
         texView: screenSampleView,
-        sampler: linearSampler,
+        sampler: nearestSampler,
         ...quadBase,
         bakedAim: displayAim,
       });
@@ -1109,6 +1141,7 @@ export async function createRenderer(canvas) {
     configuredH = 0;
     lastWinnerW = 0;
     lastWinnerH = 0;
+    poolFrozen = false;
     computeUniformBuffer.destroy();
     presentUniformBuffer0.destroy();
     presentUniformBuffer1.destroy();
@@ -1131,6 +1164,8 @@ export async function createRenderer(canvas) {
     readWinner,
     configureDisplay,
     setForceSize,
+    freezeTexturePool,
+    unfreezeTexturePool,
     destroy,
     get lost() {
       return lost;

@@ -189,11 +189,21 @@ export function estimateStretchAndPredict(aim, points, opts = {}) {
 /** Build aim from a fixtures.json entry. */
 export function aimFromFixture(fixture, width = EXPORT_W, height = EXPORT_H) {
   const hx = fixture.scale;
+  // Keep scale as string when Number would underflow (e.g. 2.667e-1000).
+  const hxN = Number(hx);
+  const aspect = height / width;
+  let hy;
+  if (Number.isFinite(hxN) && hxN !== 0) {
+    hy = hxN * aspect;
+  } else {
+    const m = String(hx).trim().match(/^([+-]?\d*\.?\d+)e([+-]?\d+)$/i);
+    hy = m ? `${Number(m[1]) * aspect}e${m[2]}` : hx;
+  }
   return {
     x: fixture.x,
     y: fixture.y,
     hx,
-    hy: hx * (height / width),
+    hy,
     scale: hx,
     phi: Number(fixture.phi) || 0,
   };

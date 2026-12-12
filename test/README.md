@@ -1,6 +1,6 @@
 # Glitch ladder fixtures
 
-Progressive Mandelbrot deep-zoom POIs (L1 easy → L6 ~1e-150).
+Progressive Mandelbrot deep-zoom POIs (L1 easy → L6 ~1e-1000).
 
 ## Files
 
@@ -19,6 +19,7 @@ Progressive Mandelbrot deep-zoom POIs (L1 easy → L6 ~1e-150).
 npm run build && npm start   # terminal 1 — https://localhost:8443
 npm run test:e2e -- --only=l4-spine  # recapture + compare to previous
 npm run make-screenshots -- --only=l4-spine
+npm run make-screenshots -- --only=l1   # all L1 fixtures (band shorthand)
 ```
 
 Opens `?export=lognu#…&mode=bla|pt` (forces **160×120**, locks hash mode so interactive auto-BLA by \(|h_x|\le10^{-20}\) does not override). The app exposes raw `window.__gbufferCapture`; `make-screenshots` contrast-stretches exterior `[lognuMin, lognuMax] → [1, 255]` (interior = 0) and writes PNGs under `e2e/screenshots/`.
@@ -50,7 +51,7 @@ Decision tree:
 2. BLA ugly, PT OK → ε / `minLevel` / BLA gates may be in play. **Prove before tighten:**
    - Sweep candidates: `npm run test:bla-eps -- --only=<id>` (defaults `{1e-5,1e-6,2^-24,2^-32}` × current `minLevel` ±1).
    - Tighten only when **two signals** agree: looser ε fails CPU PT↔BLA (mask/MAE) while tighter passes, **and** the printed R / skip-opportunity cost is acceptable.
-   - Default matches Fraktaler-3: ε=`2^-24`, minLevel=`0`, `BLA_MAX_STEPS=1024`. Do not reintroduce a depth ladder without sweep proof.
+   - Default: ε=`2^-24`, minLevel=`0`, `BLA_MAX_STEPS=1024`. Do not reintroduce a depth ladder without sweep proof.
 3. Pass both → next deeper fixture on the same spine, then one alternate spine.
 
 Pass criteria:
@@ -113,6 +114,7 @@ Options:
 
 ```bash
 npm run make-screenshots -- --only=l1-spine,l4-spine
+npm run make-screenshots -- --only=l1          # band shorthand (all L1)
 npm run make-screenshots -- --modes=BLA
 npm run make-screenshots -- --browser=safari
 npm run make-screenshots -- --headed

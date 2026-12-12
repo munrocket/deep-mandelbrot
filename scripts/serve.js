@@ -19,7 +19,6 @@ const CERT_PATH = path.join(CERT_DIR, 'cert.pem');
 const HOSTS_PATH = path.join(CERT_DIR, 'hosts.txt');
 const PREFERRED_PORT = Number(process.env.PORT) || 8443;
 const HOST = '0.0.0.0';
-const DEV = process.argv.includes('--dev');
 
 function localIPv4s() {
   const ips = [];
@@ -165,13 +164,45 @@ function listen(server, port) {
 
 const { trusted } = ensureCerts();
 
-const assets = sirv(PUBLIC, { dev: DEV });
+/** Self-killing SW: replaces any stuck local SW, clears caches, then unregisters. */
+const KILL_SW = `/* local-dev kill switch */
+self.addEventListener('install', (e) => e.waitUntil(self.skipWaiting()));
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+      .then(() => self.registration.unregister())
+      .then(() => self.clients.matchAll({ type: 'window' }))
+      .then((clients) => clients.forEach((c) => { try { c.navigate(c.url); } catch (err) {} }))
+  );
+});
+// Never return null to respondWith (Safari logs fetchEvent errors).
+self.addEventListener('fetch', (e) => {
+  e.respondWith(fetch(e.request).catch(() => new Response('', { status: 503 })));
+});
+`;
+
+const assets = sirv(PUBLIC, { dev: true });
 const server = https.createServer(
   {
     key: fs.readFileSync(KEY_PATH),
     cert: fs.readFileSync(CERT_PATH),
   },
   (req, res) => {
+    // Local :8443 testing — never let the browser or an old SW keep a stale shell.
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
+    const urlPath = (req.url || '/').split('?')[0];
+    if (urlPath === '/sw.js') {
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Service-Worker-Allowed', '/');
+      res.end(KILL_SW);
+      return;
+    }
+
     assets(req, res, () => {
       res.statusCode = 404;
       res.end('Not found');

@@ -2,7 +2,9 @@
  * Reference-point search and auto iteration budget for deep-zoom Mandelbrot.
  *
  * searchOriginNewtonRaphson: nucleus of a nearby hyperbolic component via Newton–Raphson.
- * autoIterations: Distance Estimation Hybrid (scale floor + DE probes + local double).
+ * autoIterations: Distance Estimation Hybrid
+ *   (scale soft floor + DE probe grid + local doubling until escapes stop).
+ *   Scale-only formulas cannot pick an ideal maxiter.
  */
 import {
   BD0, add, sub, mul, div, bd, rounding, digitsForScale, cmp, toNumber,
@@ -118,22 +120,43 @@ function filamentCandidates(grid, distThresh) {
 }
 
 /**
- * Distance Estimation Hybrid iteration budget.
- * Scale floor + DE probe grid; for tiles where an unescaped probe borders a
- * thin filament (small exterior DE), double max_iter locally and re-probe.
+ * Distance Estimation Hybrid iteration budget (primary maxiter chooser).
+ * Soft scale floor + DE probe grid; for tiles where an unescaped probe borders
+ * a thin filament (small exterior DE), double max_iter locally and re-probe.
  * Stop when candidates stay unescaped (true interior) or the cap is hit.
+ * Matches Munafo dwell / Heiland-Allen “double until no more pixels escape”.
+ *
+ * Does not ratchet on a previous multiplied budget — seed is scale floor only
+ * (optional unscaled seedIters / peakHint). Caller applies a user ×1.3^k mult.
  *
  * @param {{ x, y, hx, hy, phi?: number }} aim
- * @param {number} prevIters
+ * @param {number} [_prevIters] unused (kept for call-site compatibility)
+ * @param {{
+ *   maxIters?: number,
+ *   minIters?: number,
+ *   grid?: number,
+ *   maxDoubles?: number,
+ *   deFrac?: number,
+ *   pixels?: number,
+ *   seedIters?: number,
+ *   peakHint?: number,
+ * }} [opts]
  */
-export function autoIterations(aim, prevIters = 2048, opts = {}) {
+export function autoIterations(aim, _prevIters = 2048, opts = {}) {
   const cap = opts.maxIters != null ? opts.maxIters : 10000000;
   const minIters = opts.minIters != null ? opts.minIters : 2048;
-  const scaleFloor = itersForScale(aim.hx, { minIters, maxIters: cap });
-  let n = Math.max(minIters, scaleFloor, prevIters | 0);
+  const pixels = opts.pixels != null ? opts.pixels : undefined;
+  const scaleFloor = itersForScale(aim.hx, { minIters, maxIters: cap, pixels });
+  const seed = opts.seedIters != null ? (opts.seedIters | 0) : 0;
+  let n = Math.max(minIters, scaleFloor, seed);
   const hxN = Math.abs(toNumber(bd(aim.hx)));
   // Deep zoom: skip float Mandelbrot probes (would force BigDecimal DE).
+  // Scale floor + optional scout/escaped peak headroom (no permanent ratchet).
   if (!(hxN > 1e-12)) {
+    const peak = opts.peakHint != null ? Number(opts.peakHint) : 0;
+    if (peak > 0 && Number.isFinite(peak)) {
+      n = Math.max(n, (peak * 1.25) | 0);
+    }
     return Math.max(minIters, Math.min(cap, n | 0));
   }
 

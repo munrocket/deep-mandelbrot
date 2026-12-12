@@ -35,7 +35,7 @@ import {
   stretchGray,
   sampleGridPoints,
 } from './oracle.mjs';
-import { arg, onlyIds } from '../args.mjs';
+import { arg, filterFixtures, onlyIds } from '../args.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
@@ -334,11 +334,11 @@ function sweepFixture(fixture) {
 
 function main() {
   const list = ONLY
-    ? FIXTURES.filter((f) => ONLY.includes(f.id))
+    ? filterFixtures(FIXTURES, ONLY)
     : FIXTURES.filter((f) => !f.expectedBlack);
 
   if (!list.length) {
-    console.error('No fixtures to sweep. Check --only= against fixtures.json');
+    console.error('No fixtures to sweep. Check --only= (id or band like l1)');
     process.exit(1);
   }
 

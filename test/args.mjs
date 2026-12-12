@@ -12,3 +12,27 @@ export function onlyIds(raw) {
     ? String(raw).split(',').map((s) => s.trim()).filter(Boolean)
     : null;
 }
+
+/**
+ * Match --only tokens: exact fixture id, or band shorthand (`l1` / `L1` → band L1).
+ */
+export function fixtureMatchesOnly(fixture, tokens) {
+  if (!tokens || !tokens.length) return true;
+  const id = String(fixture.id || '');
+  const band = String(fixture.band || '').toUpperCase();
+  for (const raw of tokens) {
+    const t = String(raw).trim();
+    if (!t) continue;
+    if (id === t) return true;
+    const m = /^l0*(\d+)$/i.exec(t);
+    if (m && band === `L${Number(m[1])}`) return true;
+  }
+  return false;
+}
+
+/** Filter fixtures by --only= (ids and/or bands). */
+export function filterFixtures(fixtures, onlyRaw) {
+  const tokens = Array.isArray(onlyRaw) ? onlyRaw : onlyIds(onlyRaw);
+  if (!tokens || !tokens.length) return fixtures;
+  return fixtures.filter((f) => fixtureMatchesOnly(f, tokens));
+}

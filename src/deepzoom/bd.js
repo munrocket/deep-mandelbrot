@@ -295,24 +295,47 @@ export function rounding(digits) {
 }
 
 /**
- * Digits for half-view size hx: ceil(-log10(hx)) + 8
- * Extra guard helps long orbits near minibrots (scale 1e-14 → 22 digits).
+ * −log10(|hx|) for scale heuristics (BD-safe). Returns null if hx is zero / non-finite.
  */
-export function digitsForScale(hx) {
+export function negLog10Abs(hx) {
   const x = bd(hx);
   const s = Math.abs(bdToNumberSafe(x));
   let lg;
   if (s > 0 && Number.isFinite(s)) lg = -Math.log10(s);
   else {
-    if (x.bigint === 0n) return 64;
+    if (x.bigint === 0n) return null;
     const ax = x.bigint < 0n ? abs(x) : x;
     const raw = log10(ax);
-    if (!Number.isFinite(raw)) return 64;
+    if (!Number.isFinite(raw)) return null;
     lg = -raw;
   }
   const nearest = Math.round(lg);
-  const use = Math.abs(lg - nearest) < 1e-9 ? nearest : lg;
-  return Math.max(2, Math.ceil(use - 1e-12) + 8);
+  return Math.abs(lg - nearest) < 1e-9 ? nearest : lg;
+}
+
+/**
+ * Digits for the reference orbit from our view half-width `hx` (URL `scale`).
+ *
+ * View width in ℂ is 2|hx|; with canvas width P pixels, one pixel is
+ *   ΔC = 2|hx| / P
+ * (same as vertical spacing when hy = hx/aspect). Need enough decimals to
+ * resolve ΔC, plus guard K=2:
+ *   digits = ceil(−log10(ΔC)) + 2
+ *
+ * Equivalent to Heiland-Allen precision ≈ log₂(Zoom·Height)+K after substituting
+ * their Zoom = 1/(2·hy) so Zoom·Height = P/(2|hx|) = 1/ΔC — not the same
+ * as our `scale`/`hx`. See README.
+ *
+ * @param {*} hx half-view width (our scale)
+ * @param {{ pixels?: number }} [opts] canvas width P; default 1024
+ */
+export function digitsForScale(hx, opts = {}) {
+  const P = Math.max(1, opts.pixels != null ? Number(opts.pixels) : 1024);
+  const lg = negLog10Abs(hx);
+  if (lg == null) return 64;
+  // −log10(ΔC) = −log10(2|hx|/P) = −log10|hx| + log10(P/2)
+  const need = lg + Math.log10(P / 2) + 2;
+  return Math.max(2, Math.ceil(need - 1e-12));
 }
 
 export const BD0 = fromDecimalString('0');

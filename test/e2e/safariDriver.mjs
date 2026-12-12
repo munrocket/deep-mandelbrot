@@ -145,7 +145,7 @@ export async function openSafariSession(driver, opts = {}) {
             };
           }
           const hud = document.querySelector('footer.statusbar .hud');
-          const hudReady = hud && /^\d+ms(?:\s+scout\s*\+\s*\d+ms)?\s+cpu\s*\+\s*\d+ms\s+gpu$/.test(hud.textContent.trim());
+          const hudReady = hud && /^(?:BLA|PT):\s*\d+(?:\.\d+)?(?:ms|s)(?:\s+scout\s*\+\s*\d+(?:\.\d+)?(?:ms|s))?\s+cpu\s*\+\s*\d+(?:\.\d+)?(?:ms|s)\s+gpu$/.test(hud.textContent.trim());
           const cap = window.__gbufferCapture;
           return {
             lost: false,

@@ -2,7 +2,8 @@
  * Persist view aim + coloring + iters + mode in the URL hash:
  *   #x=…&y=…&scale=…&phi=…&c=lolipop&iters=…&mode=bla
  * scale is half-width. Aspect (hy) is fixed on draw.
- * Default view (-0.75, 0, scale=3, smooth, PT, no iters override) → empty hash.
+ * Default view (-0.75, 0, min(hx,hy)=2, smooth, PT) → empty hash.
+ * Half-extents use min: hx = 2·max(1,aspect) so the set fits any aspect.
  * Interactive auto-BLA is scale-based (|hx| ≤ 1e-20); hash mode= pins the choice.
  */
 import { bd, BD0, add, rounding, digitsForScale, toNumber } from './bd.js';
@@ -11,7 +12,17 @@ const DEFAULT_COLORING = 'smooth';
 const DEFAULT_MODE = 'PT';
 const DEFAULT_X = '-0.75';
 const DEFAULT_Y = '0';
-const DEFAULT_S = '3';
+/** min(hx, hy) on cold start / reset — whole Mandelbrot visible. */
+export const DEFAULT_SCALE_MIN = 2;
+
+/**
+ * Half-width so min(hx, hy)=DEFAULT_SCALE_MIN with hy=hx/aspect.
+ * Wide: hx grows with aspect; tall: hx stays at SCALE_MIN.
+ */
+export function defaultHomeHx(aspect = 1) {
+  const a = aspect > 0 && Number.isFinite(aspect) ? aspect : 1;
+  return DEFAULT_SCALE_MIN * Math.max(1, a);
+}
 
 function normalizeColoring(v) {
   return v === 'lolipop' ? 'lolipop' : DEFAULT_COLORING;
@@ -109,10 +120,16 @@ function parseIters(raw) {
 
 /**
  * @param aim
- * @param {{ coloring?: string, digits?: number, iters?: number|null, mode?: string }} [opts]
+ * @param {{ coloring?: string, digits?: number, iters?: number|null, mode?: string, aspect?: number, push?: boolean }} [opts]
  * @returns {string} query without `#`; empty string for the default home view
  */
-export function serializeAim(aim, { coloring = DEFAULT_COLORING, digits, iters = null, mode = DEFAULT_MODE } = {}) {
+export function serializeAim(aim, {
+  coloring = DEFAULT_COLORING,
+  digits,
+  iters = null,
+  mode = DEFAULT_MODE,
+  aspect,
+} = {}) {
   const dig = Math.max(2, digits != null ? (digits | 0) : digitsForScale(aim.hx));
   const xs = formatXY(aim.x, dig);
   const ys = formatXY(aim.y, dig);
@@ -122,11 +139,18 @@ export function serializeAim(aim, { coloring = DEFAULT_COLORING, digits, iters =
   const m = normalizeMode(mode);
   const i = iters != null && Number.isFinite(iters) ? Math.floor(iters) : null;
 
+  const asp = aspect > 0 && Number.isFinite(aspect)
+    ? aspect
+    : (typeof window !== 'undefined'
+      ? window.innerWidth / Math.max(1, window.innerHeight)
+      : 1);
+  const homeScale = formatScalePhi(defaultHomeHx(asp));
+
   // Home view with default/absent iters → no hash.
   const isDefaultHome =
     xs === DEFAULT_X
     && ys === DEFAULT_Y
-    && ss === DEFAULT_S
+    && (ss === homeScale || ss === formatScalePhi(DEFAULT_SCALE_MIN))
     && phi === 0
     && c === DEFAULT_COLORING
     && m === DEFAULT_MODE
@@ -182,17 +206,28 @@ export function readAimFromLocation() {
   return parseAim(typeof location !== 'undefined' ? location.hash : '');
 }
 
-export function writeAimToLocation(aim, opts) {
+/**
+ * @param aim
+ * @param {{ coloring?: string, digits?: number, iters?: number|null, mode?: string, push?: boolean }} [opts]
+ *   push: true → history.pushState (Back/Forward between zooms);
+ *         false/omit → replaceState (live pan/wheel without spamming history).
+ */
+export function writeAimToLocation(aim, opts = {}) {
   if (typeof history === 'undefined' || typeof location === 'undefined') return;
+  const push = !!opts.push;
   const q = serializeAim(aim, opts);
+  const apply = (url) => {
+    if (push) history.pushState(null, '', url);
+    else history.replaceState(null, '', url);
+  };
   if (!q) {
     if (location.hash) {
       const path = `${location.pathname}${location.search}` || '/';
-      history.replaceState(null, '', path);
+      apply(path);
     }
     return;
   }
   const next = '#' + q;
   if (location.hash === next) return;
-  history.replaceState(null, '', next);
+  apply(next);
 }
