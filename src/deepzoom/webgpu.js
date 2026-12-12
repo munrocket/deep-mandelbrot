@@ -4,11 +4,11 @@
  * Textures (padded divisible by 16):
  *   prev_screen — last committed frame (transition underlay quad)
  *   screen — full-res progressive destination
- *   coarse_2x2 / coarse_4x4 / coarse_8x8
- *   scouts_16x16
+ *   coarse_4x4 / coarse_16x16 (scout also writes coarse_16)
  *
- * Progressive (stride 8/4/2/1): one full-grid dispatch each; finer steps set
- * reusePrev so even×even threads copy from coarser, others recalculate.
+ * Progressive 16→4→1: one full-grid dispatch each; reusePrev copies every
+ * 4th texel from the coarser pass (1/16), others recalculate.
+ * skipInterior: 3×3 eroded coarse mask fills safe interiors without PT.
  *
  * Transition: VS forward_clip places quads. Zoom-in: prev under, new over.
  * Zoom-out: new under, prev over (old view shrinks as inset).
@@ -21,7 +21,7 @@ import {
 } from './shaders.wgsl.js';
 import { bd, sub, toNumber, digitsForScale, rounding } from './bd.js';
 
-// rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+scale/exp/track/stride(16)+canvas/reuse(16)=80
+// rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+scale/exp/track/stride(16)+canvas/reuse/skip(16)=80
 const COMPUTE_UNIFORM_SIZE = 80;
 // time/mode/discard/pad(16)+content/aspect(16)+delta/disp(16)+baked/pad(16)=64
 const PRESENT_UNIFORM_SIZE = 64;
@@ -38,7 +38,7 @@ const GBUFFER_BYTES_PER_PIXEL = 8;
 export const PRESENT_MODE_STATIC = 1;
 export const PRESENT_MODE_TRANSITION = 2;
 
-/** Pad so tex divides by 8 (passes) and 16 (scouts). */
+/** Pad so tex divides by 4 and 16 (progressive / scout grid). */
 function padTex(n) {
   return Math.max(16, Math.ceil(Math.max(1, n) / 16) * 16);
 }
@@ -221,14 +221,12 @@ export async function createRenderer(canvas) {
   let screen = null;
   let screenStoreView = null;
   let screenSampleView = null;
-  /** @type {GPUTexture[]} coarse_2x2, coarse_4x4, coarse_8x8 */
-  let coarse = [null, null, null];
+  /** @type {GPUTexture[]} coarse_4x4, coarse_16x16 */
+  let coarse = [null, null];
   /** @type {GPUTextureView[]} */
-  let coarseStoreViews = [null, null, null];
+  let coarseStoreViews = [null, null];
   /** @type {GPUTextureView[]} */
-  let coarseSampleViews = [null, null, null];
-  let scouts = null;
-  let scoutsStoreView = null;
+  let coarseSampleViews = [null, null];
   let dummyPrev = null;
   let dummyPrevView = null;
 
@@ -286,28 +284,24 @@ export async function createRenderer(canvas) {
     for (const t of coarse) {
       if (t) t.destroy();
     }
-    if (scouts) scouts.destroy();
     prevScreen = null;
     prevScreenView = null;
     screen = null;
     screenStoreView = null;
     screenSampleView = null;
-    coarse = [null, null, null];
-    coarseStoreViews = [null, null, null];
-    coarseSampleViews = [null, null, null];
-    scouts = null;
-    scoutsStoreView = null;
+    coarse = [null, null];
+    coarseStoreViews = [null, null];
+    coarseSampleViews = [null, null];
     hasScreen = false;
     hasPrevScreen = false;
     bestPassStride = 0;
     writingStride = 0;
   }
 
-  /** coarse index for stride 2/4/8; stride 1 uses screen. */
+  /** coarse index for stride 4/16; stride 1 uses screen. */
   function coarseIndexForStride(stride) {
-    if (stride === 2) return 0;
-    if (stride === 4) return 1;
-    if (stride === 8) return 2;
+    if (stride === 4) return 0;
+    if (stride === 16) return 1;
     return -1;
   }
 
@@ -357,12 +351,17 @@ export async function createRenderer(canvas) {
     });
     screenSampleView = screen.createView();
 
+    // coarse[0]=4×4, coarse[1]=16×16 (also scout destination)
     const sizes = [
-      [texW / 2, texH / 2],
       [texW / 4, texH / 4],
-      [texW / 8, texH / 8],
+      [texW / 16, texH / 16],
     ];
-    for (let i = 0; i < 3; i++) {
+    const sw = sizes[1][0];
+    const sh = sizes[1][1];
+    if (sw * sh > WIN_INDEX_MASK + 1) {
+      throw new Error(`coarse_16 ${sw}×${sh} exceeds winner index capacity`);
+    }
+    for (let i = 0; i < 2; i++) {
       coarse[i] = createComputeTexture(sizes[i][0], sizes[i][1]);
       coarseStoreViews[i] = coarse[i].createView({
         format: GBUFFER_FORMAT,
@@ -372,19 +371,6 @@ export async function createRenderer(canvas) {
       });
       coarseSampleViews[i] = coarse[i].createView();
     }
-
-    const sw = Math.max(1, texW / 16);
-    const sh = Math.max(1, texH / 16);
-    if (sw * sh > WIN_INDEX_MASK + 1) {
-      throw new Error(`scout ${sw}×${sh} exceeds winner index capacity`);
-    }
-    scouts = createComputeTexture(sw, sh);
-    scoutsStoreView = scouts.createView({
-      format: GBUFFER_FORMAT,
-      dimension: '2d',
-      baseMipLevel: 0,
-      mipLevelCount: 1,
-    });
   }
 
   function configureDisplay() {
@@ -567,6 +553,7 @@ export async function createRenderer(canvas) {
   function writeComputeUniforms({
     rotor, center, size, imax, orbitLen, squareRadius, width, height, blaEnabled,
     pixelScale, extended, trackWinner, stride, canvasWidth, canvasHeight, reusePrev,
+    skipInterior,
   }) {
     const f32 = computeUniformF32;
     const u32 = computeUniformU32;
@@ -598,7 +585,7 @@ export async function createRenderer(canvas) {
     u32[16] = Math.max(1, canvasWidth | 0);
     u32[17] = Math.max(1, canvasHeight | 0);
     u32[18] = reusePrev ? 1 : 0;
-    u32[19] = 0; // row_offset reserved
+    u32[19] = skipInterior ? 1 : 0;
     device.queue.writeBuffer(computeUniformBuffer, 0, computeUniformBytes);
   }
 
@@ -728,12 +715,14 @@ export async function createRenderer(canvas) {
 
   /**
    * Dispatch one progressive (or scout) compute pass.
-   * One full pass-grid dispatch: with reusePrev, even×even threads copy from
-   * the coarser texture and the rest recalculate (same path for 4/2/1).
+   * Progressive: with reusePrev, every 4th texel copies from coarser (1/16).
+   * skipInterior (default on with reusePrev): 3×3 eroded coarse mask skips PT.
+   * Scout writes the same coarse_16 texture (winner atomics only need the pass).
    * @param {object} frame
    * @param {{
    *   stride: number,
    *   reusePrev?: boolean,
+   *   skipInterior?: boolean,
    *   trackWinner?: boolean,
    *   scout?: boolean,
    * }} opts
@@ -748,6 +737,8 @@ export async function createRenderer(canvas) {
     const stride = scout ? 1 : Math.max(1, opts.stride | 0);
     const reusePrev = !scout && !!opts.reusePrev;
     const trackWinner = !!opts.trackWinner || scout;
+    // Never skip while tracking winners (n would stay 0). Default on with reuse.
+    const skipInterior = reusePrev && !trackWinner && opts.skipInterior !== false;
 
     let width;
     let height;
@@ -756,9 +747,11 @@ export async function createRenderer(canvas) {
     let outStride = stride;
 
     if (scout) {
+      // Same tex/16 grid as progressive stride 16; outStride=1 for scout pixel map.
+      const idx16 = coarseIndexForStride(16);
       width = Math.max(1, texW / 16);
       height = Math.max(1, texH / 16);
-      storeView = scoutsStoreView;
+      storeView = coarseStoreViews[idx16];
       writingStride = -1;
       outStride = 1;
     } else if (stride === 1) {
@@ -767,7 +760,7 @@ export async function createRenderer(canvas) {
       storeView = screenStoreView;
       writingStride = 1;
       if (reusePrev) {
-        prevView = coarseSampleViews[coarseIndexForStride(2)];
+        prevView = coarseSampleViews[coarseIndexForStride(4)];
       }
     } else {
       const idx = coarseIndexForStride(stride);
@@ -777,7 +770,7 @@ export async function createRenderer(canvas) {
       storeView = coarseStoreViews[idx];
       writingStride = stride;
       if (reusePrev) {
-        const prevIdx = coarseIndexForStride(stride * 2);
+        const prevIdx = coarseIndexForStride(stride * 4);
         if (prevIdx < 0) throw new Error(`no coarser pass for stride ${stride}`);
         prevView = coarseSampleViews[prevIdx];
       }
@@ -807,6 +800,7 @@ export async function createRenderer(canvas) {
       canvasWidth: scout ? width : canvasW,
       canvasHeight: scout ? height : canvasH,
       reusePrev,
+      skipInterior,
     });
 
     const bindGroup = makeComputeBindGroup(prep.extended, storeView, prevView);

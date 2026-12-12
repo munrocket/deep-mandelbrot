@@ -535,9 +535,9 @@
     }
 
     /**
-     * Progressive 8→4→2→1. Returns GPU ms for the *last* pass only (stride 1),
-     * not the full ladder — coarse passes are progressive preview.
-     * Each step is one full-grid dispatch; 4/2/1 reuse even×even via copy.
+     * Progressive 16→4→1. Returns summed GPU ms for all three passes.
+     * Each finer step reuses 1/16 exact ancestors (4× scale) from the coarser pass.
+     * Interior skip uses eroded coarse mask; off for export goldens.
      */
     async function gpuProgressive(prepared, imax, viewAim, gen) {
       const frame = {
@@ -553,15 +553,17 @@
       renderer.beginProgressive();
       screenReady = false;
       screenAim = null; // overlay falls back to transitionTo until new 1×1 lands
-      const strides = [8, 4, 2, 1];
-      let lastPassMs = 0;
+      const strides = [16, 4, 1];
+      let totalPassMs = 0;
       for (let i = 0; i < strides.length; i++) {
         if (dead || gen !== drawGen) return -1;
         const stride = strides[i];
         const tPass0 = performance.now();
         renderer.computePass(frame, {
           stride,
-          reusePrev: stride < 8,
+          reusePrev: stride < 16,
+          // Fixture capture must match full PT (no solid-guess fill).
+          skipInterior: stride < 16 && !exportLognu,
         });
         await renderer.device.queue.onSubmittedWorkDone();
         if (dead || gen !== drawGen) {
@@ -569,14 +571,12 @@
           return -1;
         }
         renderer.finishPass(stride);
-        if (stride === 1) {
-          lastPassMs = performance.now() - tPass0;
-          screenReady = true;
-        }
+        totalPassMs += performance.now() - tPass0;
+        if (stride === 1) screenReady = true;
         presentOnce();
         await yieldFrame();
       }
-      return lastPassMs;
+      return totalPassMs;
     }
 
     async function draw() {

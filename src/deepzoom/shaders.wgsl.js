@@ -12,8 +12,9 @@ import { ARITH_F32E } from './f32e.wgsl.js';
  *   COMPUTE_SHADER_EXT  — f32e mantissa+exp (deeper; needed once s² underflows)
  *
  * Compute writes rgba16float pass textures: (lognu, N.x, N.y, mask).
- * Progressive: one full-grid dispatch per stride; even×even texels copy from
- * the coarser pass, all other threads recalculate.
+ * Progressive 16→4→1: one full-grid dispatch per stride; every 4th texel
+ * copies from the coarser pass (1/16 reuse), others recalculate.
+ * With skip_interior, a 3×3 eroded coarse mask fills safe interiors without PT.
  * Present: one or two content quads; VS forward-maps baked → display aim.
  *
  */
@@ -41,8 +42,8 @@ struct ComputeUniforms {
   stride: u32,         // screen pixels per pass texel (8/4/2/1); scout uses 1
   canvas_w: u32,       // real canvas width (clip ±1 spans this, not padded tex)
   canvas_h: u32,       // real canvas height
-  reuse_prev: u32,     // 1 → even×even threads copy from prev_tex
-  row_offset: u32,     // reserved (always 0; kept for UBO size)
+  reuse_prev: u32,     // 1 → every-4th texel copies from prev_tex (1/16)
+  skip_interior: u32,  // 1 → 3×3 eroded coarse mask skips safe interiors
 };
 
 // Scout / feedback: race-free packed winner (8 bytes).
@@ -213,22 +214,20 @@ fn cs_main(
 
   var n = 0.0;
   var rebase_count = 0u;
-  let gy = gid.y + u.row_offset;
+  let gy = gid.y;
   let in_bounds = gid.x < u.width && gy < u.height;
   var did_reuse = false;
 
   if (in_bounds) {
   let coord = vec2i(i32(gid.x), i32(gy));
-  // Same for every reuse step: even×even = exact ancestor from coarser pass.
-  if (u.reuse_prev != 0u && (gid.x & 1u) == 0u && (gy & 1u) == 0u) {
-    let prev = textureLoad(prev_tex, vec2i(i32(gid.x >> 1u), i32(gy >> 1u)), 0);
+  // 4× finer than prev: pass texel (4i,4j) == prev (i,j) → 1/16 copy.
+  if (u.reuse_prev != 0u && (gid.x & 3u) == 0u && (gy & 3u) == 0u) {
+    let prev = textureLoad(prev_tex, vec2i(i32(gid.x >> 2u), i32(gy >> 2u)), 0);
     textureStore(gbuffer, coord, prev);
     did_reuse = true;
   }
 
   if (!did_reuse) {
-  let sigma: SCALAR = load_sigma();
-
   // Screen pixel for pass_SxS texel (i,j) is (i*S, j*S). Clip ±1 spans the
   // canvas (not padded tex) so the aim center stays at the canvas center.
   // Scout uses stride=1 with canvas_w=width (scout grid = full view).
@@ -241,6 +240,41 @@ fn cs_main(
   if (sx > f32(cw) || sy > f32(ch)) {
     textureStore(gbuffer, coord, vec4f(0.0, 0.0, 0.0, 0.0));
   } else {
+  // Solid-guess: if 3×3 coarse neighborhood is interior, skip PT/BLA.
+  // OOB / past-canvas neighbors count as not-interior (padding is also a=0).
+  var did_skip = false;
+  if (u.reuse_prev != 0u && u.skip_interior != 0u) {
+    let px = i32(gid.x >> 2u);
+    let py = i32(gy >> 2u);
+    let dims = vec2i(textureDimensions(prev_tex, 0));
+    let prev_stride = stride * 4u;
+    var all_in = true;
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx = -1; dx <= 1; dx++) {
+        let nx = px + dx;
+        let ny = py + dy;
+        if (nx < 0 || ny < 0 || nx >= dims.x || ny >= dims.y) {
+          all_in = false;
+        } else {
+          let nsx = f32(u32(nx) * prev_stride) + 0.5;
+          let nsy = f32(u32(ny) * prev_stride) + 0.5;
+          if (nsx > f32(cw) || nsy > f32(ch)) {
+            all_in = false;
+          } else {
+            let t = textureLoad(prev_tex, vec2i(nx, ny), 0);
+            all_in = all_in && (t.a < 0.5);
+          }
+        }
+      }
+    }
+    if (all_in) {
+      textureStore(gbuffer, coord, vec4f(0.0, 0.0, 0.0, 0.0));
+      did_skip = true;
+      did_reuse = true;
+    }
+  }
+  if (!did_skip) {
+  let sigma: SCALAR = load_sigma();
   let ax = 2.0 * sx / f32(cw) - 1.0;
   let ay = 1.0 - 2.0 * sy / f32(ch);
   let zmap = u.size * vec2f(ax, ay);
@@ -492,6 +526,7 @@ fn cs_main(
     vec4f(0.0, 0.0, 0.0, 0.0),
     interior,
   ));
+  } // !did_skip
   } // in canvas
   } // !did_reuse
   } // in_bounds
