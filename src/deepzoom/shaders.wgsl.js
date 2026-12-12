@@ -26,6 +26,10 @@ import { ARITH_F32E } from './f32e.wgsl.js';
  */
 export const EXTENDED_SCALE_THRESHOLD = 1e-18;
 
+/** Must match `@workgroup_size` in COMPUTE_SHADER / COMPUTE_SHADER_EXT. */
+export const WORKGROUP_X = 8;
+export const WORKGROUP_Y = 8;
+
 const COMPUTE_HEAD = /* wgsl */ `
 struct ComputeUniforms {
   rotor: vec2f,
@@ -615,18 +619,11 @@ struct VSOut {
 @group(0) @binding(0) var<uniform> u: PresentUniforms;
 @group(0) @binding(1) var tex: texture_2d<f32>;
 @group(0) @binding(2) var tex_samp: sampler;
-@group(0) @binding(3) var env_map: texture_2d<f32>;
-@group(0) @binding(4) var env_samp: sampler;
-
-const PI: f32 = 3.141592653589793;
 
 fn sample_env(dir: vec3f) -> vec3f {
   let d = normalize(dir);
-  let uv = vec2f(
-    0.5 + atan2(d.x, d.z) / (2.0 * PI),
-    0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI,
-  );
-  return textureSampleLevel(env_map, env_samp, uv, 0.0).rgb;
+  let t = clamp(0.5 + 0.5 * d.y, 0.0, 1.0);
+  return mix(vec3f(0.12, 0.14, 0.18), vec3f(0.85, 0.9, 1.0), t);
 }
 
 fn pcg1f(n: u32) -> u32 {

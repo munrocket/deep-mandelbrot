@@ -3,9 +3,9 @@
  * Build and publish an exact git commit without touching the current working tree.
  *
  * Usage:
- *   npm run deploy:commit -- [commit] [--dry-run]
+ *   npm run deploy:commit -- [commit]
  *
- * commit defaults to HEAD. --dry-run builds in isolation and skips gh-pages.
+ * commit defaults to HEAD.
  */
 'use strict';
 
@@ -52,10 +52,9 @@ function tryRun(command, args, opts = {}) {
 }
 
 function parseArgs(argv) {
-	const args = { commit: 'HEAD', dryRun: false };
+	const args = { commit: 'HEAD' };
 	for (const arg of argv) {
-		if (arg === '--dry-run') args.dryRun = true;
-		else if (arg === '--help' || arg === '-h') args.help = true;
+		if (arg === '--help' || arg === '-h') args.help = true;
 		else if (arg.startsWith('-')) fail(`Unknown option: ${arg}`);
 		else args.commit = arg;
 	}
@@ -66,10 +65,9 @@ function usage() {
 	console.log(`Deploy an exact git commit without changing the current folder.
 
 Usage:
-  npm run deploy:commit -- [commit] [--dry-run]
+  npm run deploy:commit -- [commit]
 
-  commit     Any git revision (SHA, tag, branch, HEAD). Defaults to HEAD.
-  --dry-run  Check out, install, and build in a temp worktree; skip publish.
+  commit  Any git revision (SHA, tag, branch, HEAD). Defaults to HEAD.
 `);
 }
 
@@ -150,7 +148,6 @@ function main() {
 	const short = sha.slice(0, 7);
 	const subject = git(['log', '-1', '--format=%s', sha], { cwd: root });
 	console.log(`Deploying ${short} ${subject}`);
-	if (args.dryRun) console.log('Dry run: will build only, without publishing.');
 
 	const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'deep-mandelbrot-deploy-'));
 	const worktree = path.join(parent, short);
@@ -179,18 +176,12 @@ function main() {
 			throw new Error(`Build did not produce ${publicDir}/index.html`);
 		}
 
-		if (args.dryRun) {
-			const buildDir = path.join(publicDir, 'build');
-			const built = fs.existsSync(buildDir) ? fs.readdirSync(buildDir) : [];
-			console.log(`Dry run build ready: ${built.join(', ') || '(no public/build)'}`);
-		} else {
-			const ghPages = path.join(root, 'node_modules', '.bin', 'gh-pages');
-			if (!fs.existsSync(ghPages)) {
-				throw new Error('gh-pages is not installed in the current project');
-			}
-			console.log('Publishing…');
-			run(ghPages, ['-d', publicDir, '-m', `Deploy ${short} ${subject}`], { cwd: root });
+		const ghPages = path.join(root, 'node_modules', '.bin', 'gh-pages');
+		if (!fs.existsSync(ghPages)) {
+			throw new Error('gh-pages is not installed in the current project');
 		}
+		console.log('Publishing…');
+		run(ghPages, ['-d', publicDir, '-m', `Deploy ${short} ${subject}`], { cwd: root });
 
 		console.log('Current folder left unchanged.');
 	} finally {

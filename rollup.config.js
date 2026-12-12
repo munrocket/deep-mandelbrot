@@ -59,6 +59,18 @@ export default {
 	plugins: [
 		resolveNaviaryBigdecimal(),
 
+		// Allow `import data from './file.json'`.
+		{
+			name: 'json',
+			transform(code, id) {
+				if (!id.endsWith('.json')) return null;
+				return {
+					code: `export default ${code};\n`,
+					map: { mappings: '' }
+				};
+			}
+		},
+
 		svelte({
 			dev: !production,
 			// Extract component <style> → public/build/bundle.css (linked from index.html).

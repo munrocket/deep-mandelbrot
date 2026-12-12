@@ -33,7 +33,6 @@ npm run start    # HTTPS static server (https://localhost:8443)
 npm run deploy   # build + gh-pages
 npm run deploy:commit -- HEAD          # deploy exact commit, leave this folder as-is
 npm run deploy:commit -- 7aa3274       # deploy that revision from a temp worktree
-npm run deploy:commit -- HEAD --dry-run
 ```
 
 ## CI/AI harness
@@ -49,12 +48,14 @@ Needs a browser with [WebGPU](https://developer.mozilla.org/en-US/docs/Web/API/W
 
 ## Roadmap
 
-- [x] BigDecimal reference orbit
+- [x] BigDecimal libs [bench](https://github.com/munrocket/jampary)
 - [x] WebGPU rendering
-- [x] Optimizing
-- [x] Auto iter count
-
+- [x] Optimizing (search reference, interior)
+- [x] Auto iter count and precision
+- [x] Progressive renderer and animation
+- [x] Hitchhiker's guide
 - [ ] New coloring
+- [ ] Update og images
 
 ## References
 

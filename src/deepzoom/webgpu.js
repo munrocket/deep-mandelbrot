@@ -36,7 +36,6 @@ const WINNER_BYTES = 8;
 const SCOUT_IMAX_CAP = 65535;
 const WIN_ITER_SHIFT = 16;
 const WIN_INDEX_MASK = 0xffff;
-const ENV_URL = 'images/reflection.jpg';
 const GBUFFER_FORMAT = 'rgba16float';
 const GBUFFER_BYTES_PER_PIXEL = 8;
 /** Present: static = one content quad; transition = prev under + screen/coarse over. */
@@ -65,29 +64,6 @@ function frexp64(x) {
 
 function useExtendedScale(scale) {
   return scale > 0 && scale < EXTENDED_SCALE_THRESHOLD;
-}
-
-async function loadEnvTexture(device) {
-  const res = await fetch(ENV_URL);
-  if (!res.ok) {
-    throw new Error(`Failed to load ${ENV_URL}: ${res.status}`);
-  }
-  const bitmap = await createImageBitmap(await res.blob());
-  const texture = device.createTexture({
-    size: [bitmap.width, bitmap.height],
-    format: 'rgba8unorm',
-    usage:
-      GPUTextureUsage.TEXTURE_BINDING |
-      GPUTextureUsage.COPY_DST |
-      GPUTextureUsage.RENDER_ATTACHMENT,
-  });
-  device.queue.copyExternalImageToTexture(
-    { source: bitmap },
-    { texture },
-    [bitmap.width, bitmap.height],
-  );
-  bitmap.close();
-  return texture;
 }
 
 export async function createRenderer(canvas) {
@@ -253,15 +229,6 @@ export async function createRenderer(canvas) {
   const presentUniformBytes = new ArrayBuffer(PRESENT_UNIFORM_SIZE);
   const presentUniformF32 = new Float32Array(presentUniformBytes);
   const presentUniformU32 = new Uint32Array(presentUniformBytes);
-
-  const envTexture = await loadEnvTexture(device);
-  const envView = envTexture.createView();
-  const envSampler = device.createSampler({
-    magFilter: 'linear',
-    minFilter: 'linear',
-    addressModeU: 'repeat',
-    addressModeV: 'clamp-to-edge',
-  });
 
   const nearestSampler = device.createSampler({
     magFilter: 'nearest',
@@ -628,10 +595,14 @@ export async function createRenderer(canvas) {
     const orbitLen = Math.max(1, (orbit.length / 4) | 0);
 
     ensureOrbitBuffer(orbit.byteLength);
-    if (uploadedOrbit !== orbit) {
+    const wroteOrbit = uploadedOrbit !== orbit;
+    if (wroteOrbit) {
       device.queue.writeBuffer(orbitBuffer, 0, orbit.buffer, orbit.byteOffset, orbit.byteLength);
       uploadedOrbit = orbit;
     }
+    // #region agent log
+    fetch('http://127.0.0.1:7643/ingest/962fd58f-bc1a-401e-97ec-ce1511438e43',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'99fefb'},body:JSON.stringify({sessionId:'99fefb',runId:'pre-fix',hypothesisId:'B',location:'webgpu.js:uploadFrame',message:'orbit upload',data:{wroteOrbit,orbitLen,orbitBytes:orbit.byteLength,hx:frame.size&&frame.size[0],hy:frame.size&&frame.size[1],imax:frame.imax,center0:frame.center&&frame.center[0],center1:frame.center&&frame.center[1]},timestamp:Date.now()})}).catch(()=>{});
+    // #endregion
 
     const bla = frame.blaBuffer instanceof Float32Array && frame.blaBuffer.byteLength > 0
       ? frame.blaBuffer
@@ -1143,8 +1114,6 @@ export async function createRenderer(canvas) {
         { binding: 0, resource: { buffer: uniformBuffer } },
         { binding: 1, resource: texView },
         { binding: 2, resource: sampler },
-        { binding: 3, resource: envView },
-        { binding: 4, resource: envSampler },
       ],
     });
     presentBindGroupCache.set(key, bg);
@@ -1361,7 +1330,6 @@ export async function createRenderer(canvas) {
     if (timestampQuerySet) timestampQuerySet.destroy();
     if (timestampResolveBuffer) timestampResolveBuffer.destroy();
     if (timestampReadBuffer) timestampReadBuffer.destroy();
-    envTexture.destroy();
     if (typeof device.destroy === 'function') device.destroy();
   }
 

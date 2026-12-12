@@ -2,6 +2,7 @@
 	import Header from './Header.svelte';
 	import Viewer from './Viewer.svelte';
 	import Footer from './Footer.svelte';
+	import Guide from './Guide.svelte';
 
 	let showLoc = 'center (-0.75, 0) scale 2';
 	let onReset = () => {};
@@ -11,10 +12,19 @@
 	let coloring = 'smooth';
 	let onBumpIters = (_dir) => {};
 	let onColoringChange = () => {};
+	let guideOpen = false;
+
+	function openGuide() {
+		guideOpen = true;
+	}
+
+	function closeGuide() {
+		guideOpen = false;
+	}
 </script>
 
 <main>
-	<Header {showLoc} {onReset} />
+	<Header {showLoc} {onReset} onOpenGuide={openGuide} />
 	<Viewer
 		bind:showLoc
 		bind:onReset
@@ -33,6 +43,7 @@
 		{onBumpIters}
 		{onColoringChange}
 	/>
+	<Guide open={guideOpen} onClose={closeGuide} />
 </main>
 
 <style>

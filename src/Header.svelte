@@ -1,6 +1,7 @@
 <script>
   export let showLoc = 'center (-0.75, 0) scale 2';
   export let onReset = () => {};
+  export let onOpenGuide = () => {};
 
   const SITE = 'https://mandelbrot.js.org/';
 
@@ -56,6 +57,16 @@
           </svg>
         </a>
       </h1>
+      <button
+        id="guide"
+        class="icon-btn has-background-link has-text-white"
+        type="button"
+        on:click={onOpenGuide}
+        title="Hitchhiker’s Guide"
+        aria-label="Open Hitchhiker’s Guide"
+      >
+        <span class="guide-label" aria-hidden="true">?</span>
+      </button>
       <div class="loc" title={showLoc}>
         <span class="loc-xy">{locXy}</span>
         {#if locScale}<span class="loc-scale">{locScale}</span>{/if}
@@ -172,6 +183,13 @@
   .icon-btn .icon {
     width: 0.72rem;
     height: 0.72rem;
+    pointer-events: none;
+  }
+
+  .guide-label {
+    font-size: 0.85rem;
+    font-weight: 700;
+    line-height: 1;
     pointer-events: none;
   }
 
