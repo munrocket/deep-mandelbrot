@@ -811,9 +811,6 @@
 
       const key = aimKey(snap);
       const sameView = cachedOrigin && cachedAimKey === key;
-      // #region agent log
-      fetch('http://127.0.0.1:7643/ingest/962fd58f-bc1a-401e-97ec-ce1511438e43',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'99fefb'},body:JSON.stringify({sessionId:'99fefb',runId:'pre-fix',hypothesisId:'A',location:'Viewer.svelte:draw:start',message:'draw start',data:{gen,hx:String(snap.hx),sameView,prevHx,pendingWinner:!!pendingWinner,pendingWinnerIter:pendingWinner&&pendingWinner.maxIter,dig,showMode,pendingHashIters,hasScreen:!!renderer.hasScreen,hasPrev:!!renderer.hasPrevScreen,transitionActive,screenReady,presentMode:resolvePresentMode()},timestamp:Date.now()})}).catch(()=>{});
-      // #endregion
 
       let autoBase = prevAuto;
       if (!sameView) {
@@ -908,9 +905,6 @@
         }
         const preparedSnap = prepareForOrigin(originInfo.origin, imax, dig, snap);
         cpuMs = sameView ? 0 : (performance.now() - tCpu0);
-        // #region agent log
-        fetch('http://127.0.0.1:7643/ingest/962fd58f-bc1a-401e-97ec-ce1511438e43',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'99fefb'},body:JSON.stringify({sessionId:'99fefb',runId:'pre-fix',hypothesisId:'B',location:'Viewer.svelte:draw:prepared',message:'orbit prepared',data:{gen,imax,originMethod:originInfo.method,cacheHit:!!preparedSnap.cacheHit,orbitLen:(preparedSnap.orbit&&preparedSnap.orbit.length/4)|0,refMs:preparedSnap.refMs|0,blaMs:preparedSnap.blaMs|0,offsetX:preparedSnap.view&&preparedSnap.view.offsetX,offsetY:preparedSnap.view&&preparedSnap.view.offsetY,hx:preparedSnap.view&&preparedSnap.view.hx,hasBla:!!(preparedSnap.blaBuffer&&preparedSnap.blaBuffer.byteLength),cpuMs:cpuMs|0},timestamp:Date.now()})}).catch(()=>{});
-        // #endregion
         // Scout/CPU done — show cpu only until the last progressive lands.
         showTiming = formatTiming(cpuMs, null);
         presentOnce();
@@ -920,9 +914,6 @@
         // Cancelled by a newer gesture/draw — do not reschedule (that raced pan and
         // inflated iters / broke the second pan).
         if (gpuMs < 0 || dead || gen !== drawGen) {
-          // #region agent log
-          fetch('http://127.0.0.1:7643/ingest/962fd58f-bc1a-401e-97ec-ce1511438e43',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'99fefb'},body:JSON.stringify({sessionId:'99fefb',runId:'pre-fix',hypothesisId:'D',location:'Viewer.svelte:draw:cancelled',message:'draw cancelled after gpu',data:{gen,drawGen,dead,gpuMs},timestamp:Date.now()})}).catch(()=>{});
-          // #endregion
           return;
         }
 
@@ -974,15 +965,9 @@
         }
         // Final: cpu (scout→orbit) + progressive GPU passes.
         showTiming = formatTiming(cpuMs, gpuMs);
-        // #region agent log
-        fetch('http://127.0.0.1:7643/ingest/962fd58f-bc1a-401e-97ec-ce1511438e43',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'99fefb'},body:JSON.stringify({sessionId:'99fefb',runId:'pre-fix',hypothesisId:'A',location:'Viewer.svelte:draw:done',message:'draw completed',data:{gen,imax,cpuMs:cpuMs|0,gpuMs:gpuMs|0,screenReady,hasScreen:!!renderer.hasScreen,presentMode:resolvePresentMode(),hx:String(snap.hx)},timestamp:Date.now()})}).catch(()=>{});
-        // #endregion
         persistUrl({ replace: true });
       } catch (err) {
         const msg = String(err && err.message ? err.message : err);
-        // #region agent log
-        fetch('http://127.0.0.1:7643/ingest/962fd58f-bc1a-401e-97ec-ce1511438e43',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'99fefb'},body:JSON.stringify({sessionId:'99fefb',runId:'pre-fix',hypothesisId:'D',location:'Viewer.svelte:draw:error',message:'draw error',data:{gen,msg},timestamp:Date.now()})}).catch(()=>{});
-        // #endregion
         if (/is lost|DeviceLost|device lost/i.test(msg) || (renderer && renderer.lost)) {
           markDeviceLost(renderer && renderer.lostReason ? renderer.lostReason : msg);
           return;
@@ -2015,9 +2000,6 @@
 
     function onHashChange() {
       if (writingUrl || dead) {
-        // #region agent log
-        fetch('http://127.0.0.1:7643/ingest/962fd58f-bc1a-401e-97ec-ce1511438e43',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'99fefb'},body:JSON.stringify({sessionId:'99fefb',runId:'pre-fix',hypothesisId:'D',location:'Viewer.svelte:onHashChange',message:'hashchange blocked',data:{writingUrl,dead,hash:String(location.hash||'').slice(0,120)},timestamp:Date.now()})}).catch(()=>{});
-        // #endregion
         return;
       }
       const next = parseAim(location.hash);
@@ -2046,9 +2028,6 @@
         }
         return;
       }
-      // #region agent log
-      fetch('http://127.0.0.1:7643/ingest/962fd58f-bc1a-401e-97ec-ce1511438e43',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'99fefb'},body:JSON.stringify({sessionId:'99fefb',runId:'pre-fix',hypothesisId:'C',location:'Viewer.svelte:onHashChange',message:'hashchange apply deep aim',data:{hx:String(next.hx),iters:next.iters,mode:next.mode,pendingWinner:!!pendingWinner,prevHx,preparedCacheKey:preparedCache.key,hasScreen:!!(renderer&&renderer.hasScreen),hasPrev:!!(renderer&&renderer.hasPrevScreen),screenReady,drawGen},timestamp:Date.now()})}).catch(()=>{});
-      // #endregion
       drawGen += 1;
       needsDraw = false;
       lastDrawnKey = '';

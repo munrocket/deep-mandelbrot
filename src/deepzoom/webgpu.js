@@ -600,9 +600,6 @@ export async function createRenderer(canvas) {
       device.queue.writeBuffer(orbitBuffer, 0, orbit.buffer, orbit.byteOffset, orbit.byteLength);
       uploadedOrbit = orbit;
     }
-    // #region agent log
-    fetch('http://127.0.0.1:7643/ingest/962fd58f-bc1a-401e-97ec-ce1511438e43',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'99fefb'},body:JSON.stringify({sessionId:'99fefb',runId:'pre-fix',hypothesisId:'B',location:'webgpu.js:uploadFrame',message:'orbit upload',data:{wroteOrbit,orbitLen,orbitBytes:orbit.byteLength,hx:frame.size&&frame.size[0],hy:frame.size&&frame.size[1],imax:frame.imax,center0:frame.center&&frame.center[0],center1:frame.center&&frame.center[1]},timestamp:Date.now()})}).catch(()=>{});
-    // #endregion
 
     const bla = frame.blaBuffer instanceof Float32Array && frame.blaBuffer.byteLength > 0
       ? frame.blaBuffer
