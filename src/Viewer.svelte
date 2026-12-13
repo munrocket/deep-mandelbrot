@@ -276,10 +276,10 @@
 
     const WHEEL_DEBOUNCE_MS = 120;
     /** Left/right click (and mobile tap / − button) zoom step. */
-    const CLICK_ZOOM_IN = 1 / 9;
-    const CLICK_ZOOM_OUT = 9;
+    const CLICK_ZOOM_IN = 1 / 5;
+    const CLICK_ZOOM_OUT = 5;
     /** Pinch zoom gain: PC trackpad + mobile two-finger (rotation stays 1:1). */
-    const PINCH_ZOOM_GAIN = 3;
+    const PINCH_ZOOM_GAIN = 1;
 
     function aimKey(a) {
       return `${a.x}|${a.y}|${a.hx}|${a.phi || 0}`;
