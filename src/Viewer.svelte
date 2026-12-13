@@ -1497,8 +1497,6 @@
       const drawAimPath = () => {
         ctx.beginPath();
         ctx.rect(-px, -py, 2 * px, 2 * py);
-        ctx.moveTo(0, 0);
-        ctx.lineTo(px, 0);
       };
       drawAimPath();
       ctx.strokeStyle = '#ffffff';
@@ -1508,11 +1506,11 @@
       ctx.strokeStyle = '#000000';
       ctx.lineWidth = 1;
       ctx.stroke();
-      // Corner ticks: white border then black.
-      const corners = [
-        [-px, -py], [-px, py], [px, py], [px, -py],
+      // Center + corner ticks: white border then black.
+      const ticks = [
+        [0, 0], [-px, -py], [-px, py], [px, py], [px, -py],
       ];
-      for (const [cx, cy] of corners) {
+      for (const [cx, cy] of ticks) {
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(cx - 2, cy - 2, 4, 4);
         ctx.fillStyle = '#000000';
