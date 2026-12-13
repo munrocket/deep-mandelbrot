@@ -144,6 +144,12 @@
     /** @type {{x:any,y:any}[]} probe sites from last origin search */
     let searchProbes = [];
     let drawGen = 0;
+    /** True while a single draw() worker is running (incl. draining after cancel). */
+    let drawInFlight = false;
+    /** Latest-wins: another draw needed after the current worker exits. */
+    let needsDraw = false;
+    /** aimKey of the last fully completed progressive frame (empty until first finish). */
+    let lastDrawnKey = '';
     /** Previous committed |hx| for zoom-in detection (NaN until first draw). */
     let prevHx = NaN;
     /** Scale ratio below this ⇒ zoom-in: seed scout from view center (match reload). */
@@ -402,6 +408,34 @@
       commitScreenToPrev();
     }
 
+    /**
+     * Ease only from a finished 1×1 while idle; if busy / no screen, snap + hold prev.
+     * @param nextAim
+     * @param {{ ease?: boolean }} [opts]
+     */
+    function presentAfterAimChange(nextAim, opts = {}) {
+      const wantEase = opts.ease !== false
+        && !drawInFlight
+        && !!(renderer && renderer.hasScreen && screenAim);
+      if (wantEase) {
+        beginAimTransition(nextAim);
+        return;
+      }
+      preferProgressive = true;
+      transitionActive = false;
+      transitionFrom = null;
+      transitionTo = null;
+      if (renderer && renderer.hasScreen && screenAim) {
+        commitScreenToPrev();
+      }
+      if (renderer && renderer.hasPrevScreen) {
+        renderer.beginProgressive();
+        screenReady = false;
+        screenAim = null;
+      }
+      displayAim = floatAim(nextAim);
+    }
+
     function updateDisplayAim(now = performance.now()) {
       if (!transitionActive || !transitionFrom || !transitionTo) {
         displayAim = floatAim(aim);
@@ -427,10 +461,19 @@
       });
     }
 
-    // Kick progressive render immediately on committed aim changes.
+    /**
+     * Single-worker pump: mark latest-wins work; cancel in-flight progressive;
+     * start draw only when idle (finally restarts if needsDraw).
+     */
     scheduleDraw = () => {
-      if (!renderer) return;
+      if (!renderer || dead) return;
       clearTimeout(redrawTimer);
+      needsDraw = true;
+      if (drawInFlight) {
+        drawGen += 1;
+        return;
+      }
+      needsDraw = false;
       runDraw();
     };
 
@@ -745,6 +788,8 @@
     async function draw() {
       if (!renderer || dead) return;
       const gen = ++drawGen;
+      drawInFlight = true;
+      try {
       syncControlSize();
       if (exportLognu) {
         renderer.setForceSize({ width: EXPORT_W, height: EXPORT_H });
@@ -893,12 +938,14 @@
         }
 
         cachedOrigin = { x: bd(preparedSnap.origin.x), y: bd(preparedSnap.origin.y) };
+        lastDrawnKey = key;
         const liveKey = aimKey(aim);
         if (liveKey === key) {
           cachedAimKey = key;
         } else {
+          // Aim moved while we drew — pump finally will start one follow-up.
           cachedAimKey = null;
-          if (!interactiveWarp) scheduleDraw();
+          needsDraw = true;
         }
         const hxCommitted = Math.abs(toNumber(bd(snap.hx)));
         if (Number.isFinite(hxCommitted) && hxCommitted > 0) prevHx = hxCommitted;
@@ -942,6 +989,18 @@
         }
         console.error(err);
       }
+      } finally {
+        drawInFlight = false;
+        if (
+          !dead
+          && renderer
+          && !interactiveWarp
+          && (needsDraw || (lastDrawnKey && aimKey(aim) !== lastDrawnKey))
+        ) {
+          needsDraw = false;
+          runDraw();
+        }
+      }
     }
 
     function presentLoop(now) {
@@ -982,7 +1041,7 @@
         hy: nextAim.hy,
         phi: nextAim.phi || 0,
       };
-      beginAimTransition(aim);
+      presentAfterAimChange(aim, { ease: !drawInFlight });
       commitAimChrome(hist);
       scheduleDraw();
     }
@@ -1005,7 +1064,7 @@
     function zoomAbout(pos, factor, hist = { push: true }) {
       if (!pos) return;
       applyZoomToward(pos, factor);
-      beginAimTransition(aim);
+      presentAfterAimChange(aim, { ease: !drawInFlight });
       commitAimChrome(hist);
       scheduleDraw();
     }
@@ -1034,10 +1093,10 @@
         const newHx = Math.abs(toNumber(proposed.hx)) || oldHx;
         if (newHx >= oldHx) {
           // Left-drag zoom out / rotate: keep the press point fixed on screen.
-          zoomAbout(press, newHx / oldHx);
+          applyZoomToward(press, newHx / oldHx);
           aim.phi = proposed.phi || 0;
           anchorPointAtPixel(press, press.px, press.py);
-          beginAimTransition(aim);
+          presentAfterAimChange(aim, { ease: !drawInFlight });
           commitAimChrome({ push: true });
           scheduleDraw();
         } else {
@@ -1123,7 +1182,8 @@
       clearTimeout(redrawTimer);
       wheelTimer = null;
       redrawTimer = null;
-      runDraw();
+      // Share the single-worker pump (do not stack on an in-flight click-draw).
+      scheduleDraw();
     }
 
     function resolvePresentMode() {
@@ -1926,6 +1986,9 @@
       clearTimeout(redrawTimer);
       wheelTimer = null;
       redrawTimer = null;
+      drawGen += 1;
+      needsDraw = false;
+      lastDrawnKey = '';
 
       aim = goHomeAim();
       coloring = 'smooth';
@@ -1961,6 +2024,9 @@
       if (!next) {
         // Empty / invalid hash → home defaults
         if (isHomeHash()) {
+          drawGen += 1;
+          needsDraw = false;
+          lastDrawnKey = '';
           aim = goHomeAim();
           coloring = 'smooth';
           modePinned = false;
@@ -1983,6 +2049,9 @@
       // #region agent log
       fetch('http://127.0.0.1:7643/ingest/962fd58f-bc1a-401e-97ec-ce1511438e43',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'99fefb'},body:JSON.stringify({sessionId:'99fefb',runId:'pre-fix',hypothesisId:'C',location:'Viewer.svelte:onHashChange',message:'hashchange apply deep aim',data:{hx:String(next.hx),iters:next.iters,mode:next.mode,pendingWinner:!!pendingWinner,prevHx,preparedCacheKey:preparedCache.key,hasScreen:!!(renderer&&renderer.hasScreen),hasPrev:!!(renderer&&renderer.hasPrevScreen),screenReady,drawGen},timestamp:Date.now()})}).catch(()=>{});
       // #endregion
+      drawGen += 1;
+      needsDraw = false;
+      lastDrawnKey = '';
       aim = next;
       coloring = next.coloring || 'smooth';
       if (next.iters != null) {
