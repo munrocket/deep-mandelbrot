@@ -1,7 +1,7 @@
 /**
  * G-buffer `lognu` stretch + 8-bit grayscale PNG encode/decode (Node).
  *
- * Shader stores lognu = log(nu+1)*5 for exterior (mask=1), and lognu=0,mask=0 for interior.
+ * Shader stores lognu in .r and exit in .g (exterior exit≥0.5; interior exit=0).
  * Stretch observed exterior [lognuMin, lognuMax] → [1, 255]; interior stays 0.
  */
 import zlib from 'zlib';
@@ -20,7 +20,7 @@ export function stretchGray(lognu, lognuMin, lognuMax) {
 }
 
 /**
- * @param {Float32Array|ArrayLike<number>} rgba  packed (lognu,Nx,Ny,mask) per pixel
+ * @param {Float32Array|ArrayLike<number>} rgba  packed (lognu,exit,…) per pixel; exit in channel 1
  * @returns {{ gray: Uint8Array, lognuMin: number, lognuMax: number, exterior: number }}
  */
 export function gbufferLognuToGray8(rgba, width, height) {
@@ -32,7 +32,7 @@ export function gbufferLognuToGray8(rgba, width, height) {
 
   for (let i = 0; i < n; i++) {
     const o = i * 4;
-    if (!(rgba[o + 3] > 0.5)) continue;
+    if (!(rgba[o + 1] > 0.5)) continue;
     const lognu = rgba[o];
     if (!(lognu === lognu)) continue; // NaN
     exterior++;
@@ -47,7 +47,7 @@ export function gbufferLognuToGray8(rgba, width, height) {
   const span = lognuMax - lognuMin;
   for (let i = 0; i < n; i++) {
     const o = i * 4;
-    if (!(rgba[o + 3] > 0.5)) {
+    if (!(rgba[o + 1] > 0.5)) {
       out[i] = 0;
       continue;
     }

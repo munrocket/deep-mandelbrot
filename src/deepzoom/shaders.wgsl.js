@@ -1,4 +1,10 @@
 import { ARITH_F32E } from './f32e.wgsl.js';
+import {
+  resolveColoring,
+  formatStoreHelpers,
+  presentFor,
+  DEFAULT_COLORING,
+} from './color.wgsl.js';
 
 /**
  * WGSL: Mandelbrot deep zoom via perturbation theory + BLA skips.
@@ -11,24 +17,48 @@ import { ARITH_F32E } from './f32e.wgsl.js';
  *   COMPUTE_SHADER      — f32 scales (σ ≥ ~1e-18)
  *   COMPUTE_SHADER_EXT  — f32e mantissa+exp (deeper; needed once s² underflows)
  *
- * Compute writes rgba16float pass textures: (lognu, N.x, N.y, mask).
+ * Coloring is assembled from color.wgsl.js (only the active mode is compiled).
+ * G-buffer: rgba16float (data0, exit, data1?, data2?); exit is always .g.
+ *
  * Progressive 16→4→1: one full-grid dispatch per stride; every 4th texel
  * copies from the coarser pass (1/16 reuse), others recalculate.
  * With skip_interior, a 3×3 eroded coarse mask fills safe interiors without PT.
  * With reuse_escaped, exteriors copy from last_frame (iters-only refine).
  * Present: one or two content quads; VS forward-maps baked → display aim.
- *
  */
 
 /**
  * Below this σ, use f32e (mantissa+exp) for scales / BLA radius.
- * f32 s² underflows near ~1e-19, which makes every BLA skip look valid.
+ * f32 s² underflows near ~1e-19, which makes every BLA skip look valid
+ * (vacuous BLA accepts / black-diamond PT).
+ * Gate at 5e-18 (not 1e-18): views with |hx|≳1e-18 still use max(hx,hy) as σ
+ * and need headroom before s² approaches the f32 normal floor (~1e-38).
  */
-export const EXTENDED_SCALE_THRESHOLD = 1e-18;
+export const EXTENDED_SCALE_THRESHOLD = 5e-18;
 
 /** Must match `@workgroup_size` in COMPUTE_SHADER / COMPUTE_SHADER_EXT. */
 export const WORKGROUP_X = 8;
 export const WORKGROUP_Y = 8;
+
+/**
+ * When shader-f16 is available: enable it and round gbuffer payloads through
+ * f16 (matches rgba16float storage). textureStore still takes vec4f on current
+ * Tint — vec4h store overloads are not accepted for rgba16float yet.
+ */
+const COMPUTE_F16_PRELUDE = /* wgsl */ `enable f16;
+
+fn gstore(v: vec4f) -> vec4f {
+  return vec4f(vec4h(v));
+}
+
+`;
+
+const COMPUTE_F32_PRELUDE = /* wgsl */ `
+fn gstore(v: vec4f) -> vec4f {
+  return v;
+}
+
+`;
 
 const COMPUTE_HEAD = /* wgsl */ `
 struct ComputeUniforms {
@@ -234,19 +264,19 @@ fn cs_main(
   // 4× finer than prev: pass texel (4i,4j) == prev (i,j) → 1/16 copy.
   if (u.reuse_prev != 0u && (gid.x & 3u) == 0u && (gy & 3u) == 0u) {
     let prev = textureLoad(prev_tex, vec2i(i32(gid.x >> 2u), i32(gy >> 2u)), 0);
-    textureStore(gbuffer, coord, prev);
+    __TEX_STORE_COPY__
     did_reuse = true;
   }
 
-  // Iters-only refine: exterior (a≥0.5) is invariant when only imax grows.
+  // Iters-only refine: exterior (g≥0.5 exit) is invariant when only imax grows.
   if (!did_reuse && u.reuse_escaped != 0u) {
     let lx = i32(gid.x * stride);
     let ly = i32(gy * stride);
     let lf_dims = vec2i(textureDimensions(last_frame, 0));
     if (lx >= 0 && ly >= 0 && lx < lf_dims.x && ly < lf_dims.y) {
       let prev = textureLoad(last_frame, vec2i(lx, ly), 0);
-      if (prev.a >= 0.5) {
-        textureStore(gbuffer, coord, prev);
+      if (prev.g >= 0.5) {
+        __TEX_STORE_COPY__
         did_reuse = true;
       }
     }
@@ -257,10 +287,10 @@ fn cs_main(
   let sy = f32(gy * stride) + 0.5;
   // Padding past the canvas: leave empty so present never samples junk.
   if (sx > f32(cw) || sy > f32(ch)) {
-    textureStore(gbuffer, coord, vec4f(0.0, 0.0, 0.0, 0.0));
+    __TEX_STORE_EMPTY__
   } else {
   // Solid-guess: if 3×3 coarse neighborhood is interior, skip PT/BLA.
-  // OOB / past-canvas neighbors count as not-interior (padding is also a=0).
+  // OOB / past-canvas neighbors count as not-interior (padding exit=0).
   var did_skip = false;
   if (u.reuse_prev != 0u && u.skip_interior != 0u) {
     let px = i32(gid.x >> 2u);
@@ -281,13 +311,13 @@ fn cs_main(
             all_in = false;
           } else {
             let t = textureLoad(prev_tex, vec2i(nx, ny), 0);
-            all_in = all_in && (t.a < 0.5);
+            all_in = all_in && (t.g < 0.5);
           }
         }
       }
     }
     if (all_in) {
-      textureStore(gbuffer, coord, vec4f(0.0, 0.0, 0.0, 0.0));
+      __TEX_STORE_EMPTY__
       did_skip = true;
       did_reuse = true;
     }
@@ -315,6 +345,7 @@ fn cs_main(
   var z_esc = vec2f(0.0, 0.0);
   // Bailout as R² — compare |W|² without sqrt.
   let esc2 = max(u.square_radius, 16.0);
+  __COLOR_STATE__
 
   loop {
     if (n >= f32(steps) || ops >= steps) {
@@ -331,7 +362,7 @@ fn cs_main(
     let big_w = select(w2f > 1e12, w2f > 1.0, soft_pre); // |w|>1e6 normally; |w|>1 when soft
     // Non-soft renorm: grow=1e6 → inv=1e-6 (mul). Soft still needs sqrt + div.
     let grow = select(1e6, max(sqrt(w2f), 1.0), soft_pre && big_w);
-    let inv = select(1.0, select(1e-6, 1.0 / grow, soft_pre), big_w);
+    let inv = select(1.0, 1.0 / grow, big_w);
     uu = uu * inv;
     vv = vv * inv;
     s = mul(s, from_f32(select(1.0, grow, big_w)));
@@ -448,6 +479,7 @@ fn cs_main(
             n += f32(b.l);
             m += b.l;
             bla_steps = bla_steps + 1u;
+            __COLOR_ON_BLA__
             continue;
           }
         }
@@ -506,6 +538,7 @@ fn cs_main(
         uu = wu_f;
         vv = wv_f;
       }
+      __COLOR_ON_STEP__
       n += 1.0;
       // orbit[0] = Z_1 = C — resume there after rebase.
       m = select(m + 1u, 0u, resume_at_z1);
@@ -533,6 +566,7 @@ fn cs_main(
     uu = nuu;
     vv = nvv;
 
+    __COLOR_ON_STEP__
     n += 1.0;
     m += 1u;
   }
@@ -543,15 +577,8 @@ fn cs_main(
   zz = select(u.square_radius * 4.0, zz, zz == zz);
   let nu = n - log2(log2(max(zz, 1.0001))) + 4.0;
   let lognu = log(nu + 1.0) * 5.0;
-  // Deferred normal: radial exterior direction at escape (skips per-step D).
-  let Nm = length(z_esc);
-  let N = select(vec2f(0.0), z_esc / Nm, Nm > 1e-20);
-  let interior = n >= f32(steps) - 0.5 && zz <= u.square_radius;
-  textureStore(gbuffer, coord, select(
-    vec4f(lognu, N.x, N.y, 1.0),
-    vec4f(0.0, 0.0, 0.0, 0.0),
-    interior,
-  ));
+  // Mode-specific gbuffer write (was: deferred normal from z_esc).
+  __COLOR_WRITE__
   } // !did_skip
   } // in canvas
   } // !did_reuse
@@ -587,20 +614,43 @@ fn cs_main(
 }
 `;
 
-function buildComputeShader(arith) {
-  const scalar = arith === ARITH_F32E ? 'f32e' : 'f32';
-  const bla = BLA_FUNCS.replaceAll('SCALAR', scalar);
-  return COMPUTE_HEAD + arith + bla + COMPUTE_BODY.replaceAll('SCALAR', scalar);
+function coloringHooks(color, useF16) {
+  if (useF16 && color.f16) {
+    return { ...color, ...color.f16 };
+  }
+  return color;
 }
 
-export const COMPUTE_SHADER = buildComputeShader(ARITH_F32);
-export const COMPUTE_SHADER_EXT = buildComputeShader(ARITH_F32E);
+function assembleComputeBody(color, useF16 = false) {
+  const hooks = coloringHooks(color, useF16);
+  const stores = formatStoreHelpers(hooks.format);
+  return COMPUTE_BODY
+    .replaceAll('__COLOR_STATE__', hooks.stateInit || '')
+    .replaceAll('__COLOR_ON_BLA__', hooks.onBla || '')
+    .replaceAll('__COLOR_ON_STEP__', hooks.onStep || '')
+    .replaceAll('__COLOR_WRITE__', hooks.writeResult || '')
+    .replaceAll('__TEX_STORE_EMPTY__', stores.storeEmpty)
+    .replaceAll('__TEX_STORE_COPY__', stores.storeCopy);
+}
+
+function buildComputeShader(arith, color, useF16 = false) {
+  const scalar = arith === ARITH_F32E ? 'f32e' : 'f32';
+  const bla = BLA_FUNCS.replaceAll('SCALAR', scalar);
+  const body = assembleComputeBody(color, useF16).replaceAll('SCALAR', scalar);
+  const prelude = useF16 ? COMPUTE_F16_PRELUDE : COMPUTE_F32_PRELUDE;
+  return prelude + COMPUTE_HEAD + arith + bla + body;
+}
+
+/** Present gets `enable f16` when the device supports it (display-only vec3h). */
+const PRESENT_F16_PRELUDE = /* wgsl */ `enable f16;
+
+`;
 
 /** One content quad per texture; VS forward-maps baked → display aim. */
-export const PRESENT_SHADER = /* wgsl */ `
+const PRESENT_SHELL = /* wgsl */ `
 struct PresentUniforms {
   time: f32,
-  color_mode: u32,
+  _pad_mode: u32,             // was color_mode; coloring is compiled in
   discard_empty: u32,
   _pad0: u32,
   content_scale: vec2f,       // canvas / padded-tex
@@ -620,54 +670,7 @@ struct VSOut {
 @group(0) @binding(1) var tex: texture_2d<f32>;
 @group(0) @binding(2) var tex_samp: sampler;
 
-fn sample_env(dir: vec3f) -> vec3f {
-  let d = normalize(dir);
-  let t = clamp(0.5 + 0.5 * d.y, 0.0, 1.0);
-  return mix(vec3f(0.12, 0.14, 0.18), vec3f(0.85, 0.9, 1.0), t);
-}
-
-fn pcg1f(n: u32) -> u32 {
-  var h = n * 747796405u + 2891336453u;
-  h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-  return (h >> 22u) ^ h;
-}
-
-fn rand11(f: f32) -> f32 {
-  return f32(pcg1f(bitcast<u32>(f))) / f32(0xffffffffu);
-}
-
-fn rainbow(t: f32) -> vec3f {
-  return vec3f(0.55, 0.4, 0.3)
-    + vec3f(0.60, 0.61, 0.45)
-    * cos(6.28318 * (vec3f(0.8, 0.75, 0.8) * t + vec3f(0.285, 0.54, 0.88)));
-}
-
-fn lolipop(x: f32) -> vec3f {
-  let bands = 2.0;
-  let bu = fract(x * bands);
-  let bv = floor(x * bands) / bands;
-  let col = rainbow(rand11(bv) + 0.2 * bu);
-  return mix(vec3f(1.0), col, 1. - smoothstep(.0, .03, bu) + smoothstep(.07, .1, bu));
-}
-
-fn colorize(g: vec4f) -> vec4f {
-  let live = g.a >= 0.5;
-  let lognu = g.r + u.time;
-  var rgb = 0.5 + 0.5 * cos(3.0 + lognu + vec3f(0.0, 0.6, 1.0));
-  // Skip env PBR for interior / palette mode.
-  if (live && u.color_mode != 0u) {
-    let albedo = lolipop(lognu);
-    let N = normalize(vec3f(g.g, g.b, 1.0));
-    let V = normalize(vec3f(0.0, 0.1, 1.0));
-    let NdotV = max(dot(N, V), 1e-4);
-    let R = reflect(-V, N);
-    let F0 = vec3f(0.04);
-    let roughness = 0.2;
-    let F = F0 + (max(vec3f(1.0 - roughness), F0) - F0) * pow(1.0 - NdotV, 5.0);
-    rgb = (vec3f(1.0) - F) * albedo * sample_env(N) + F * sample_env(R);
-  }
-  return vec4f(select(vec3f(0.0), rgb, live), 1.0);
-}
+__COLORIZE__
 
 /** Baked content clip a → display clip (CPU affine; identity when baked == display). */
 fn forward_clip(a: vec2f) -> vec2f {
@@ -701,9 +704,36 @@ fn fs_present(in: VSOut) -> @location(0) vec4f {
   let half = 0.5 / dims;
   let uv = clamp(in.tex_uv, half, max(half, u.content_scale - half));
   let g = textureSampleLevel(tex, tex_samp, uv, 0.0);
-  if (u.discard_empty != 0u && g.a < 0.5) {
+  if (u.discard_empty != 0u && g.g < 0.5) {
     discard;
   }
   return colorize(g);
 }
 `;
+
+/**
+ * Build compute (f32 + f32e) and present WGSL for one coloring mode.
+ * @param {string} [coloringId]
+ * @param {{ f16?: boolean }} [opts]
+ *   f16 → compute: `enable f16` + gstore via vec4h; present: `enable f16` + vec3h palette
+ */
+export function buildShaders(coloringId = DEFAULT_COLORING, opts = {}) {
+  const color = resolveColoring(coloringId);
+  const useF16 = !!opts.f16;
+  const presentBody = PRESENT_SHELL.replace('__COLORIZE__', presentFor(color, useF16));
+  return {
+    id: color.id,
+    format: color.format,
+    n: color.n,
+    bytesPerPixel: 8,
+    f16: useF16,
+    compute: buildComputeShader(ARITH_F32, color, useF16),
+    computeExt: buildComputeShader(ARITH_F32E, color, useF16),
+    present: useF16 ? PRESENT_F16_PRELUDE + presentBody : presentBody,
+  };
+}
+
+const _default = buildShaders(DEFAULT_COLORING);
+export const COMPUTE_SHADER = _default.compute;
+export const COMPUTE_SHADER_EXT = _default.computeExt;
+export const PRESENT_SHADER = _default.present;

@@ -1,14 +1,14 @@
 /**
  * Persist view aim + coloring + iters + mode in the URL hash:
- *   #x=…&y=…&scale=…&phi=…&c=lolipop&iters=…&mode=bla
+ *   #x=…&y=…&scale=…&phi=…&c=stripe&iters=…&mode=bla
  * scale is half-width. Aspect (hy) is fixed on draw.
  * Default view (-0.75, 0, min(hx,hy)=2, smooth, PT) → empty hash.
  * Half-extents use min: hx = 2·max(1,aspect) so the set fits any aspect.
  * Interactive auto-BLA is scale-based (|hx| ≤ 1e-20); hash mode= pins the choice.
  */
 import { bd, BD0, add, rounding, digitsForScale, toNumber } from './bd.js';
+import { DEFAULT_COLORING, resolveColoring } from './color.wgsl.js';
 
-const DEFAULT_COLORING = 'smooth';
 const DEFAULT_MODE = 'PT';
 const DEFAULT_X = '-0.75';
 const DEFAULT_Y = '0';
@@ -25,7 +25,7 @@ export function defaultHomeHx(aspect = 1) {
 }
 
 function normalizeColoring(v) {
-  return v === 'lolipop' ? 'lolipop' : DEFAULT_COLORING;
+  return resolveColoring(v).id;
 }
 
 function normalizeMode(v) {

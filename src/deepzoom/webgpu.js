@@ -6,6 +6,9 @@
  *   screen — full-res progressive destination
  *   coarse_4x4 / coarse_16x16 (scout also writes coarse_16)
  *
+ * G-buffer: (data0, exit, …) with exit in .g. setColoring() rebuilds WGSL
+ * (only the active mode from color.wgsl.js) and recreates the texture pool.
+ *
  * Progressive 16→4→1: one full-grid dispatch each; reusePrev copies every
  * 4th texel from the coarser pass (1/16), others recalculate.
  * skipInterior: 3×3 eroded coarse mask fills safe interiors without PT.
@@ -15,13 +18,12 @@
  * Zoom-out: new under, prev over (old view shrinks as inset).
  */
 import {
-  COMPUTE_SHADER,
-  COMPUTE_SHADER_EXT,
+  buildShaders,
   EXTENDED_SCALE_THRESHOLD,
-  PRESENT_SHADER,
   WORKGROUP_X,
   WORKGROUP_Y,
 } from './shaders.wgsl.js';
+import { DEFAULT_COLORING, resolveColoring } from './color.wgsl.js';
 import { bd, sub, toNumber, digitsForScale, rounding } from './bd.js';
 
 // rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+scale/exp/track/stride(16)
@@ -79,7 +81,14 @@ export async function createRenderer(canvas) {
 
   // Timestamp-query feature is available on the adapter but not requested by default:
   // enabling it can change backend scheduling; turn on later via a dedicated profiler path.
-  const device = await adapter.requestDevice();
+  const requiredFeatures = [];
+  if (adapter.features.has('shader-f16')) {
+    requiredFeatures.push('shader-f16');
+  }
+  const device = await adapter.requestDevice(
+    requiredFeatures.length ? { requiredFeatures } : undefined,
+  );
+  const hasF16 = device.features.has('shader-f16');
   const hasTimestamps = false;
   let gpuTimestampsEnabled = false;
   let lost = false;
@@ -158,52 +167,72 @@ export async function createRenderer(canvas) {
   }
 
   const format = navigator.gpu.getPreferredCanvasFormat();
-
-  device.pushErrorScope('validation');
-  const computeModule = device.createShaderModule({ code: COMPUTE_SHADER });
-  const computeModuleExt = device.createShaderModule({ code: COMPUTE_SHADER_EXT });
-  const presentModule = device.createShaderModule({ code: PRESENT_SHADER });
-
-  const computePipeline = await device.createComputePipelineAsync({
-    layout: 'auto',
-    compute: { module: computeModule, entryPoint: 'cs_main' },
-  });
-  const computePipelineExt = await device.createComputePipelineAsync({
-    layout: 'auto',
-    compute: { module: computeModuleExt, entryPoint: 'cs_main' },
-  });
-
-  const presentPipeline = await device.createRenderPipelineAsync({
-    layout: 'auto',
-    vertex: { module: presentModule, entryPoint: 'vs_quad' },
-    fragment: {
-      module: presentModule,
-      entryPoint: 'fs_present',
-      targets: [{ format }],
-    },
-    primitive: { topology: 'triangle-list' },
-  });
-
-  const pipelineErr = await device.popErrorScope();
-  const infos = await Promise.all([
-    computeModule.getCompilationInfo(),
-    computeModuleExt.getCompilationInfo(),
-    presentModule.getCompilationInfo(),
-  ]);
-  const shaderMsgs = infos
-    .flatMap((info) => info.messages)
-    .filter((m) => m.type !== 'info')
-    .map((m) => `${m.type}: ${m.message} @${m.lineNum}:${m.linePos}`)
-    .join('\n');
-  if (pipelineErr) {
-    throw new Error(
-      `Invalid ShaderModule / pipeline: ${pipelineErr.message}`
-      + (shaderMsgs ? `\n${shaderMsgs}` : ''),
-    );
+  let colorSpace = 'display-p3';
+  try {
+    context.configure({ device, format, colorSpace, alphaMode: 'opaque' });
+  } catch {
+    colorSpace = 'srgb';
   }
-  if (shaderMsgs) {
-    console.warn('WGSL compilation messages:\n' + shaderMsgs);
+
+  let coloringId = DEFAULT_COLORING;
+  let built = buildShaders(coloringId, { f16: hasF16 });
+
+  let computeModule;
+  let computeModuleExt;
+  let presentModule;
+  let computePipeline;
+  let computePipelineExt;
+  let presentPipeline;
+
+  async function rebuildPipelines(nextBuilt) {
+    device.pushErrorScope('validation');
+    computeModule = device.createShaderModule({ code: nextBuilt.compute });
+    computeModuleExt = device.createShaderModule({ code: nextBuilt.computeExt });
+    presentModule = device.createShaderModule({ code: nextBuilt.present });
+
+    computePipeline = await device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module: computeModule, entryPoint: 'cs_main' },
+    });
+    computePipelineExt = await device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module: computeModuleExt, entryPoint: 'cs_main' },
+    });
+
+    presentPipeline = await device.createRenderPipelineAsync({
+      layout: 'auto',
+      vertex: { module: presentModule, entryPoint: 'vs_quad' },
+      fragment: {
+        module: presentModule,
+        entryPoint: 'fs_present',
+        targets: [{ format }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
+
+    const pipelineErr = await device.popErrorScope();
+    const infos = await Promise.all([
+      computeModule.getCompilationInfo(),
+      computeModuleExt.getCompilationInfo(),
+      presentModule.getCompilationInfo(),
+    ]);
+    const shaderMsgs = infos
+      .flatMap((info) => info.messages)
+      .filter((m) => m.type !== 'info')
+      .map((m) => `${m.type}: ${m.message} @${m.lineNum}:${m.linePos}`)
+      .join('\n');
+    if (pipelineErr) {
+      throw new Error(
+        `Invalid ShaderModule / pipeline: ${pipelineErr.message}`
+        + (shaderMsgs ? `\n${shaderMsgs}` : ''),
+      );
+    }
+    if (shaderMsgs) {
+      console.warn('WGSL compilation messages:\n' + shaderMsgs);
+    }
   }
+
+  await rebuildPipelines(built);
 
   // Two compute UBO slots so batched 4+1 can share one submit with distinct uniforms.
   const computeUniformBuffers = Array.from({ length: COMPUTE_UNIFORM_SLOTS }, () =>
@@ -304,6 +333,33 @@ export async function createRenderer(canvas) {
   function clearBindGroupCaches() {
     computeBindGroupCache.clear();
     presentBindGroupCache.clear();
+  }
+
+  /**
+   * Switch coloring: recompile WGSL (only that mode), recreate gbuffer pool.
+   * @param {string} id
+   * @returns {Promise<{ id: string, format: string, changed: boolean }>}
+   */
+  async function setColoring(id) {
+    if (lost) throw new Error(lostReason || 'GPU device lost');
+    const next = resolveColoring(id);
+    if (next.id === coloringId) {
+      return { id: coloringId, format: GBUFFER_FORMAT, changed: false };
+    }
+    const nextBuilt = buildShaders(next.id, { f16: hasF16 });
+    await rebuildPipelines(nextBuilt);
+    built = nextBuilt;
+    coloringId = nextBuilt.id;
+    clearBindGroupCaches();
+    const keepW = canvasW || configuredW;
+    const keepH = canvasH || configuredH;
+    destroyPool();
+    poolFrozen = false;
+    if (keepW > 0 && keepH > 0) {
+      ensureTexturePool(keepW, keepH);
+      configure();
+    }
+    return { id: coloringId, format: GBUFFER_FORMAT, changed: true };
   }
 
   winnerBuffer = device.createBuffer({
@@ -463,6 +519,7 @@ export async function createRenderer(canvas) {
       context.configure({
         device,
         format,
+        colorSpace,
         alphaMode: 'opaque',
       });
       configuredW = w;
@@ -754,7 +811,6 @@ export async function createRenderer(canvas) {
 
   function writePresentUniforms(buffer, {
     time,
-    colorMode,
     discardEmpty,
     contentScale,
     aspect,
@@ -765,7 +821,7 @@ export async function createRenderer(canvas) {
     const baked = bakedAim || disp;
     const { mapMat, mapOff } = buildForwardMap(baked, disp, aspect);
     presentUniformF32[0] = time || 0;
-    presentUniformU32[1] = colorMode ? 1 : 0;
+    presentUniformU32[1] = 0; // unused (coloring is compiled in)
     presentUniformU32[2] = discardEmpty ? 1 : 0;
     presentUniformU32[3] = 0;
     presentUniformF32[4] = contentScale ? contentScale[0] : 1;
@@ -1121,7 +1177,6 @@ export async function createRenderer(canvas) {
     texView,
     sampler,
     time,
-    colorMode,
     discardEmpty,
     contentScale,
     aspect,
@@ -1130,7 +1185,6 @@ export async function createRenderer(canvas) {
   }) {
     writePresentUniforms(uniformBuffer, {
       time,
-      colorMode,
       discardEmpty,
       contentScale,
       aspect,
@@ -1146,7 +1200,6 @@ export async function createRenderer(canvas) {
   /**
    * @param {{
    *   time: number,
-   *   colorMode?: number,
    *   presentMode?: number,
    *   displayAim?: { x: number, y: number, hx: number, phi?: number },
    *   prevAim?: { x: number, y: number, hx: number, phi?: number },
@@ -1173,7 +1226,6 @@ export async function createRenderer(canvas) {
     ];
     const aspect = canvasW / Math.max(1, canvasH);
     const time = opts.time || 0;
-    const colorMode = opts.colorMode | 0;
     const displayAim = opts.displayAim || { x: 0, y: 0, hx: 1, phi: 0 };
     const prevAim = opts.prevAim || displayAim;
     const overlayAim = opts.overlayAim || displayAim;
@@ -1191,7 +1243,6 @@ export async function createRenderer(canvas) {
 
     const quadBase = {
       time,
-      colorMode,
       discardEmpty: false,
       contentScale,
       aspect,
@@ -1291,7 +1342,7 @@ export async function createRenderer(canvas) {
       }
     }
     gbufferReadBuffer.unmap();
-    return { width: readW, height: readH, data };
+    return { width: readW, height: readH, data, coloring: coloringId, format: GBUFFER_FORMAT };
   }
 
   function destroy() {
@@ -1341,9 +1392,19 @@ export async function createRenderer(canvas) {
     commitPrevScreen,
     scout,
     present,
+    setColoring,
     getTextureSizes,
     readGbuffer,
     readWinner,
+    get coloring() {
+      return coloringId;
+    },
+    get gbufferFormat() {
+      return GBUFFER_FORMAT;
+    },
+    get hasF16() {
+      return hasF16;
+    },
     configureDisplay,
     setForceSize,
     freezeTexturePool,

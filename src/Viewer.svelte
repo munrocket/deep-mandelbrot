@@ -73,7 +73,7 @@
 
   const loadedAim = readAimFromLocation();
   let aim = loadedAim || DEFAULT_AIM();
-  coloring = aim.coloring || coloring || 'smooth';
+  coloring = exportLognu ? 'smooth' : (aim.coloring || coloring || 'smooth');
   const loadedIters = loadedAim && loadedAim.iters != null ? loadedAim.iters : null;
   if (loadedIters != null) showIters = loadedIters;
   // Hash mode= pins; else auto by |hx| ≤ 1e-20. export=lognu keeps hash mode.
@@ -672,13 +672,26 @@
         && Math.abs(nextA.hx) > Math.abs(prevA.hx);
       renderer.present({
         time: now * 0.001,
-        colorMode: coloring === 'lolipop' ? 1 : 0,
         presentMode: mode,
         displayAim: disp,
         prevAim: prevA,
         overlayAim: nextA,
         zoomOut,
       });
+    }
+
+    async function applyColoring(nextId) {
+      if (!renderer || dead) return false;
+      const id = exportLognu ? 'smooth' : (nextId || 'smooth');
+      coloring = id;
+      try {
+        await renderer.setColoring(id);
+        return true;
+      } catch (err) {
+        console.error(err);
+        showTiming = String(err.message || err);
+        return false;
+      }
     }
 
     function yieldFrame() {
@@ -1974,7 +1987,6 @@
       lastDrawnKey = '';
 
       aim = goHomeAim();
-      coloring = 'smooth';
       modePinned = false;
       showMode = 'PT';
       prevIters = MIN_ITERS;
@@ -1992,8 +2004,12 @@
       prevHx = NaN;
       beginAimTransition(aim);
       syncLocLabels(aim);
-      persistUrl({ push: true });
-      scheduleDraw();
+      (async () => {
+        await applyColoring('smooth');
+        if (dead) return;
+        persistUrl({ push: true });
+        scheduleDraw();
+      })();
     };
 
     function onHashChange() {
@@ -2008,7 +2024,6 @@
           needsDraw = false;
           lastDrawnKey = '';
           aim = goHomeAim();
-          coloring = 'smooth';
           modePinned = false;
           showMode = 'PT';
           prevIters = MIN_ITERS;
@@ -2022,7 +2037,10 @@
           clearRefCache();
           beginAimTransition(aim);
           syncLocLabels(aim);
-          scheduleDraw();
+          (async () => {
+            await applyColoring('smooth');
+            if (!dead) scheduleDraw();
+          })();
         }
         return;
       }
@@ -2030,7 +2048,7 @@
       needsDraw = false;
       lastDrawnKey = '';
       aim = next;
-      coloring = next.coloring || 'smooth';
+      const nextColoring = exportLognu ? 'smooth' : (next.coloring || 'smooth');
       if (next.iters != null) {
         prevIters = next.iters;
         showIters = next.iters;
@@ -2062,7 +2080,10 @@
       searchProbes = [];
       beginAimTransition(aim);
       syncLocLabels(aim);
-      scheduleDraw();
+      (async () => {
+        await applyColoring(nextColoring);
+        if (!dead) scheduleDraw();
+      })();
     }
 
     onBumpIters = (dir) => {
@@ -2080,7 +2101,13 @@
     };
 
     onColoringChange = () => {
-      persistUrl({ replace: true });
+      (async () => {
+        lastDrawnKey = '';
+        const ok = await applyColoring(coloring);
+        if (!ok || dead) return;
+        persistUrl({ replace: true });
+        scheduleDraw();
+      })();
     };
 
     control.addEventListener('mousedown', onMouseDown);
@@ -2107,6 +2134,11 @@
     (async () => {
       try {
         renderer = await createRenderer(gpuCanvas);
+        if (dead) {
+          renderer.destroy();
+          return;
+        }
+        await applyColoring(coloring);
         if (dead) {
           renderer.destroy();
           return;

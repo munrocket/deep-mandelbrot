@@ -11,7 +11,7 @@
 - **Deep zoom past WebGPU float exponent limits (~10⁻³⁸)** — fast arbitrary-precision library on the CPU for reference orbits
 - **WebGPU compute** — WGSL shaders for perturbation rendering (PT) with optional **BLA** skips (auto when half-width ≤ 10⁻²⁰)
 - **Shareable views** — URL hashes encode centre, scale, iterations, and mode
-- **Interactive controls** — pan/zoom, iteration and digit budgets, smooth / lolipop colouring
+- **Interactive controls** — pan/zoom, iteration and digit budgets, colouring modes (smooth, distance, angle, stripe)
 - **Installable PWA** — runs locally in a WebGPU-capable browser
 
 ## How it works
@@ -54,7 +54,7 @@ Needs a browser with [WebGPU](https://developer.mozilla.org/en-US/docs/Web/API/W
 - [x] Auto iter count and precision
 - [x] Progressive renderer and transitions
 - [x] Hitchhiker's guide
-- [ ] New coloring
+- [ ] Better coloring
 - [ ] Update og images
 
 ## References

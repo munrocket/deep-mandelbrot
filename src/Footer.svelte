@@ -48,6 +48,9 @@
       aria-label="Coloring algorithm"
     >
       <option value="smooth">smooth</option>
+      <option value="distance">distance</option>
+      <option value="angle">angle</option>
+      <option value="stripe">stripe</option>
       <option value="lolipop">lolipop</option>
     </select>
   </div>
@@ -136,7 +139,7 @@
     padding: 0.1rem 0.35rem;
     font: 12px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
     cursor: pointer;
-    max-width: 7.5rem;
+    max-width: 9.5rem;
   }
 
   .tweak-select:hover,
