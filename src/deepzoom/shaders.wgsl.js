@@ -1,4 +1,5 @@
-import { ARITH_F32E } from './f32e.wgsl.js';
+import { buildArithF32eh } from './f32eh.wgsl.js';
+import { buildArithF32eu } from './f32eu.wgsl.js';
 import {
   resolveColoring,
   formatStoreHelpers,
@@ -40,20 +41,7 @@ export const EXTENDED_SCALE_THRESHOLD = 5e-18;
 export const WORKGROUP_X = 8;
 export const WORKGROUP_Y = 8;
 
-/**
- * When shader-f16 is available: enable it and round gbuffer payloads through
- * f16 (matches rgba16float storage). textureStore still takes vec4f on current
- * Tint — vec4h store overloads are not accepted for rgba16float yet.
- */
-const COMPUTE_F16_PRELUDE = /* wgsl */ `enable f16;
-
-fn gstore(v: vec4f) -> vec4f {
-  return vec4f(vec4h(v));
-}
-
-`;
-
-const COMPUTE_F32_PRELUDE = /* wgsl */ `
+const COMPUTE_PRELUDE = /* wgsl */ `
 fn gstore(v: vec4f) -> vec4f {
   return v;
 }
@@ -72,7 +60,7 @@ struct ComputeUniforms {
   height: u32,         // pass height
   bla_enabled: u32,
   pixel_scale: f32,    // σ as f32, or f32e mantissa
-  pixel_scale_exp: i32,// 0 in f32 mode; base-2 exp in f32e mode
+  pixel_scale_exp: f32,// 0 in f32 mode; base-2 exp (narrowed to f16/u32 in f32e)
   track_winner: u32,   // 1 → contribute to winner atomic reduction
   stride: u32,         // screen pixels per pass texel (8/4/2/1); scout uses 1
   canvas_w: u32,       // real canvas width (clip ±1 spans this, not padded tex)
@@ -354,7 +342,7 @@ fn cs_main(
     ops = ops + 1u;
 
     // Keep |w| moderate so s can grow into the escape-representable range.
-    // Soft s (e ≲ -149, σ ≲ 1e-45): normal 1e6 renorm leaves |W|=s|w| ≪ bailout
+    // Soft s (e ≲ -126, to_f32 flush): normal 1e6 renorm leaves |W|=s|w| ≪ bailout
     // for many iterations, so exterior pixels never escape → solid black L5+.
     // Absorb |w| into s more aggressively until s leaves soft.
     let w2f = uu * uu + vv * vv;
@@ -614,37 +602,24 @@ fn cs_main(
 }
 `;
 
-function coloringHooks(color, useF16) {
-  if (useF16 && color.f16) {
-    return { ...color, ...color.f16 };
-  }
-  return color;
-}
-
-function assembleComputeBody(color, useF16 = false) {
-  const hooks = coloringHooks(color, useF16);
-  const stores = formatStoreHelpers(hooks.format);
+function assembleComputeBody(color) {
+  const stores = formatStoreHelpers(color.format);
   return COMPUTE_BODY
-    .replaceAll('__COLOR_STATE__', hooks.stateInit || '')
-    .replaceAll('__COLOR_ON_BLA__', hooks.onBla || '')
-    .replaceAll('__COLOR_ON_STEP__', hooks.onStep || '')
-    .replaceAll('__COLOR_WRITE__', hooks.writeResult || '')
+    .replaceAll('__COLOR_STATE__', color.stateInit || '')
+    .replaceAll('__COLOR_ON_BLA__', color.onBla || '')
+    .replaceAll('__COLOR_ON_STEP__', color.onStep || '')
+    .replaceAll('__COLOR_WRITE__', color.writeResult || '')
     .replaceAll('__TEX_STORE_EMPTY__', stores.storeEmpty)
     .replaceAll('__TEX_STORE_COPY__', stores.storeCopy);
 }
 
-function buildComputeShader(arith, color, useF16 = false) {
-  const scalar = arith === ARITH_F32E ? 'f32e' : 'f32';
+function buildComputeShader(arith, color, { ext = false, f16 = false } = {}) {
+  const scalar = ext ? 'f32e' : 'f32';
+  const enable = ext && f16 ? 'enable f16;\n' : '';
   const bla = BLA_FUNCS.replaceAll('SCALAR', scalar);
-  const body = assembleComputeBody(color, useF16).replaceAll('SCALAR', scalar);
-  const prelude = useF16 ? COMPUTE_F16_PRELUDE : COMPUTE_F32_PRELUDE;
-  return prelude + COMPUTE_HEAD + arith + bla + body;
+  const body = assembleComputeBody(color).replaceAll('SCALAR', scalar);
+  return enable + COMPUTE_PRELUDE + COMPUTE_HEAD + arith + bla + body;
 }
-
-/** Present gets `enable f16` when the device supports it (display-only vec3h). */
-const PRESENT_F16_PRELUDE = /* wgsl */ `enable f16;
-
-`;
 
 /** One content quad per texture; VS forward-maps baked → display aim. */
 const PRESENT_SHELL = /* wgsl */ `
@@ -714,26 +689,24 @@ fn fs_present(in: VSOut) -> @location(0) vec4f {
 /**
  * Build compute (f32 + f32e) and present WGSL for one coloring mode.
  * @param {string} [coloringId]
- * @param {{ f16?: boolean }} [opts]
- *   f16 → compute: `enable f16` + gstore via vec4h; present: `enable f16` + vec3h palette
+ * @param {{ f16?: boolean }} [opts]  hasF16 → f32eh, else f32eu (alias f32e)
  */
-export function buildShaders(coloringId = DEFAULT_COLORING, opts = {}) {
+export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false } = {}) {
   const color = resolveColoring(coloringId);
-  const useF16 = !!opts.f16;
-  const presentBody = PRESENT_SHELL.replace('__COLORIZE__', presentFor(color, useF16));
+  const arithExt = f16 ? buildArithF32eh() : buildArithF32eu();
   return {
     id: color.id,
     format: color.format,
     n: color.n,
     bytesPerPixel: 8,
-    f16: useF16,
-    compute: buildComputeShader(ARITH_F32, color, useF16),
-    computeExt: buildComputeShader(ARITH_F32E, color, useF16),
-    present: useF16 ? PRESENT_F16_PRELUDE + presentBody : presentBody,
+    f16: !!f16,
+    compute: buildComputeShader(ARITH_F32, color, { ext: false }),
+    computeExt: buildComputeShader(arithExt, color, { ext: true, f16: !!f16 }),
+    present: PRESENT_SHELL.replace('__COLORIZE__', presentFor(color)),
   };
 }
 
-const _default = buildShaders(DEFAULT_COLORING);
+const _default = buildShaders(DEFAULT_COLORING, { f16: true });
 export const COMPUTE_SHADER = _default.compute;
 export const COMPUTE_SHADER_EXT = _default.computeExt;
 export const PRESENT_SHADER = _default.present;

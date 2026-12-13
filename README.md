@@ -48,10 +48,11 @@ Needs a browser with [WebGPU](https://developer.mozilla.org/en-US/docs/Web/API/W
 
 ## Roadmap
 
-- [x] BigDecimal libs [bench](https://github.com/munrocket/jampary)
+- [x] BigDecimal library
 - [x] WebGPU rendering
-- [x] Optimizing (search reference, interior)
 - [x] Auto iter count and precision
+- [x] Perturbation theory, bivariate linear approximation
+- [x] Atomic search and interior optimization
 - [x] Progressive renderer and transitions
 - [x] Hitchhiker's guide
 - [ ] Better coloring

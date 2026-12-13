@@ -79,11 +79,40 @@ export async function startSafariDriver() {
     throw err;
   }
   const base = `http://127.0.0.1:${port}`;
+
+  async function waitExit(ms) {
+    if (exited) return true;
+    return Promise.race([
+      new Promise((resolve) => {
+        child.once('exit', () => resolve(true));
+      }),
+      sleep(ms).then(() => false),
+    ]);
+  }
+
   return {
     base,
     async stop() {
-      if (!child.killed) child.kill('SIGTERM');
-      await sleep(50);
+      if (exited) return;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* ignore */
+      }
+      if (!(await waitExit(2000))) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* ignore */
+        }
+        await waitExit(1000);
+      }
+      // Don't keep the event loop alive if safaridriver is still wedged.
+      try {
+        child.unref();
+      } catch {
+        /* ignore */
+      }
     },
   };
 }
@@ -185,8 +214,14 @@ export async function openSafariSession(driver, opts = {}) {
     },
 
     async close() {
+      // Safari DELETE /session can hang; bound it so the harness exits.
       try {
-        await wd(driver.base, 'DELETE', root);
+        await Promise.race([
+          wd(driver.base, 'DELETE', root),
+          sleep(5000).then(() => {
+            throw new Error('Safari session delete timeout');
+          }),
+        ]);
       } catch {
         /* ignore */
       }

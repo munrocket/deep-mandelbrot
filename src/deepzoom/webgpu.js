@@ -81,6 +81,7 @@ export async function createRenderer(canvas) {
 
   // Timestamp-query feature is available on the adapter but not requested by default:
   // enabling it can change backend scheduling; turn on later via a dedicated profiler path.
+  // Prefer f32eh (f32 mantissa + f16 exp); fall back to f32eu (f32 + u32 exp).
   const requiredFeatures = [];
   if (adapter.features.has('shader-f16')) {
     requiredFeatures.push('shader-f16');
@@ -254,7 +255,6 @@ export async function createRenderer(canvas) {
   const computeUniformBytes = new ArrayBuffer(COMPUTE_UNIFORM_SIZE);
   const computeUniformF32 = new Float32Array(computeUniformBytes);
   const computeUniformU32 = new Uint32Array(computeUniformBytes);
-  const computeUniformI32 = new Int32Array(computeUniformBytes);
   const presentUniformBytes = new ArrayBuffer(PRESENT_UNIFORM_SIZE);
   const presentUniformF32 = new Float32Array(presentUniformBytes);
   const presentUniformU32 = new Uint32Array(presentUniformBytes);
@@ -707,7 +707,6 @@ export async function createRenderer(canvas) {
   }) {
     const f32 = computeUniformF32;
     const u32 = computeUniformU32;
-    const i32 = computeUniformI32;
     f32[0] = rotor[0];
     f32[1] = rotor[1];
     f32[2] = center[0];
@@ -724,10 +723,10 @@ export async function createRenderer(canvas) {
     if (extended) {
       const { m, e } = frexp64(scale);
       f32[12] = m;
-      i32[13] = e;
+      f32[13] = e;
     } else {
       f32[12] = scale;
-      i32[13] = 0;
+      f32[13] = 0;
     }
     u32[14] = trackWinner ? 1 : 0;
     u32[15] = Math.max(1, stride | 0);

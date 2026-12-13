@@ -13,7 +13,7 @@
  *   --modes=BLA,PT          (default: both for normal fixtures; BLA-only if expectedBlack)
  *   --browser=chrome|safari (default: chrome; safari uses system Safari + safaridriver)
  *   --headed
- *   --timeout-ms=N          (override all fixture waits; else L1–L4 60s, L5–L6 5m)
+ *   --timeout-ms=N          (override all fixture waits; else L1–L3 3m, L4+ 15m)
  */
 import fs from 'fs';
 import path from 'path';
@@ -78,8 +78,8 @@ if (BROWSER_RAW !== 'chrome' && BROWSER !== 'safari') {
 }
 /** Safety caps — ready signal is footer `.hud` showing `PT: 12ms cpu + 34ms gpu` (or `20.2s`). */
 const TIMEOUT_OVERRIDE_MS = arg('timeout-ms', null);
-const TIMEOUT_DEFAULT_MS = 60_000;  // L1–L4
-const TIMEOUT_DEEP_MS = 300_000;    // L5–L6 soft path
+const TIMEOUT_DEFAULT_MS = 180_000; // L1–L3
+const TIMEOUT_DEEP_MS = 900_000;    // L4+ soft / high-iter (retries + Metal TDR recovery)
 
 function timeoutForFixture(f) {
   if (TIMEOUT_OVERRIDE_MS != null) {
@@ -89,7 +89,8 @@ function timeoutForFixture(f) {
     return Math.max(1, Number(f.timeoutMs) || TIMEOUT_DEFAULT_MS);
   }
   const band = String(f.band || '').toUpperCase();
-  if (band === 'L5' || band === 'L6') return TIMEOUT_DEEP_MS;
+  const n = Number(/^L(\d+)$/.exec(band)?.[1]);
+  if (Number.isFinite(n) && n >= 4) return TIMEOUT_DEEP_MS;
   return TIMEOUT_DEFAULT_MS;
 }
 
@@ -465,7 +466,7 @@ async function runSafari(jobs) {
     }
   } finally {
     if (session) await session.close().catch(() => {});
-    await driver.stop();
+    if (driver) await driver.stop().catch(() => {});
   }
   return results;
 }
@@ -509,9 +510,8 @@ async function main() {
   }
 
   // Flat dumps and hard failures are bad goldens; expected soft-step blacks are OK.
-  if (failed.length || flat.length || blackUnexpected.length) {
-    process.exit(1);
-  }
+  // Always exit explicitly — Safari's safaridriver child can keep the event loop alive.
+  process.exit(failed.length || flat.length || blackUnexpected.length ? 1 : 0);
 }
 
 main().catch((err) => {

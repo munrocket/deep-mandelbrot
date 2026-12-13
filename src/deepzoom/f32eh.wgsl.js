@@ -1,64 +1,63 @@
 /**
- * f32e: float mantissa + int base-2 exponent (no full integer mantissa).
+ * f32eh: f32 mantissa + f16 base-2 exponent (requires enable f16).
  * Public ops mirror f32 helpers: add / sub / mul / div / mul_f.
+ * Shaders use `f32e` via `alias f32e = f32eh`.
  */
-export const ARITH_F32E = /* wgsl */ `
-struct f32e {
+
+export const ARITH_F32EH = /* wgsl */ `
+struct f32eh {
   m: f32,
-  e: i32,
+  e: f16,
 }
+alias f32e = f32eh;
 
 fn to_f32e(x: f32) -> f32e {
   if (x == 0.0) {
-    return f32e(0.0, 0);
+    return f32e(0.0, 0.0h);
   }
   let r = frexp(x);
-  return f32e(r.fract, r.exp);
+  return f32e(r.fract, f16(r.exp));
 }
 
 fn to_f32(a: f32e) -> f32 {
-  if (a.m == 0.0) {
+  if (a.e < -126.0h) {
     return 0.0;
   }
-  // f32 normals ~[-126,127]; subnormals down to ~-149. Do not flush at -128 —
-  // scales like 1e-43 are subnormal and must survive for BLA radius / rebase.
-  if (a.e > 127) {
-    return select(-3.4e38, 3.4e38, a.m > 0.0);
+  if (a.e > 127.0h) {
+    return sign(a.m) * 3.4e38;
   }
-  if (a.e < -149) {
-    return 0.0;
-  }
-  return ldexp(a.m, a.e);
+  return ldexp(a.m, i32(a.e));
 }
 
 fn fnorm(a: f32e) -> f32e {
   if (a.m == 0.0) {
-    return f32e(0.0, 0);
+    return f32e(0.0, 0.0h);
   }
   let r = frexp(a.m);
-  return f32e(r.fract, a.e + r.exp);
+  return f32e(r.fract, a.e + f16(r.exp));
 }
 
-fn add(a_in: f32e, b_in: f32e) -> f32e {
-  var a = a_in;
-  var b = b_in;
+fn add(a: f32e, b: f32e) -> f32e {
   if (a.m == 0.0) {
     return b;
   }
   if (b.m == 0.0) {
     return a;
   }
-  if (a.e < b.e) {
-    let t = a;
-    a = b;
-    b = t;
-  }
   let diff = a.e - b.e;
-  if (diff > 24) {
+  if (diff > 24.0h) {
     return a;
   }
-  let bm = ldexp(b.m, -diff);
-  return fnorm(f32e(a.m + bm, a.e));
+  if (diff < -24.0h) {
+    return b;
+  }
+  if (diff >= 0.0h) {
+    let sum = a.m + ldexp(b.m, -i32(diff));
+    return fnorm(f32e(sum, a.e));
+  } else {
+    let sum = ldexp(a.m, i32(diff)) + b.m;
+    return fnorm(f32e(sum, b.e));
+  }
 }
 
 fn sub(a: f32e, b: f32e) -> f32e {
@@ -97,17 +96,17 @@ fn mag2_e(x: f32e, y: f32e) -> f32e {
 /** sqrt(m·2^e) with e made even so the mantissa sqrt stays finite. */
 fn sqrt_e(a: f32e) -> f32e {
   if (a.m == 0.0) {
-    return f32e(0.0, 0);
+    return f32e(0.0, 0.0h);
   }
-  let odd = (a.e & 1) != 0;
+  let odd = (i32(a.e) & 1) != 0;
   let m = select(a.m, a.m * 0.5, odd);
-  let e = select(a.e, a.e + 1, odd);
-  return fnorm(f32e(sqrt(m), e / 2));
+  let e = select(a.e, a.e + 1.0h, odd);
+  return fnorm(f32e(sqrt(m), e * 0.5h));
 }
 
-/** True when s is below f32 subnormal range (e < -149). */
+/** True when to_f32 would flush (e < -126). */
 fn soft_underflow(s: f32e) -> bool {
-  return s.m != 0.0 && s.e < -149;
+  return s.m != 0.0 && s.e < -126.0h;
 }
 
 fn s_is_zero(a: f32e) -> bool {
@@ -119,11 +118,18 @@ fn soft_lt_s(a: f32e, b: f32e) -> bool {
   let az = a.m == 0.0;
   let bz = b.m == 0.0;
   let cmp = select(a.m < b.m, a.e < b.e, a.e != b.e);
-  // az → !bz; bz → false; else cmp. (select cannot return f32e structs.)
   return select(select(false, cmp, !bz), !bz, az);
 }
 
 fn load_sigma() -> f32e {
-  return fnorm(f32e(u.pixel_scale, u.pixel_scale_exp));
+  // UBO keeps exp as f32 for alignment; narrow on load.
+  return fnorm(f32e(u.pixel_scale, f16(u.pixel_scale_exp)));
 }
 `;
+
+/**
+ * @returns {string} WGSL f32eh arithmetic (requires enable f16)
+ */
+export function buildArithF32eh() {
+  return ARITH_F32EH;
+}
