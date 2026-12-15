@@ -47,6 +47,9 @@
 </main>
 
 <style>
+	:global(html) {
+		box-sizing: border-box;
+	}
 	:global(html, body) {
 		margin: 0;
 		overflow: hidden;
@@ -54,6 +57,13 @@
 		background-color: #0a0a0a;
 		height: 100%;
 		touch-action: none;
+		/* Match Bulma 0.7 body stack (purged from local bulma.css). */
+		font-family: BlinkMacSystemFont, -apple-system, "Segoe UI", "Roboto", "Oxygen",
+			"Ubuntu", "Cantarell", "Fira Sans", "Droid Sans", "Helvetica Neue", "Helvetica",
+			"Arial", sans-serif;
+	}
+	:global(*, *::before, *::after) {
+		box-sizing: inherit;
 	}
 	main {
 		display: flex;

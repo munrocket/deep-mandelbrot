@@ -112,6 +112,7 @@
   }
 
   .tweak-btn {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -124,6 +125,14 @@
     line-height: 1;
     font: 12px/1 system-ui, sans-serif;
     flex-shrink: 0;
+    touch-action: manipulation;
+  }
+
+  /* Invisible pad to ≥24×24px hit target (Lighthouse); visible circle stays 1.1rem. */
+  .tweak-btn::before {
+    content: '';
+    position: absolute;
+    inset: -0.25rem;
   }
 
   .tweak-btn:hover {
@@ -160,6 +169,7 @@
   }
 
   a.github {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -168,6 +178,13 @@
     color: #fff;
     flex-shrink: 0;
     line-height: 0;
+    touch-action: manipulation;
+  }
+
+  a.github::before {
+    content: '';
+    position: absolute;
+    inset: -0.2rem;
   }
 
   a.github:hover {

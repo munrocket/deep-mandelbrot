@@ -91,7 +91,17 @@ export default {
 			// Extract component <style> → public/build/bundle.css (linked from index.html).
 			// Do not use css: false — that discards styles in rollup-plugin-svelte@5.
 			css: (css) => {
-				css.write('public/build/bundle.css');
+				if (!production) {
+					css.write('public/build/bundle.css');
+					return;
+				}
+				const CleanCSS = require('clean-css');
+				const min = new CleanCSS({ level: 2 }).minify(css.code);
+				if (min.errors && min.errors.length) {
+					throw new Error(min.errors.join('\n'));
+				}
+				fs.mkdirSync(path.resolve(__dirname, 'public/build'), { recursive: true });
+				fs.writeFileSync(path.resolve(__dirname, 'public/build/bundle.css'), min.styles);
 			}
 		}),
 

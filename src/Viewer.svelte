@@ -65,6 +65,9 @@
   let onMobileZoomOut = () => {};
   /** GPU watchdog loss overlay (assigned handler in onMount). */
   let gpuLostOpen = false;
+  let gpuLostTitle = 'GPU device lost';
+  let gpuLostBody =
+    'Rendering was interrupted — common on phones when zooming before a frame finishes.';
   let gpuLostMessage = '';
   let gpuRetrying = false;
   let onRetryGpu = () => {};
@@ -642,6 +645,9 @@
       drawGen += 1;
       needsDraw = false;
       showTiming = 'GPU lost';
+      gpuLostTitle = 'GPU device lost';
+      gpuLostBody =
+        'Rendering was interrupted — common on phones when zooming before a frame finishes.';
       gpuLostMessage = msg;
       gpuLostOpen = true;
       gpuRetrying = false;
@@ -2309,8 +2315,14 @@
         presentRaf = requestAnimationFrame(presentLoop);
         scheduleDraw();
       } catch (err) {
-        console.error(err);
-        showTiming = String(err.message || err);
+        // Expected in headless / non-WebGPU browsers — surface UI, avoid console.error (LH).
+        const msg = String(err && err.message ? err.message : err);
+        showTiming = msg;
+        gpuLostTitle = 'WebGPU unavailable';
+        gpuLostBody =
+          'This explorer needs a browser with WebGPU (Chrome, Edge, or Safari 17+).';
+        gpuLostMessage = msg;
+        gpuLostOpen = true;
       }
     })();
 
@@ -2360,10 +2372,8 @@
     {#if gpuLostOpen}
       <div class="gpu-lost" role="alertdialog" aria-labelledby="gpu-lost-title" aria-modal="true">
         <div class="gpu-lost-panel">
-          <h2 id="gpu-lost-title" class="gpu-lost-title">GPU device lost</h2>
-          <p class="gpu-lost-body">
-            Rendering was interrupted — common on phones when zooming before a frame finishes.
-          </p>
+          <h2 id="gpu-lost-title" class="gpu-lost-title">{gpuLostTitle}</h2>
+          <p class="gpu-lost-body">{gpuLostBody}</p>
           {#if gpuLostMessage && gpuLostMessage !== 'GPU device lost'}
             <p class="gpu-lost-detail">{gpuLostMessage}</p>
           {/if}

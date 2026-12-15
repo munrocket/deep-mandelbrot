@@ -7,13 +7,35 @@
 const fs = require('fs');
 const https = require('https');
 const path = require('path');
-const sirv = require('sirv');
+const zlib = require('zlib');
 const { ensureCerts, localIPv4s, KEY_PATH, CERT_PATH } = require('./certs');
 
 const ROOT = path.join(__dirname, '..');
 const PUBLIC = path.join(ROOT, 'public');
 const PREFERRED_PORT = Number(process.env.PORT) || 8443;
 const HOST = '0.0.0.0';
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.webp': 'image/webp',
+  '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.wasm': 'application/wasm',
+};
+
+const GZIP_EXT = new Set([
+  '.html', '.htm', '.js', '.css', '.json', '.svg', '.txt', '.xml', '.map',
+  '.webmanifest', '.wasm',
+]);
 
 function printReady(port, trusted) {
   const ips = localIPv4s();
@@ -53,7 +75,51 @@ function listen(server, port) {
   });
 }
 
-const { trusted } = ensureCerts();
+function safePublicPath(urlPath) {
+  const decoded = decodeURIComponent(urlPath.split('?')[0]);
+  const rel = decoded === '/' ? '/index.html' : decoded;
+  const resolved = path.normalize(path.join(PUBLIC, rel));
+  if (!resolved.startsWith(PUBLIC + path.sep) && resolved !== PUBLIC) return null;
+  return resolved;
+}
+
+function send(req, res, status, body, contentType, gzipableExt, extraHeaders) {
+  res.statusCode = status;
+  if (contentType) res.setHeader('Content-Type', contentType);
+  // Always revalidate locally; avoid no-store (blocks Chrome bfcache).
+  res.setHeader('Cache-Control', 'no-cache, must-revalidate, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) res.setHeader(k, v);
+  }
+
+  const accept = req.headers['accept-encoding'] || '';
+  const canGzip =
+    Buffer.isBuffer(body) &&
+    body.length >= 256 &&
+    gzipableExt &&
+    GZIP_EXT.has(gzipableExt) &&
+    /\bgzip\b/.test(accept);
+
+  if (!canGzip) {
+    res.setHeader('Content-Length', Buffer.byteLength(body));
+    res.end(body);
+    return;
+  }
+
+  zlib.gzip(body, (err, gz) => {
+    if (err || !gz || gz.length >= body.length) {
+      res.setHeader('Content-Length', body.length);
+      res.end(body);
+      return;
+    }
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('Content-Length', gz.length);
+    res.end(gz);
+  });
+}
 
 /** Self-killing SW: replaces any stuck local SW, clears caches, then unregisters. */
 const KILL_SW = `/* local-dev kill switch */
@@ -73,30 +139,48 @@ self.addEventListener('fetch', (e) => {
 });
 `;
 
-const assets = sirv(PUBLIC, { dev: true });
+const { trusted } = ensureCerts();
+
 const server = https.createServer(
   {
     key: fs.readFileSync(KEY_PATH),
     cert: fs.readFileSync(CERT_PATH),
   },
   (req, res) => {
-    // Local :8443 testing — never let the browser or an old SW keep a stale shell.
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
-    res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Expires', '0');
-
     const urlPath = (req.url || '/').split('?')[0];
+
     if (urlPath === '/sw.js') {
-      res.statusCode = 200;
-      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-      res.setHeader('Service-Worker-Allowed', '/');
-      res.end(KILL_SW);
+      send(
+        req,
+        res,
+        200,
+        Buffer.from(KILL_SW, 'utf8'),
+        'application/javascript; charset=utf-8',
+        '.js',
+        { 'Service-Worker-Allowed': '/' }
+      );
       return;
     }
 
-    assets(req, res, () => {
-      res.statusCode = 404;
-      res.end('Not found');
+    const filePath = safePublicPath(urlPath);
+    if (!filePath) {
+      send(req, res, 404, Buffer.from('Not found'), 'text/plain; charset=utf-8', '.txt');
+      return;
+    }
+
+    fs.stat(filePath, (statErr, st) => {
+      if (statErr || !st.isFile()) {
+        send(req, res, 404, Buffer.from('Not found'), 'text/plain; charset=utf-8', '.txt');
+        return;
+      }
+      fs.readFile(filePath, (readErr, data) => {
+        if (readErr) {
+          send(req, res, 404, Buffer.from('Not found'), 'text/plain; charset=utf-8', '.txt');
+          return;
+        }
+        const ext = path.extname(filePath).toLowerCase();
+        send(req, res, 200, data, MIME[ext] || 'application/octet-stream', ext);
+      });
     });
   }
 );

@@ -33,8 +33,8 @@
 </script>
 
 <header>
-  <nav class="navbar is-black bar" role="navigation" aria-label="main navigation">
-    <div class="navbar-brand row">
+  <nav class="bar" role="navigation" aria-label="main navigation">
+    <div class="row">
       <h1 class="title">
         <a
           class="brand-btn has-background-link has-text-white"
@@ -103,6 +103,7 @@
   .bar {
     min-height: 2rem;
     height: 2rem;
+    background: #0a0a0a;
   }
 
   .row {
@@ -136,6 +137,7 @@
     text-decoration: none;
     cursor: pointer;
     line-height: 1;
+    font-family: inherit;
     font-size: 0.85rem;
     font-weight: 700;
   }
@@ -156,8 +158,10 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    box-sizing: border-box;
     width: 1.5rem;
     height: 1.5rem;
+    margin: 0;
     padding: 0;
     border: 0;
     border-radius: 999px;
@@ -165,6 +169,11 @@
     flex-shrink: 0;
     color: #fff !important;
     text-decoration: none;
+    font-family: inherit;
+    font-size: 0.85rem;
+    line-height: 1;
+    appearance: none;
+    -webkit-appearance: none;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
   }
