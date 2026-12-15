@@ -11,7 +11,7 @@
 - **Deep zoom past WebGPU float exponent limits (~10⁻³⁸)** — fast arbitrary-precision library on the CPU for reference orbits
 - **WebGPU compute** — WGSL shaders for perturbation rendering (PT) with optional **BLA** skips (auto when half-width ≤ 10⁻²⁰)
 - **Shareable views** — URL hashes encode centre, scale, iterations, and mode
-- **Interactive controls** — pan/zoom, iteration and digit budgets, colouring modes (smooth, distance, angle, stripe)
+- **Interactive controls** — pan/zoom, iteration and digit budgets, colouring modes (smooth, distance, grid, stripe)
 - **Installable PWA** — runs locally in a WebGPU-capable browser
 
 ## How it works
@@ -65,11 +65,12 @@ Short names in parentheses are what the code comments cite.
 1. **Dawson** — Bruce Dawson. *Faster Fractals Through Algebra*. https://randomascii.wordpress.com/2011/08/13/faster-fractals-through-algebra/
 2. **Martin** — K.I. Martin. *Superfractalthing math.* http://www.superfractalthing.co.nf/sft_maths.pdf
 3. **Thompson BLA** — Phil Thompson. *Faster Mandelbrot Set Rendering with BLA: Bivariate Linear Approximation.* https://philthompson.me/2023/Faster-Mandelbrot-Set-Rendering-with-BLA-Bivariate-Linear-Approximation.html
-4. **Very Plotter** — Phil Thompson. *Very Plotter* (browser Mandelbrot; scale-based auto-BLA). https://philthompson.me/very-plotter/
-5. **Heiland-Allen DE** — Claude Heiland-Allen. *Adaptive super-sampling using distance estimate.* http://mathr.co.uk/blog/2014-11-22_adaptive_supersampling_using_distance_estimate.html
-6. **Heiland-Allen iters** — Claude Heiland-Allen. *Iteration count vs distance estimate* (antenna lower bound). https://mathr.co.uk/web/m-iteration-count-vs-distance-estimate.html
-7. **Heiland-Allen precision** — Claude Heiland-Allen. *Reliable Mandelbrot* (precision vs zoom). https://mathr.co.uk/web/m-reliable.html
-8. **Munafo dwell** — Robert P. Munafo. *Automatic Dwell Limit* (Mu-Ency). https://mrob.com/pub/muency/automaticdwelllimit.html
-9. **Cheritat** — Arnaud Chéritat. *Mandelbrot set.* https://www.math.univ-toulouse.fr/~cheritat/wiki-draw/index.php/Mandelbrot_set
-10. **Härkönen** — Jussi Härkönen. *On Smooth Fractal Coloring Techniques.* https://www.scribd.com/document/91355075/On-Fractal-Coloring-res
-11. **Barrallo–Jones** — Javier Barrallo, Damien Jones. *Coloring algorithms for dynamical systems in the complex plane.* http://math.unipa.it/~grim/Jbarrallo.PDF
+4. **Heiland-Allen Mandelbrot** — Claude Heiland-Allen. *The Mandelbrot Set* (algorithms hub). https://mathr.co.uk/web/mandelbrot.html
+5. **Very Plotter** — Phil Thompson. *Very Plotter* (browser Mandelbrot; scale-based auto-BLA). https://philthompson.me/very-plotter/
+6. **Heiland-Allen DE** — Claude Heiland-Allen. *Adaptive super-sampling using distance estimate.* http://mathr.co.uk/blog/2014-11-22_adaptive_supersampling_using_distance_estimate.html
+7. **Heiland-Allen iters** — Claude Heiland-Allen. *Iteration count vs distance estimate* (antenna lower bound). https://mathr.co.uk/web/m-iteration-count-vs-distance-estimate.html
+8. **Heiland-Allen precision** — Claude Heiland-Allen. *Reliable Mandelbrot* (precision vs zoom). https://mathr.co.uk/web/m-reliable.html
+9. **Mu-Ency** — Robert P. Munafo. *Exploring the Mandelbrot Set*. https://mrob.com/pub/muency/exploring.html
+10. **Cheritat** — Arnaud Chéritat. *Mandelbrot set.* https://www.math.univ-toulouse.fr/~cheritat/wiki-draw/index.php/Mandelbrot_set
+11. **Härkönen** — Jussi Härkönen. *On Smooth Fractal Coloring Techniques.* https://www.scribd.com/document/91355075/On-Fractal-Coloring-res
+12. **Barrallo–Jones** — Javier Barrallo, Damien Jones. *Coloring algorithms for dynamical systems in the complex plane.* http://math.unipa.it/~grim/Jbarrallo.PDF

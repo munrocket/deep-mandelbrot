@@ -48,8 +48,8 @@
       aria-label="Coloring algorithm"
     >
       <option value="smooth">smooth</option>
+      <option value="grid">grid</option>
       <option value="distance">distance</option>
-      <option value="angle">angle</option>
       <option value="stripe">stripe</option>
       <option value="lolipop">lolipop</option>
     </select>

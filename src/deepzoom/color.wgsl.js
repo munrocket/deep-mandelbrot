@@ -13,7 +13,7 @@ export const DEFAULT_COLORING = 'smooth';
 export const COLORING_IDS = Object.freeze([
   'smooth',
   'lolipop',
-  'angle',
+  'grid',
   'stripe',
   'distance',
 ]);
@@ -23,29 +23,35 @@ export const COLORING_IDS = Object.freeze([
  * @returns {typeof COLORING[keyof typeof COLORING] & { id: string }}
  */
 export function resolveColoring(id) {
-  const key = COLORING_IDS.includes(id) ? id : DEFAULT_COLORING;
+  const mapped = id === 'angle' ? 'grid' : id;
+  const key = COLORING_IDS.includes(mapped) ? mapped : DEFAULT_COLORING;
   return { id: key, ...COLORING[key] };
 }
 
-const SRGB = /* wgsl */ `
+const COMMON = /* wgsl */ `
 fn srgb_to_linear(c: vec3f) -> vec3f {
   let lo = c / 12.92;
   let hi = pow((c + 0.055) / 1.055, vec3f(2.4));
   return select(hi, lo, c <= vec3f(0.04045));
 }
-`;
-
-const MOD = /* wgsl */ `
-const tau = 6.28318530718;
-// Builtin mod exists in newer Tint; keep a local name to avoid redefinition.
+fn linear_to_srgb(c: vec3f) -> vec3f {
+  let clamped = clamp(c, vec3f(0.0), vec3f(1.0));
+  let low = clamped * 12.92;
+  let high = 1.055 * pow(clamped, vec3f(1.0 / 2.4)) - 0.055;
+  return select(high, low, clamped <= vec3f(0.0031308));
+}
+const TAU = 6.28318530718;
+const PI = 3.14159265359;
 fn fmod(x: f32, y: f32) -> f32 {
   return x - y * floor(x / y);
 }
-`;
-
-const PALETTE = /* wgsl */ `
 fn palette_cos(x: f32) -> vec3f {
   return 0.5 + 0.5 * cos(3.0 + x + vec3f(0.0, 0.6, 1.0));
+}
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> vec3f {
+  let k = vec3f(1.0, 2.0 / 3.0, 1.0 / 3.0);
+  let p = abs(fract(vec3f(h) + k) * 6.0 - 3.0);
+  return v * mix(vec3f(1.0), clamp(p - 1.0, vec3f(0.0), vec3f(1.0)), s);
 }
 `;
 
@@ -58,41 +64,40 @@ fn palette_cos(x: f32) -> vec3f {
  *   writeResult: string,
  *   present: string,
  * }>} */
-const COLORIZE_SMOOTH = /* wgsl */ `
-fn colorize(g: vec4f) -> vec4f {
-  let live = g.g >= 0.5;
-  let rgb = palette_cos(g.r + fmod(u.time, tau));
-  return vec4f(select(vec3f(0.0), rgb, live), 1.0);
-}
-`;
 
-const COLORIZE_ANGLE = /* wgsl */ `
-fn colorize(g: vec4f) -> vec4f {
-  let live = g.g >= 0.5;
-  let base = palette_cos(g.r + fmod(u.time, tau));
-  let bit = select(0.55, 1.0, g.b >= 0.0);
-  let rgb = base * bit;
-  return vec4f(select(vec3f(0.0), rgb, live), 1.0);
-}
-`;
+export const COLORING = {
+  smooth: {
+    n: 1,
+    format: 'rgba16float',
+    stateInit: '',
+    onBla: '',
+    onStep: '',
+    writeResult: /* wgsl */ `
+  let interior = n >= f32(steps) - 0.5 && zz <= u.square_radius;
+  let exit = select(1.0, 0.0, interior);
+  textureStore(gbuffer, coord, gstore(vec4f(select(lognu, 0.0, interior), exit, 0.0, 0.0)));
+`,
+    present: COMMON + /* wgsl */ `
+  fn colorize(g: vec4f) -> vec4f {
+    let live = g.g >= 0.5;
+    let rgb = palette_cos(g.r + fmod(u.time, TAU));
+    return vec4f(select(vec3f(0.0), rgb, live), 1.0);
+  }
+  `,
+  },
 
-const COLORIZE_STRIPE = /* wgsl */ `
-fn colorize(g: vec4f) -> vec4f {
-  let live = g.g >= 0.5;
-  let rgb = palette_cos(g.r * tau + fmod(u.time, tau));
-  return vec4f(select(vec3f(0.0), rgb, live), 1.0);
-}
-`;
-
-const COLORIZE_DISTANCE = /* wgsl */ `
-fn colorize(g: vec4f) -> vec4f {
-  let live = g.g >= 0.5;
-  let rgb = palette_cos(g.r * 0.35 - fmod(u.time, tau));
-  return vec4f(select(vec3f(0.0), rgb, live), 1.0);
-}
-`;
-
-const LOLIPOP_PRESENT = /* wgsl */ `
+  lolipop: {
+    n: 1,
+    format: 'rgba16float',
+    stateInit: '',
+    onBla: '',
+    onStep: '',
+    writeResult: /* wgsl */ `
+  let interior = n >= f32(steps) - 0.5 && zz <= u.square_radius;
+  let exit = select(1.0, 0.0, interior);
+  textureStore(gbuffer, coord, gstore(vec4f(select(lognu, 0.0, interior), exit, 0.0, 0.0)));
+`,
+    present: COMMON + /* wgsl */ `
 fn pcg1f(n: u32) -> u32 {
   var h = n * 747796405u + 2891336453u;
   h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
@@ -119,41 +124,13 @@ fn lolipop_albedo(x: f32) -> vec3f {
 
 fn colorize(g: vec4f) -> vec4f {
   let live = g.g >= 0.5;
-  let rgb = lolipop_albedo(g.r + fmod(u.time, tau));
+  let rgb = lolipop_albedo(g.r + fmod(u.time, TAU));
   return vec4f(select(vec3f(0.0), rgb, live), 1.0);
 }
-`;
-
-export const COLORING = {
-  smooth: {
-    n: 1,
-    format: 'rgba16float',
-    stateInit: '',
-    onBla: '',
-    onStep: '',
-    writeResult: /* wgsl */ `
-  let interior = n >= f32(steps) - 0.5 && zz <= u.square_radius;
-  let exit = select(1.0, 0.0, interior);
-  textureStore(gbuffer, coord, gstore(vec4f(select(lognu, 0.0, interior), exit, 0.0, 0.0)));
 `,
-    present: SRGB + MOD + PALETTE + COLORIZE_SMOOTH,
   },
 
-  lolipop: {
-    n: 1,
-    format: 'rgba16float',
-    stateInit: '',
-    onBla: '',
-    onStep: '',
-    writeResult: /* wgsl */ `
-  let interior = n >= f32(steps) - 0.5 && zz <= u.square_radius;
-  let exit = select(1.0, 0.0, interior);
-  textureStore(gbuffer, coord, gstore(vec4f(select(lognu, 0.0, interior), exit, 0.0, 0.0)));
-`,
-    present: SRGB + MOD + LOLIPOP_PRESENT,
-  },
-
-  angle: {
+  grid: {
     n: 2,
     format: 'rgba16float',
     stateInit: '',
@@ -162,16 +139,30 @@ export const COLORING = {
     writeResult: /* wgsl */ `
   let interior = n >= f32(steps) - 0.5 && zz <= u.square_radius;
   let exit = select(1.0, 0.0, interior);
-  let Nm = length(z_esc);
-  let ang = select(0.0, atan2(z_esc.y, z_esc.x) / 3.14159265359, Nm > 1e-20);
+  let zmod = sqrt(max(zz, 1e-30));
+  let er = sqrt(max(u.square_radius, 1e-30));
+  let final_z_abs = log(zmod) / log(er) - 1.0;
+  let cet = n - log2(max(final_z_abs + 1.0, 1e-30));
+  let final_z_arg = fract(atan2(z_esc.y, z_esc.x) / 6.28318530718);
+  let in_grid = final_z_abs > 0.05 && final_z_abs < 0.95
+    && final_z_arg > 0.05 && final_z_arg < 0.95;
+  let grid = select(0.0, 1.0, in_grid);
   textureStore(gbuffer, coord, gstore(vec4f(
-    select(lognu, 0.0, interior),
+    select(cet, 0.0, interior),
     exit,
-    select(ang, 0.0, interior),
+    select(grid, 0.0, interior),
     0.0,
   )));
 `,
-    present: SRGB + MOD + PALETTE + COLORIZE_ANGLE,
+    present: COMMON + /* wgsl */ `
+fn colorize(g: vec4f) -> vec4f {
+  let live = g.g >= 0.5;
+  let hue = g.r / 64.0;
+  let sat = g.b * 0.7;
+  let rgb = hsv_to_rgb(hue, sat, 1.0);
+  return vec4f(select(vec3f(0.0), rgb, live), 1.0);
+}
+`,
   },
 
   stripe: {
@@ -195,7 +186,13 @@ export const COLORING = {
   let stripe = select(0.0, stripe_sum / max(stripe_count, 1.0), stripe_count > 0.5);
   textureStore(gbuffer, coord, gstore(vec4f(select(stripe, 0.0, interior), exit, 0.0, 0.0)));
 `,
-    present: SRGB + MOD + PALETTE + COLORIZE_STRIPE,
+    present: COMMON + /* wgsl */ `
+fn colorize(g: vec4f) -> vec4f {
+  let live = g.g >= 0.5;
+  let rgb = palette_cos(g.r * TAU + fmod(u.time, TAU));
+  return vec4f(select(vec3f(0.0), rgb, live), 1.0);
+}
+`,
   },
 
   distance: {
@@ -225,7 +222,13 @@ export const COLORING = {
   let logd = log(max(dist, 1e-45));
   textureStore(gbuffer, coord, gstore(vec4f(select(logd, 0.0, interior), exit, 0.0, 0.0)));
 `,
-    present: SRGB + MOD + PALETTE + COLORIZE_DISTANCE,
+    present: COMMON + /* wgsl */ `
+fn colorize(g: vec4f) -> vec4f {
+  let live = g.g >= 0.5;
+  let rgb = palette_cos(g.r * 0.35 - fmod(u.time, TAU));
+  return vec4f(select(vec3f(0.0), rgb, live), 1.0);
+}
+`,
   },
 };
 
