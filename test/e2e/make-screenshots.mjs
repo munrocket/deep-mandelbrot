@@ -21,7 +21,7 @@ import { fileURLToPath } from 'url';
 import { chromium } from 'playwright';
 import { gbufferLognuToGray8, gray8ToPngBuffer, grayStats } from './packing.mjs';
 import { startSafariDriver, openSafariSession } from './safariDriver.mjs';
-import { arg, filterFixtures, onlyIds } from '../args.mjs';
+import { arg, bandFromId, filterFixtures, onlyIds } from '../args.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
@@ -88,8 +88,7 @@ function timeoutForFixture(f) {
   if (f.timeoutMs != null) {
     return Math.max(1, Number(f.timeoutMs) || TIMEOUT_DEFAULT_MS);
   }
-  const band = String(f.band || '').toUpperCase();
-  const n = Number(/^L(\d+)$/.exec(band)?.[1]);
+  const n = Number(/^L(\d+)$/i.exec(bandFromId(f))?.[1]);
   if (Number.isFinite(n) && n >= 4) return TIMEOUT_DEEP_MS;
   return TIMEOUT_DEFAULT_MS;
 }
@@ -251,7 +250,13 @@ async function captureOne(session, fixture, mode) {
   const outPath = path.join(OUT_DIR, filename);
 
   const expectedBlack = Boolean(byId.get(id)?.expectedBlack);
-  const flat = stats.unique <= 1 && exterior > 0;
+  const lognuSpan =
+    exterior > 0 && Number.isFinite(lognuMin) && Number.isFinite(lognuMax)
+      ? lognuMax - lognuMin
+      : 0;
+  const flatUnique = stats.unique <= 1 && exterior > 0;
+  const flatSpan = exterior > 0 && !(lognuSpan > 1e-12);
+  const flat = flatUnique || flatSpan;
   const black = exterior === 0;
   const cpuMs = raw.cpuMs | 0;
   const gpuMs = raw.gpuMs | 0;
@@ -260,9 +265,12 @@ async function captureOne(session, fixture, mode) {
   const timing = `${cpuMs}ms + ${gpuMs}ms`;
   const breakdown = `ref ${refMs}ms bla ${blaMs}ms`;
   const wall = ((Date.now() - t0) / 1000).toFixed(1);
+  const spanStr = exterior > 0 ? lognuSpan.toExponential(3) : 'n/a';
   const meta =
     `${raw.width}×${raw.height}  unique=${stats.unique} exterior=${exterior} ` +
-    `zeroFrac=${Number(stats.zeroFrac).toFixed(3)}  ${timing}  (${breakdown})  (${wall}s wall)`;
+    `lognu=[${Number(lognuMin).toExponential(3)},${Number(lognuMax).toExponential(3)}] ` +
+    `span=${spanStr}  zeroFrac=${Number(stats.zeroFrac).toFixed(3)}  ` +
+    `${timing}  (${breakdown})  (${wall}s wall)`;
 
   // Never overwrite goldens with an unexpected black dump (device-loss / soft-fail).
   if (black && !expectedBlack) {
@@ -276,6 +284,7 @@ async function captureOne(session, fixture, mode) {
       mode: modeTag,
       lognuMin,
       lognuMax,
+      lognuSpan,
       exterior,
       stats,
       timing,
@@ -289,12 +298,39 @@ async function captureOne(session, fixture, mode) {
     };
   }
 
+  // Flat exterior (unique≤1 or lognu span≤1e-12) is not a useful golden — do not write.
+  if (flat) {
+    console.warn(`  skip write (flat exterior): ${filename}  ${meta}`);
+    return {
+      id,
+      filename,
+      width: raw.width,
+      height: raw.height,
+      maxIters: raw.maxIters,
+      mode: modeTag,
+      lognuMin,
+      lognuMax,
+      lognuSpan,
+      exterior,
+      stats,
+      timing,
+      outPath,
+      flat: true,
+      black,
+      expectedBlack,
+      cpuMs,
+      gpuMs,
+      refMs,
+      blaMs,
+      error: flatSpan
+        ? `flat lognu span=${spanStr} (≤1e-12)`
+        : 'flat exterior (unique≤1)',
+    };
+  }
+
   fs.writeFileSync(outPath, gray8ToPngBuffer(gray, raw.width, raw.height));
   console.log(`  wrote ${path.relative(ROOT, outPath)}  ${meta}`);
 
-  if (flat) {
-    console.warn('  warn: flat exterior (unique≤1) — not a useful golden');
-  }
   if (black && expectedBlack) {
     console.log('  note: expected all-interior soft-step marker');
   }
@@ -308,11 +344,12 @@ async function captureOne(session, fixture, mode) {
     mode: modeTag,
     lognuMin,
     lognuMax,
+    lognuSpan,
     exterior,
     stats,
     timing,
     outPath,
-    flat,
+    flat: false,
     black,
     expectedBlack,
     cpuMs,
@@ -333,18 +370,25 @@ function loadTimings() {
   }
 }
 
-/** Merge successful captures into screenshots/timings.json: { id: { MODE: { cpu, gpu, ref?, bla? } } }. */
+/** Merge captures into timings.json (includes failed flats for diagnosis). */
 function writeTimings(results) {
   const timings = loadTimings();
   for (const r of results) {
-    if (r.error) continue;
     if (!timings[r.id]) timings[r.id] = {};
-    timings[r.id][r.mode] = {
+    const entry = {
       cpu: r.cpuMs | 0,
       gpu: r.gpuMs | 0,
       ref: r.refMs | 0,
       bla: r.blaMs | 0,
+      lognuMin: r.lognuMin,
+      lognuMax: r.lognuMax,
+      lognuSpan: r.lognuSpan,
+      unique: r.stats?.unique,
+      exterior: r.exterior,
     };
+    if (r.error) entry.error = r.error;
+    if (r.flat) entry.flat = true;
+    timings[r.id][r.mode] = entry;
   }
   const outPath = path.join(OUT_DIR, 'timings.json');
   fs.writeFileSync(outPath, JSON.stringify(timings, null, 2) + '\n');
@@ -487,8 +531,8 @@ async function main() {
 
   writeTimings(results);
 
-  const failed = results.filter((r) => r.error);
-  const flat = results.filter((r) => !r.error && r.flat);
+  const failed = results.filter((r) => r.error && !r.flat);
+  const flat = results.filter((r) => r.flat);
   const blackUnexpected = results.filter((r) => !r.error && r.black && !r.expectedBlack);
   const blackExpected = results.filter((r) => !r.error && r.black && r.expectedBlack);
 

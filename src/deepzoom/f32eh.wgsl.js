@@ -1,6 +1,7 @@
 /**
  * f32eh: f32 mantissa + f16 base-2 exponent (requires enable f16).
- * Public ops mirror f32 helpers: add / sub / mul / div / mul_f.
+ * Used for mid-deep extended σ while scale > F32EI_DEPTH_THRESHOLD (1e-151).
+ * Deeper zooms use f32ei (i32 exp). Public ops mirror f32 helpers.
  * Shaders use `f32e` via `alias f32e = f32eh`.
  */
 

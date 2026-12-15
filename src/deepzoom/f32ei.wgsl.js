@@ -1,6 +1,7 @@
 /**
  * f32ei: f32 mantissa + i32 base-2 exponent (no bitcast).
- * Used when shader-f16 is unavailable. Same math as f32eh.
+ * Used when shader-f16 is unavailable, and for deep extended σ
+ * (scale ≤ F32EI_DEPTH_THRESHOLD = 1e-151). Same math as f32eh.
  * Shaders use `f32e` via `alias f32e = f32ei`.
  */
 

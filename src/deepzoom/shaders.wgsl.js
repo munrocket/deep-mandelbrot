@@ -37,6 +37,13 @@ import {
  */
 export const EXTENDED_SCALE_THRESHOLD = 5e-18;
 
+/**
+ * At/below this σ, prefer f32ei (i32 exp) over f32eh (f16 exp) even when
+ * shader-f16 is available. Soft PT intermediates stress f16 exp earlier than
+ * the ±2048 exact-int cliff; switch at 1e-151 for headroom.
+ */
+export const F32EI_DEPTH_THRESHOLD = 1e-151;
+
 /** Must match `@workgroup_size` in COMPUTE_SHADER / COMPUTE_SHADER_EXT. */
 export const WORKGROUP_X = 8;
 export const WORKGROUP_Y = 8;
@@ -397,17 +404,16 @@ fn cs_main(
     }
 
     // Glitch: |Z+W|² < 2 |W|²  ⟺  |Z|² + 2 Re(Z·W) < |W|²
-    // Evaluate in SCALAR so sf2==0 (s subnormal) still rebases.
-    // Skip glitch/tiny-Z rebase while soft — |W|≪|Z| makes tests noisy and
-    // can zero w (solid black at σ ≲ 1e-45). Orbit-end rebase still allowed.
+    // Evaluate in SCALAR so sf2==0 (s subnormal) still rebases — including while
+    // soft (ultra-deep σ). Black-diamond keep_w avoids zeroing a live w.
     var resume_at_z1 = false;
     let z2 = dot(Z, Z);
     let reZW: SCALAR = add(mul_f(Wx, Z.x), mul_f(Wy, Z.y));
     let lhs: SCALAR = add(from_f32(z2), mul_f(reZW, 2.0));
     // Conservative Pauldelbrot: |Z+W|² < G |Z|² with G=1e-2 (tiny Z only).
     let want_rebase = (m + 1u >= u.orbit_len)
-      || (!soft && soft_lt_s(lhs, W2))
-      || (!soft && z2 > 0.0 && z2 < 1.0e-8 && soft_lt_s(z2_soft, from_f32(z2 * 1.0e-2)));
+      || soft_lt_s(lhs, W2)
+      || (z2 > 0.0 && z2 < 1.0e-8 && soft_lt_s(z2_soft, from_f32(z2 * 1.0e-2)));
     if (want_rebase) {
       rebase_count = rebase_count + 1u;
       let zl_s: SCALAR = sqrt_e(z2_soft);
@@ -690,12 +696,12 @@ fn fs_present(in: VSOut) -> @location(0) vec4f {
 
 /**
  * Build compute (f32 + f32e) and present WGSL for one coloring mode.
+ * Extended always includes f32ei; with f16 also builds f32eh for mid-deep σ.
  * @param {string} [coloringId]
- * @param {{ f16?: boolean }} [opts]  hasF16 → f32eh, else f32ei (alias f32e)
+ * @param {{ f16?: boolean }} [opts]
  */
 export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false } = {}) {
   const color = resolveColoring(coloringId);
-  const arithExt = f16 ? buildArithF32eh() : buildArithF32ei();
   return {
     id: color.id,
     format: color.format,
@@ -703,7 +709,10 @@ export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false } = {}
     bytesPerPixel: 8,
     f16: !!f16,
     compute: buildComputeShader(ARITH_F32, color, { ext: false }),
-    computeExt: buildComputeShader(arithExt, color, { ext: true, f16: !!f16 }),
+    computeExt: buildComputeShader(buildArithF32ei(), color, { ext: true, f16: false }),
+    computeExtF16: f16
+      ? buildComputeShader(buildArithF32eh(), color, { ext: true, f16: true })
+      : null,
     present: PRESENT_SHELL.replace('__COLORIZE__', presentFor(color)),
   };
 }

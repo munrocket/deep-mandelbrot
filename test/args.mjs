@@ -13,13 +13,22 @@ export function onlyIds(raw) {
     : null;
 }
 
+/** Band from id prefix: `l3-spine` → `L3`. */
+export function bandFromId(fixtureOrId) {
+  const id = typeof fixtureOrId === 'string'
+    ? fixtureOrId
+    : String(fixtureOrId?.id || '');
+  const m = /^l(\d+)\b/i.exec(id);
+  return m ? `L${Number(m[1])}` : '';
+}
+
 /**
  * Match --only tokens: exact fixture id, or band shorthand (`l1` / `L1` → band L1).
  */
 export function fixtureMatchesOnly(fixture, tokens) {
   if (!tokens || !tokens.length) return true;
   const id = String(fixture.id || '');
-  const band = String(fixture.band || '').toUpperCase();
+  const band = bandFromId(fixture);
   for (const raw of tokens) {
     const t = String(raw).trim();
     if (!t) continue;

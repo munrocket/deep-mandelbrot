@@ -12,7 +12,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { decodePngGray } from './packing.mjs';
-import { arg, filterFixtures, onlyIds } from '../args.mjs';
+import { arg, bandFromId, filterFixtures, onlyIds } from '../args.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
@@ -111,12 +111,18 @@ function comparePair(fixture) {
   if (tBla && tPt && tBla.gpuMs > 0 && tPt.gpuMs > 0) {
     const ratio = tPt.gpuMs / tBla.gpuMs;
     speedNote = `gpu PT/BLA=${ratio.toFixed(2)}x (BLA ${tBla.gpuMs}ms, PT ${tPt.gpuMs}ms)`;
-    const band = String(fixture.band || '');
+    const band = bandFromId(fixture);
     const bandNum = /^L(\d+)/i.test(band) ? Number(RegExp.$1) : 0;
-    if (bandNum >= 3 && ratio + 1e-9 < SPEED_MIN) {
+    // Soft-s from the first iter (σ ≲ 2^-126 ≈ 1e-38) disables BLA skips — BLA≈PT expected.
+    const scale = Number(fixture.scale);
+    const softFromStart =
+      Number.isFinite(scale) && scale > 0 && scale < 1e-38;
+    if (bandNum >= 3 && !softFromStart && ratio + 1e-9 < SPEED_MIN) {
       errors.push(
         `BLA not faster enough: PT/BLA gpu ${ratio.toFixed(2)}x < ${SPEED_MIN} at ${band || 'L3+'}`,
       );
+    } else if (softFromStart && ratio + 1e-9 < SPEED_MIN) {
+      speedNote += ' (soft σ — BLA speed gate skipped)';
     }
   }
 

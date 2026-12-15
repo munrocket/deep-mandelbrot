@@ -1,6 +1,6 @@
 # Glitch ladder fixtures
 
-Progressive Mandelbrot deep-zoom POIs (L1 easy → L6 ~1e-146).
+Progressive Mandelbrot deep-zoom POIs (L1 easy → L9 ~1e-250).
 
 ## Files
 

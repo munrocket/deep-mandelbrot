@@ -1,198 +1,367 @@
 {
   "l1-spine": {
     "BLA": {
-      "cpu": 2159,
-      "gpu": 620,
-      "ref": 291,
-      "bla": 1621
+      "cpu": 1873,
+      "gpu": 451,
+      "ref": 271,
+      "bla": 1392,
+      "lognuMin": 37.5,
+      "lognuMax": 41.21875,
+      "lognuSpan": 3.71875,
+      "unique": 39,
+      "exterior": 19200
     },
     "PT": {
-      "cpu": 340,
-      "gpu": 375,
-      "ref": 185,
-      "bla": 19
+      "cpu": 438,
+      "gpu": 995,
+      "ref": 312,
+      "bla": 18,
+      "lognuMin": 37.5,
+      "lognuMax": 41.21875,
+      "lognuSpan": 3.71875,
+      "unique": 39,
+      "exterior": 19200
     }
   },
   "l1-seahorse": {
     "BLA": {
-      "cpu": 686,
-      "gpu": 107,
-      "ref": 215,
-      "bla": 403
+      "cpu": 512,
+      "gpu": 766,
+      "ref": 168,
+      "bla": 264,
+      "lognuMin": 40,
+      "lognuMax": 42.59375,
+      "lognuSpan": 2.59375,
+      "unique": 47,
+      "exterior": 19200
     },
     "PT": {
-      "cpu": 1914,
-      "gpu": 67,
-      "ref": 1506,
-      "bla": 40
+      "cpu": 149,
+      "gpu": 40,
+      "ref": 116,
+      "bla": 0,
+      "lognuMin": 40,
+      "lognuMax": 41.6875,
+      "lognuSpan": 1.6875,
+      "unique": 46,
+      "exterior": 19200
     }
   },
   "l2-spine": {
     "BLA": {
-      "cpu": 557,
-      "gpu": 934,
-      "ref": 402,
-      "bla": 142
+      "cpu": 534,
+      "gpu": 3645,
+      "ref": 294,
+      "bla": 164,
+      "lognuMin": 51.15625,
+      "lognuMax": 51.6875,
+      "lognuSpan": 0.53125,
+      "unique": 18,
+      "exterior": 19200
     },
     "PT": {
-      "cpu": 452,
-      "gpu": 867,
-      "ref": 409,
-      "bla": 0
-    }
-  },
-  "l2-elephant": {
-    "BLA": {
-      "cpu": 212,
-      "gpu": 10,
-      "ref": 128,
-      "bla": 81
-    },
-    "PT": {
-      "cpu": 130,
-      "gpu": 9,
-      "ref": 90,
-      "bla": 3
+      "cpu": 473,
+      "gpu": 3230,
+      "ref": 454,
+      "bla": 0,
+      "lognuMin": 51.15625,
+      "lognuMax": 51.6875,
+      "lognuSpan": 0.53125,
+      "unique": 18,
+      "exterior": 19200
     }
   },
   "l2-bla": {
     "BLA": {
-      "cpu": 541,
-      "gpu": 2190,
-      "ref": 373,
-      "bla": 151
+      "cpu": 536,
+      "gpu": 4796,
+      "ref": 307,
+      "bla": 137,
+      "lognuMin": 41.9375,
+      "lognuMax": 57.375,
+      "lognuSpan": 15.4375,
+      "unique": 153,
+      "exterior": 18776
     },
     "PT": {
-      "cpu": 403,
-      "gpu": 2135,
-      "ref": 357,
-      "bla": 0
-    }
-  },
-  "l2-rot": {
-    "BLA": {
-      "cpu": 502,
-      "gpu": 1333,
-      "ref": 336,
-      "bla": 151
-    },
-    "PT": {
-      "cpu": 787,
-      "gpu": 1288,
-      "ref": 743,
-      "bla": 0
+      "cpu": 207,
+      "gpu": 5718,
+      "ref": 193,
+      "bla": 0,
+      "lognuMin": 41.9375,
+      "lognuMax": 57.375,
+      "lognuSpan": 15.4375,
+      "unique": 153,
+      "exterior": 18776
     }
   },
   "l3-spine": {
     "BLA": {
-      "cpu": 695,
-      "gpu": 3127,
-      "ref": 520,
-      "bla": 152
+      "cpu": 901,
+      "gpu": 10421,
+      "ref": 690,
+      "bla": 143,
+      "lognuMin": 56.46875,
+      "lognuMax": 59.25,
+      "lognuSpan": 2.78125,
+      "unique": 39,
+      "exterior": 19200
     },
     "PT": {
-      "cpu": 1120,
-      "gpu": 3078,
-      "ref": 1072,
-      "bla": 0
+      "cpu": 404,
+      "gpu": 10507,
+      "ref": 396,
+      "bla": 0,
+      "lognuMin": 56.46875,
+      "lognuMax": 59.25,
+      "lognuSpan": 2.78125,
+      "unique": 39,
+      "exterior": 19200
     }
   },
   "l3-bla": {
     "BLA": {
-      "cpu": 379,
-      "gpu": 1223,
-      "ref": 260,
-      "bla": 108
+      "cpu": 654,
+      "gpu": 4162,
+      "ref": 326,
+      "bla": 289,
+      "lognuMin": 52.6875,
+      "lognuMax": 53.09375,
+      "lognuSpan": 0.40625,
+      "unique": 14,
+      "exterior": 19200
     },
     "PT": {
-      "cpu": 382,
-      "gpu": 1180,
-      "ref": 333,
-      "bla": 0
+      "cpu": 342,
+      "gpu": 3853,
+      "ref": 305,
+      "bla": 0,
+      "lognuMin": 52.6875,
+      "lognuMax": 53.09375,
+      "lognuSpan": 0.40625,
+      "unique": 14,
+      "exterior": 19200
     }
   },
   "l4-spine": {
     "BLA": {
-      "cpu": 6966,
-      "gpu": 11940,
-      "ref": 1374,
-      "bla": 5149
+      "cpu": 654,
+      "gpu": 38793,
+      "ref": 408,
+      "bla": 200,
+      "lognuMin": 59.21875,
+      "lognuMax": 63.75,
+      "lognuSpan": 4.53125,
+      "unique": 108,
+      "exterior": 18639
     },
     "PT": {
-      "cpu": 2184,
-      "gpu": 11721,
-      "ref": 1328,
-      "bla": 545
+      "cpu": 714,
+      "gpu": 38939,
+      "ref": 586,
+      "bla": 76,
+      "lognuMin": 59.21875,
+      "lognuMax": 63.75,
+      "lognuSpan": 4.53125,
+      "unique": 108,
+      "exterior": 18639
     }
   },
   "l5-rust": {
     "BLA": {
-      "cpu": 1482,
-      "gpu": 1032,
-      "ref": 369,
-      "bla": 880
+      "cpu": 791,
+      "gpu": 1920,
+      "ref": 247,
+      "bla": 500,
+      "lognuMin": 46.8125,
+      "lognuMax": 47.1875,
+      "lognuSpan": 0.375,
+      "unique": 13,
+      "exterior": 19200
     },
     "PT": {
-      "cpu": 353,
-      "gpu": 541,
-      "ref": 259,
-      "bla": 17
+      "cpu": 540,
+      "gpu": 1712,
+      "ref": 532,
+      "bla": 0,
+      "lognuMin": 46.8125,
+      "lognuMax": 47.28125,
+      "lognuSpan": 0.46875,
+      "unique": 14,
+      "exterior": 19200
     }
   },
   "l6-rust": {
     "BLA": {
-      "cpu": 2112,
-      "gpu": 1207,
-      "ref": 515,
-      "bla": 1327
+      "cpu": 311,
+      "gpu": 3427,
+      "ref": 256,
+      "bla": 46,
+      "lognuMin": 50.03125,
+      "lognuMax": 50.375,
+      "lognuSpan": 0.34375,
+      "unique": 12,
+      "exterior": 19200
     },
     "PT": {
-      "cpu": 465,
-      "gpu": 1118,
-      "ref": 333,
-      "bla": 20
+      "cpu": 1767,
+      "gpu": 3356,
+      "ref": 1758,
+      "bla": 0,
+      "lognuMin": 50.03125,
+      "lognuMax": 50.375,
+      "lognuSpan": 0.34375,
+      "unique": 12,
+      "exterior": 19200
     }
   },
   "l7-rust": {
     "BLA": {
-      "cpu": 14486,
-      "gpu": 123,
-      "ref": 0,
-      "bla": 0
+      "cpu": 149,
+      "gpu": 146,
+      "ref": 134,
+      "bla": 1,
+      "lognuMin": 37.5,
+      "lognuMax": 37.59375,
+      "lognuSpan": 0.09375,
+      "unique": 4,
+      "exterior": 19200
     },
     "PT": {
-      "cpu": 18,
-      "gpu": 98,
-      "ref": 0,
-      "bla": 0
+      "cpu": 74,
+      "gpu": 183,
+      "ref": 63,
+      "bla": 5,
+      "lognuMin": 37.5,
+      "lognuMax": 37.59375,
+      "lognuSpan": 0.09375,
+      "unique": 4,
+      "exterior": 19200
     }
   },
   "l8-vp": {
     "BLA": {
-      "cpu": 5265,
-      "gpu": 7187,
-      "ref": 3215,
-      "bla": 1769
+      "cpu": 1824,
+      "gpu": 4256,
+      "ref": 429,
+      "bla": 1221,
+      "lognuMin": 49.25,
+      "lognuMax": 49.46875,
+      "lognuSpan": 0.21875,
+      "unique": 8,
+      "exterior": 19200
     },
     "PT": {
-      "cpu": 1861,
-      "gpu": 6686,
-      "ref": 1563,
-      "bla": 21
+      "cpu": 652,
+      "gpu": 4681,
+      "ref": 332,
+      "bla": 110,
+      "lognuMin": 49.25,
+      "lognuMax": 49.46875,
+      "lognuSpan": 0.21875,
+      "unique": 8,
+      "exterior": 19200
     }
   },
-  "l7-vp": {
+  "l1-bla": {
     "BLA": {
-      "cpu": 1356,
-      "gpu": 880,
-      "ref": 438,
-      "bla": 714
+      "cpu": 559,
+      "gpu": 289,
+      "ref": 0,
+      "bla": 0,
+      "lognuMin": 0,
+      "lognuMax": 0,
+      "lognuSpan": 0,
+      "unique": 1,
+      "exterior": 0,
+      "error": "unexpected black screen (not written)"
     },
     "PT": {
-      "cpu": 417,
-      "gpu": 1054,
-      "ref": 315,
-      "bla": 8
+      "cpu": 272,
+      "gpu": 285,
+      "ref": 0,
+      "bla": 0,
+      "lognuMin": 0,
+      "lognuMax": 0,
+      "lognuSpan": 0,
+      "unique": 1,
+      "exterior": 0,
+      "error": "unexpected black screen (not written)"
+    }
+  },
+  "l2-elephant": {
+    "BLA": {
+      "cpu": 495,
+      "gpu": 550,
+      "ref": 145,
+      "bla": 297,
+      "lognuMin": 19.53125,
+      "lognuMax": 31.734375,
+      "lognuSpan": 12.203125,
+      "unique": 217,
+      "exterior": 19200
+    },
+    "PT": {
+      "cpu": 83,
+      "gpu": 94,
+      "ref": 63,
+      "bla": 2,
+      "lognuMin": 19.53125,
+      "lognuMax": 31.734375,
+      "lognuSpan": 12.203125,
+      "unique": 217,
+      "exterior": 19200
+    }
+  },
+  "l2-rot": {
+    "BLA": {
+      "cpu": 549,
+      "gpu": 4845,
+      "ref": 245,
+      "bla": 145,
+      "lognuMin": 39.375,
+      "lognuMax": 55.5625,
+      "lognuSpan": 16.1875,
+      "unique": 232,
+      "exterior": 17487
+    },
+    "PT": {
+      "cpu": 462,
+      "gpu": 4634,
+      "ref": 426,
+      "bla": 0,
+      "lognuMin": 39.375,
+      "lognuMax": 55.5625,
+      "lognuSpan": 16.1875,
+      "unique": 232,
+      "exterior": 17487
+    }
+  },
+  "l9-vp": {
+    "BLA": {
+      "cpu": 1335,
+      "gpu": 60895,
+      "ref": 0,
+      "bla": 0,
+      "lognuMin": 0,
+      "lognuMax": 0,
+      "lognuSpan": 0,
+      "unique": 1,
+      "exterior": 0,
+      "error": "unexpected black screen (not written)"
+    },
+    "PT": {
+      "cpu": 532,
+      "gpu": 41712,
+      "ref": 353,
+      "bla": 29,
+      "lognuMin": 61.8125,
+      "lognuMax": 61.8125,
+      "lognuSpan": 0,
+      "unique": 1,
+      "exterior": 19200,
+      "error": "flat lognu span=0.000e+0 (≤1e-12)",
+      "flat": true
     }
   }
 }

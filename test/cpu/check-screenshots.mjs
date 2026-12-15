@@ -49,7 +49,6 @@ function checkFixture(fixture) {
   const file = `${id}-BLA.png`;
   const full = path.join(DIR, file);
   const errors = [];
-
   if (!fs.existsSync(full)) {
     return { id, ok: false, errors: [`missing ${path.relative(ROOT, full)}`], points: 0 };
   }

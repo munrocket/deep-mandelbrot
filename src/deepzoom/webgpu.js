@@ -21,6 +21,7 @@
 import {
   buildShaders,
   EXTENDED_SCALE_THRESHOLD,
+  F32EI_DEPTH_THRESHOLD,
   WORKGROUP_X,
   WORKGROUP_Y,
 } from './shaders.wgsl.js';
@@ -69,6 +70,11 @@ function useExtendedScale(scale) {
   return scale > 0 && scale < EXTENDED_SCALE_THRESHOLD;
 }
 
+/** Prefer f32eh only while extended and still above the deep i32-exp gate. */
+function useF32ehExp(scale, canF16) {
+  return canF16 && useExtendedScale(scale) && scale > F32EI_DEPTH_THRESHOLD;
+}
+
 export async function createRenderer(canvas) {
   if (!navigator.gpu) {
     throw new Error('WebGPU is not available in this browser');
@@ -82,7 +88,8 @@ export async function createRenderer(canvas) {
 
   // Timestamp-query feature is available on the adapter but not requested by default:
   // enabling it can change backend scheduling; turn on later via a dedicated profiler path.
-  // Prefer f32eh (f32 mantissa + f16 exp); fall back to f32ei (f32 + i32 exp).
+  // Prefer f32eh mid-deep when shader-f16 exists; f32ei at/below 1e-151 (and
+  // whenever f16 is unavailable). See F32EI_DEPTH_THRESHOLD.
   const requiredFeatures = [];
   if (adapter.features.has('shader-f16')) {
     requiredFeatures.push('shader-f16');
@@ -183,15 +190,20 @@ export async function createRenderer(canvas) {
 
   let computeModule;
   let computeModuleExt;
+  let computeModuleExtF16;
   let presentModule;
   let computePipeline;
   let computePipelineExt;
+  let computePipelineExtF16;
   let presentPipeline;
 
   async function rebuildPipelines(nextBuilt) {
     device.pushErrorScope('validation');
     computeModule = device.createShaderModule({ code: nextBuilt.compute });
     computeModuleExt = device.createShaderModule({ code: nextBuilt.computeExt });
+    computeModuleExtF16 = nextBuilt.computeExtF16
+      ? device.createShaderModule({ code: nextBuilt.computeExtF16 })
+      : null;
     presentModule = device.createShaderModule({ code: nextBuilt.present });
 
     computePipeline = await device.createComputePipelineAsync({
@@ -202,6 +214,12 @@ export async function createRenderer(canvas) {
       layout: 'auto',
       compute: { module: computeModuleExt, entryPoint: 'cs_main' },
     });
+    computePipelineExtF16 = computeModuleExtF16
+      ? await device.createComputePipelineAsync({
+        layout: 'auto',
+        compute: { module: computeModuleExtF16, entryPoint: 'cs_main' },
+      })
+      : null;
 
     presentPipeline = await device.createRenderPipelineAsync({
       layout: 'auto',
@@ -215,11 +233,9 @@ export async function createRenderer(canvas) {
     });
 
     const pipelineErr = await device.popErrorScope();
-    const infos = await Promise.all([
-      computeModule.getCompilationInfo(),
-      computeModuleExt.getCompilationInfo(),
-      presentModule.getCompilationInfo(),
-    ]);
+    const modules = [computeModule, computeModuleExt, presentModule];
+    if (computeModuleExtF16) modules.push(computeModuleExtF16);
+    const infos = await Promise.all(modules.map((m) => m.getCompilationInfo()));
     const shaderMsgs = infos
       .flatMap((info) => info.messages)
       .filter((m) => m.type !== 'info')
@@ -234,6 +250,12 @@ export async function createRenderer(canvas) {
     if (shaderMsgs) {
       console.warn('WGSL compilation messages:\n' + shaderMsgs);
     }
+  }
+
+  function extPipelineForScale(scale) {
+    return useF32ehExp(scale, hasF16) && computePipelineExtF16
+      ? computePipelineExtF16
+      : computePipelineExt;
   }
 
   await rebuildPipelines(built);
@@ -678,11 +700,14 @@ export async function createRenderer(canvas) {
       ? frame.pixelScale
       : Math.max(Math.abs(hx), Math.abs(hy), 1e-300);
     const inv = 1 / scale;
+    const extended = useExtendedScale(scale);
     return {
       orbitLen,
       blaEnabled,
       scale,
-      extended: useExtendedScale(scale),
+      extended,
+      /** Mid-deep f16 exp; false → f32ei (no f16 or σ ≤ 1e-151). */
+      extF16: useF32ehExp(scale, hasF16),
       center: [frame.center[0] * inv, frame.center[1] * inv],
       size: [hx * inv, hy * inv],
       squareRadius: frame.squareRadius != null ? frame.squareRadius : 65536,
@@ -866,10 +891,10 @@ export async function createRenderer(canvas) {
     pendingScreenClear = false;
   }
 
-  function getComputeBindGroup(extended, storeView, prevView, lastFrameView, uboSlot) {
+  function getComputeBindGroup(extended, extF16, storeView, prevView, lastFrameView, uboSlot) {
     const slot = uboSlot % COMPUTE_UNIFORM_SLOTS;
     const key = [
-      extended ? '1' : '0',
+      extended ? (extF16 ? 'h' : 'i') : '0',
       viewCacheId(storeView),
       viewCacheId(prevView),
       viewCacheId(lastFrameView),
@@ -877,8 +902,11 @@ export async function createRenderer(canvas) {
     ].join('|');
     let bg = computeBindGroupCache.get(key);
     if (bg) return bg;
+    const pipeline = !extended
+      ? computePipeline
+      : (extF16 && computePipelineExtF16 ? computePipelineExtF16 : computePipelineExt);
     bg = device.createBindGroup({
-      layout: (extended ? computePipelineExt : computePipeline).getBindGroupLayout(0),
+      layout: pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: computeUniformBuffers[slot] } },
         { binding: 1, resource: { buffer: orbitBuffer } },
@@ -1038,7 +1066,7 @@ export async function createRenderer(canvas) {
     });
 
     const bindGroup = getComputeBindGroup(
-      prep.extended, storeView, prevView, lastFrameView, slot,
+      prep.extended, prep.extF16, storeView, prevView, lastFrameView, slot,
     );
 
     let passDesc;
@@ -1062,7 +1090,9 @@ export async function createRenderer(canvas) {
     const pass = passDesc
       ? encoder.beginComputePass(passDesc)
       : encoder.beginComputePass();
-    pass.setPipeline(prep.extended ? computePipelineExt : computePipeline);
+    pass.setPipeline(
+      prep.extended ? extPipelineForScale(prep.scale) : computePipeline,
+    );
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(
       Math.ceil(dispatchW / WORKGROUP_X),
