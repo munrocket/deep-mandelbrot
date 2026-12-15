@@ -63,6 +63,11 @@
   let persistUrl = () => {};
   /** Phone / iPad zoom-out control (assigned in onMount). */
   let onMobileZoomOut = () => {};
+  /** GPU watchdog loss overlay (assigned handler in onMount). */
+  let gpuLostOpen = false;
+  let gpuLostMessage = '';
+  let gpuRetrying = false;
+  let onRetryGpu = () => {};
 
   // Console capture: ?export=lognu forces 160×120 and locks hash #mode (skip auto-BLA).
   const searchParams = typeof location !== 'undefined'
@@ -146,6 +151,12 @@
     let drawGen = 0;
     /** True while a single draw() worker is running (incl. draining after cancel). */
     let drawInFlight = false;
+    /** Idempotent shutdown after GPU watchdog kill. */
+    let deviceLostMarked = false;
+    /** True while computePassAsync is between submit and fence (skip present on mobile). */
+    let computeTileInFlight = false;
+    /** Last time aim stopped changing (for settle-before-full-res on mobile). */
+    let aimStableSince = performance.now();
     /** Latest-wins: another draw needed after the current worker exits. */
     let needsDraw = false;
     /** aimKey of the last fully completed progressive frame (empty until first finish). */
@@ -466,11 +477,13 @@
      * start draw only when idle (finally restarts if needsDraw).
      */
     scheduleDraw = () => {
-      if (!renderer || dead) return;
+      if (!renderer || dead || deviceLostMarked || renderer.lost) return;
       clearTimeout(redrawTimer);
       needsDraw = true;
       if (drawInFlight) {
+        // Cancel storm: reset settle clock so stride 4/1 waits for a quiet window.
         drawGen += 1;
+        aimStableSince = performance.now();
         return;
       }
       needsDraw = false;
@@ -552,6 +565,10 @@
         squareRadius: 65536.0,
       });
       await renderer.device.queue.onSubmittedWorkDone();
+      if (deviceLostMarked || (renderer && renderer.lost)) {
+        markDeviceLost(renderer && renderer.lostReason ? renderer.lostReason : 'GPU device lost');
+        throw new Error(renderer && renderer.lostReason ? renderer.lostReason : 'GPU device lost');
+      }
       const winner = await renderer.readWinner();
 
       if (!winner || !(winner.maxIter > 0)) {
@@ -607,12 +624,97 @@
     }
 
     function markDeviceLost(reason) {
+      if (deviceLostMarked) return;
+      deviceLostMarked = true;
       const msg = String(reason || 'GPU device lost');
       try {
         window.__gpuDeviceLost = { reason: msg };
       } catch { /* ignore */ }
       console.error('GPU device lost:', msg);
+      // Stop rAF immediately — finish() throws every frame after loss and freezes
+      // mobile tabs so even reload fails until the tab is discarded.
+      // User retries via overlay (recreates GPU only; keeps preparedCache/aim).
+      if (presentRaf) {
+        cancelAnimationFrame(presentRaf);
+        presentRaf = 0;
+      }
+      computeTileInFlight = false;
+      drawGen += 1;
+      needsDraw = false;
+      showTiming = 'GPU lost';
+      gpuLostMessage = msg;
+      gpuLostOpen = true;
+      gpuRetrying = false;
     }
+
+    /**
+     * Recreate WebGPU device + pipelines only. Keep aim, cachedOrigin,
+     * pendingWinner, preparedCache (orbit/BLA) so retry skips scout/CPU prep.
+     */
+    async function retryAfterGpuLoss() {
+      if (dead || gpuRetrying) return;
+      gpuRetrying = true;
+      gpuLostMessage = 'Retrying…';
+      try {
+        if (presentRaf) {
+          cancelAnimationFrame(presentRaf);
+          presentRaf = 0;
+        }
+        const old = renderer;
+        renderer = null;
+        if (old) {
+          try { old.destroy(); } catch { /* ignore */ }
+        }
+        // GPU textures are gone; CPU caches stay.
+        screenReady = false;
+        screenAim = null;
+        preferProgressive = true;
+
+        renderer = await createRenderer(gpuCanvas);
+        if (dead) {
+          renderer.destroy();
+          renderer = null;
+          return;
+        }
+        // Allow applyColoring / scheduleDraw (they guard on deviceLostMarked).
+        deviceLostMarked = false;
+        const ok = await applyColoring(coloring);
+        if (dead) {
+          renderer.destroy();
+          renderer = null;
+          return;
+        }
+        if (!ok || renderer.lost) {
+          throw new Error(renderer && renderer.lostReason
+            ? renderer.lostReason
+            : 'GPU still unavailable');
+        }
+        renderer.device.lost.then((info) => {
+          if (dead) return;
+          markDeviceLost((info && info.message) || 'GPU device lost');
+        });
+        gpuLostOpen = false;
+        gpuLostMessage = '';
+        try { delete window.__gpuDeviceLost; } catch { /* ignore */ }
+        showTiming = '…';
+        presentRaf = requestAnimationFrame(presentLoop);
+        // Keep preparedCache / cachedOrigin / aim — draw reuses orbit+BLA.
+        scheduleDraw();
+      } catch (err) {
+        console.error('GPU retry failed:', err);
+        gpuLostOpen = true;
+        gpuLostMessage = 'Still unavailable — try again in a moment';
+        showTiming = 'GPU lost';
+        deviceLostMarked = true;
+        if (renderer) {
+          try { renderer.destroy(); } catch { /* ignore */ }
+          renderer = null;
+        }
+      } finally {
+        gpuRetrying = false;
+      }
+    }
+    onRetryGpu = () => { retryAfterGpuLoss(); };
 
     function prepareForOrigin(origin, imax, dig, viewAim = aim) {
       return prepareView(viewAim, imax, {
@@ -657,39 +759,56 @@
 
     /** One present with fresh displayAim + time (keeps coloring alive between GPU waits). */
     function presentOnce(now = performance.now()) {
-      if (!renderer || dead) return;
-      updateDisplayAim(now);
-      const mode = resolvePresentMode();
-      const disp = displayAim || floatAim(aim);
-      const prevA = mode === PRESENT_MODE_TRANSITION
-        ? (prevScreenAim || transitionFrom || disp)
-        : disp;
-      const nextA = mode === PRESENT_MODE_TRANSITION
-        ? (screenAim || transitionTo || disp)
-        : disp;
-      // Zoom-out: |hx| grows → draw new wide under, old tight over (shrinking inset).
-      const zoomOut = mode === PRESENT_MODE_TRANSITION
-        && Math.abs(nextA.hx) > Math.abs(prevA.hx);
-      renderer.present({
-        time: now * 0.001,
-        presentMode: mode,
-        displayAim: disp,
-        prevAim: prevA,
-        overlayAim: nextA,
-        zoomOut,
-      });
+      if (!renderer || dead || deviceLostMarked || renderer.lost) return;
+      // Mobile: skip presents while a compute tile is fenced — less Metal queue pressure.
+      if (computeTileInFlight && isCompactTimingUi()) return;
+      try {
+        updateDisplayAim(now);
+        const mode = resolvePresentMode();
+        const disp = displayAim || floatAim(aim);
+        const prevA = mode === PRESENT_MODE_TRANSITION
+          ? (prevScreenAim || transitionFrom || disp)
+          : disp;
+        const nextA = mode === PRESENT_MODE_TRANSITION
+          ? (screenAim || transitionTo || disp)
+          : disp;
+        // Zoom-out: |hx| grows → draw new wide under, old tight over (shrinking inset).
+        const zoomOut = mode === PRESENT_MODE_TRANSITION
+          && Math.abs(nextA.hx) > Math.abs(prevA.hx);
+        renderer.present({
+          time: now * 0.001,
+          presentMode: mode,
+          displayAim: disp,
+          prevAim: prevA,
+          overlayAim: nextA,
+          zoomOut,
+        });
+      } catch (err) {
+        const msg = String(err && err.message ? err.message : err);
+        if (/is lost|DeviceLost|device lost|Unable to finish|InvalidState/i.test(msg)
+          || (renderer && renderer.lost)) {
+          markDeviceLost(renderer && renderer.lostReason ? renderer.lostReason : msg);
+          return;
+        }
+        throw err;
+      }
     }
 
     async function applyColoring(nextId) {
-      if (!renderer || dead) return false;
+      if (!renderer || dead || deviceLostMarked || renderer.lost) return false;
       const id = exportLognu ? 'smooth' : (nextId || 'smooth');
       coloring = id;
       try {
         await renderer.setColoring(id);
         return true;
       } catch (err) {
+        const msg = String(err && err.message ? err.message : err);
+        if (/is lost|DeviceLost|device lost/i.test(msg) || (renderer && renderer.lost)) {
+          markDeviceLost(renderer && renderer.lostReason ? renderer.lostReason : msg);
+          return false;
+        }
         console.error(err);
-        showTiming = String(err.message || err);
+        showTiming = msg;
         return false;
       }
     }
@@ -727,79 +846,87 @@
       if (renderer.resetGpuTiming) renderer.resetGpuTiming();
       // Fixture capture must match full PT (no solid-guess fill).
       const skipInterior = !exportLognu;
+      const stillCurrent = () => !dead && gen === drawGen && renderer && !renderer.lost;
 
-      // Stride 16 — present coarse, then yield for UI.
-      if (dead || gen !== drawGen) return -1;
-      {
+      // Tiled submits (computePassAsync): cancel can land between strips, and
+      // mobile watchdogs no longer see one multi-second deep-zoom CB.
+      async function runStride(stride, opts) {
+        if (!stillCurrent()) return -1;
         const tPass0 = performance.now();
-        renderer.computePass(frame, {
-          stride: 16,
-          reusePrev: false,
-          skipInterior: false,
-          reuseEscaped,
-        });
-        await renderer.device.queue.onSubmittedWorkDone();
-        if (dead || gen !== drawGen) {
-          renderer.finishPass(0);
+        let result;
+        computeTileInFlight = true;
+        try {
+          if (renderer.computePassAsync) {
+            result = await renderer.computePassAsync(frame, opts, stillCurrent);
+          } else {
+            renderer.computePass(frame, opts);
+            await renderer.device.queue.onSubmittedWorkDone();
+            result = { cancelled: false };
+          }
+        } finally {
+          computeTileInFlight = false;
+        }
+        if (!stillCurrent() || (result && result.cancelled)) {
+          if (renderer && !renderer.lost) renderer.finishPass(0);
           return -1;
         }
-        renderer.finishPass(16);
+        renderer.finishPass(stride);
         if (renderer.readGpuTimingMs) await renderer.readGpuTimingMs();
         totalPassMs += performance.now() - tPass0;
+        if (stride === 1) screenReady = true;
         presentOnce();
         await yieldFrame();
+        return 0;
       }
 
-      // Stride 4 — present medium, then yield (cancel before full-res).
-      if (dead || gen !== drawGen) return -1;
-      {
-        const tPass0 = performance.now();
-        renderer.computePass(frame, {
-          stride: 4,
-          reusePrev: true,
-          skipInterior,
-          reuseEscaped,
-        });
-        await renderer.device.queue.onSubmittedWorkDone();
-        if (dead || gen !== drawGen) {
-          renderer.finishPass(0);
-          return -1;
+      if (await runStride(16, {
+        stride: 16,
+        reusePrev: false,
+        skipInterior: false,
+        reuseEscaped,
+      }) < 0) return -1;
+
+      // Mobile tap storms: stay at coarse until aim has been stable ~120ms so
+      // we never enqueue stride 4/1 back-to-back while the user keeps zooming.
+      const SETTLE_MS = 120;
+      if (isCompactTimingUi() && !exportLognu) {
+        const wait = SETTLE_MS - (performance.now() - aimStableSince);
+        if (wait > 0) {
+          await new Promise((r) => setTimeout(r, wait));
+          if (!stillCurrent()) return -1;
+          // Still dirty after settle — bail; finally will restart for latest aim.
+          if (needsDraw || gen !== drawGen) return -1;
         }
-        renderer.finishPass(4);
-        if (renderer.readGpuTimingMs) await renderer.readGpuTimingMs();
-        totalPassMs += performance.now() - tPass0;
-        presentOnce();
-        await yieldFrame();
       }
 
-      // Stride 1 — full-res.
-      if (dead || gen !== drawGen) return -1;
-      {
-        const tPass0 = performance.now();
-        renderer.computePass(frame, {
-          stride: 1,
-          reusePrev: true,
-          skipInterior,
-          reuseEscaped,
-        });
-        await renderer.device.queue.onSubmittedWorkDone();
-        if (dead || gen !== drawGen) {
-          renderer.finishPass(0);
-          return -1;
+      if (await runStride(4, {
+        stride: 4,
+        reusePrev: true,
+        skipInterior,
+        reuseEscaped,
+      }) < 0) return -1;
+
+      if (isCompactTimingUi() && !exportLognu) {
+        const wait = SETTLE_MS - (performance.now() - aimStableSince);
+        if (wait > 0) {
+          await new Promise((r) => setTimeout(r, wait));
+          if (!stillCurrent()) return -1;
+          if (needsDraw || gen !== drawGen) return -1;
         }
-        renderer.finishPass(1);
-        if (renderer.readGpuTimingMs) await renderer.readGpuTimingMs();
-        totalPassMs += performance.now() - tPass0;
-        screenReady = true;
-        presentOnce();
-        await yieldFrame();
       }
+
+      if (await runStride(1, {
+        stride: 1,
+        reusePrev: true,
+        skipInterior,
+        reuseEscaped,
+      }) < 0) return -1;
 
       return totalPassMs;
     }
 
     async function draw() {
-      if (!renderer || dead) return;
+      if (!renderer || dead || deviceLostMarked || renderer.lost) return;
       const gen = ++drawGen;
       drawInFlight = true;
       try {
@@ -825,12 +952,14 @@
       const key = aimKey(snap);
       const sameView = cachedOrigin && cachedAimKey === key;
 
+      // Local only until this progressive finishes — cancel must not ratchet
+      // prevAuto/showIters or the footer/URL drift apart (2M on screen, 172k in hash).
       let autoBase = prevAuto;
       if (!sameView) {
         const peakHint = pendingWinner && pendingWinner.maxIter > 0
           ? pendingWinner.maxIter
           : 0;
-        // Zoom-in: seed probes from last unscaled auto (not multiplied budget).
+        // Zoom-in: seed probes from last *committed* auto (not multiplied budget).
         const hxNow = Math.abs(toNumber(bd(snap.hx)));
         const zoomIn = Number.isFinite(prevHx) && prevHx > 0 && Number.isFinite(hxNow)
           && hxNow > 0 && (hxNow / prevHx) < ZOOM_IN_RATIO;
@@ -842,23 +971,17 @@
           seedIters: zoomIn ? prevAuto : 0,
           peakHint,
         });
-        prevAuto = autoBase;
       }
       // Export (`?export=lognu`): hash iters exactly so fixtures stay reproducible.
       // Interactive: apply user mult; on hash load use exact iters once and set
       // magnifier = hashIters / auto so later +/- stay relative to the heuristic.
       let imax;
+      let hashItersThisDraw = null;
       if (exportItersExact != null) {
         imax = exportItersExact;
       } else if (pendingHashIters != null) {
         imax = pendingHashIters | 0;
-        if (autoBase > 0) {
-          const raw = imax / autoBase;
-          const lo = Math.pow(ITER_STEP, -24);
-          const hi = Math.pow(ITER_STEP, 40);
-          itersMult = Math.max(lo, Math.min(hi, raw));
-        }
-        pendingHashIters = null;
+        hashItersThisDraw = imax;
       } else {
         imax = Math.round(autoBase * itersMult);
       }
@@ -872,8 +995,6 @@
           preparedCache.entry = null;
         }
       }
-      prevIters = imax;
-      showIters = imax;
 
       // Same view + higher imax → skip already-escaped pixels from last frame.
       const refineEscaped = sameView && screenImax > 0 && imax > screenImax && !exportLognu;
@@ -953,6 +1074,19 @@
         }
         const hxCommitted = Math.abs(toNumber(bd(snap.hx)));
         if (Number.isFinite(hxCommitted) && hxCommitted > 0) prevHx = hxCommitted;
+        // Commit iters only after a finished frame so footer ↔ URL stay aligned.
+        if (!sameView) prevAuto = autoBase;
+        if (hashItersThisDraw != null) {
+          if (autoBase > 0) {
+            const raw = hashItersThisDraw / autoBase;
+            const lo = Math.pow(ITER_STEP, -24);
+            const hi = Math.pow(ITER_STEP, 40);
+            itersMult = Math.max(lo, Math.min(hi, raw));
+          }
+          pendingHashIters = null;
+        }
+        prevIters = imax;
+        showIters = imax;
         syncLocLabels(aim);
         clearOverlay();
 
@@ -989,20 +1123,45 @@
       }
       } finally {
         drawInFlight = false;
+        computeTileInFlight = false;
         if (
           !dead
+          && !deviceLostMarked
           && renderer
+          && !renderer.lost
           && !interactiveWarp
           && (needsDraw || (lastDrawnKey && aimKey(aim) !== lastDrawnKey))
         ) {
           needsDraw = false;
-          runDraw();
+          // Coalesce rapid taps so cancel storms collapse to the latest aim.
+          clearTimeout(redrawTimer);
+          const delay = isCompactTimingUi() ? 100 : 0;
+          if (delay > 0) {
+            redrawTimer = setTimeout(() => {
+              redrawTimer = null;
+              if (
+                !dead
+                && !deviceLostMarked
+                && renderer
+                && !renderer.lost
+                && !drawInFlight
+                && !interactiveWarp
+              ) {
+                runDraw();
+              }
+            }, delay);
+          } else {
+            runDraw();
+          }
         }
       }
     }
 
     function presentLoop(now) {
-      if (dead) return;
+      if (dead || deviceLostMarked || !renderer || renderer.lost) {
+        presentRaf = 0;
+        return;
+      }
       presentRaf = requestAnimationFrame(presentLoop);
       presentOnce(now);
     }
@@ -2198,6 +2357,25 @@
       on:click={onMobileZoomOut}
       aria-label="Zoom out"
     ><span class="zoom-out-glyph">−</span></button>
+    {#if gpuLostOpen}
+      <div class="gpu-lost" role="alertdialog" aria-labelledby="gpu-lost-title" aria-modal="true">
+        <div class="gpu-lost-panel">
+          <h2 id="gpu-lost-title" class="gpu-lost-title">GPU device lost</h2>
+          <p class="gpu-lost-body">
+            Rendering was interrupted — common on phones when zooming before a frame finishes.
+          </p>
+          {#if gpuLostMessage && gpuLostMessage !== 'GPU device lost'}
+            <p class="gpu-lost-detail">{gpuLostMessage}</p>
+          {/if}
+          <button
+            type="button"
+            class="gpu-lost-retry"
+            disabled={gpuRetrying}
+            on:click={onRetryGpu}
+          >{gpuRetrying ? 'Retrying…' : 'Retry'}</button>
+        </div>
+      </div>
+    {/if}
   </div>
 </div>
 
@@ -2284,5 +2462,71 @@
     .zoom-out-btn {
       display: none;
     }
+  }
+
+  .gpu-lost {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1.25rem;
+    background: rgba(0, 0, 0, 0.72);
+    touch-action: manipulation;
+  }
+
+  .gpu-lost-panel {
+    max-width: 22rem;
+    width: 100%;
+    padding: 1.25rem 1.35rem;
+    border: 1px solid #555;
+    background: #0a0a0a;
+    color: #eee;
+    text-align: center;
+  }
+
+  .gpu-lost-title {
+    margin: 0 0 0.55rem;
+    font-size: 1.05rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+
+  .gpu-lost-body {
+    margin: 0 0 0.75rem;
+    font-size: 0.9rem;
+    line-height: 1.4;
+    color: #bbb;
+  }
+
+  .gpu-lost-detail {
+    margin: 0 0 0.85rem;
+    font-size: 0.75rem;
+    line-height: 1.35;
+    color: #888;
+    word-break: break-word;
+  }
+
+  .gpu-lost-retry {
+    display: inline-block;
+    margin: 0;
+    padding: 0.55rem 1.35rem;
+    border: 1px solid #888;
+    background: #111;
+    color: #fff;
+    font-size: 0.95rem;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .gpu-lost-retry:active:not(:disabled) {
+    background: #1a1a1a;
+  }
+
+  .gpu-lost-retry:disabled {
+    opacity: 0.55;
+    cursor: default;
   }
 </style>

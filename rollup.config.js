@@ -8,6 +8,21 @@ import livereload from 'rollup-plugin-livereload';
 import { terser } from 'rollup-plugin-terser';
 
 const production = !process.env.ROLLUP_WATCH;
+// Opt-in only: LIVE_RELOAD=1. Default off — phones hit :35729 without the mkcert
+// CA and Safari logs "certificate is invalid" / TLS errors (WebGPU still needs :8443 HTTPS).
+const enableLiveReload = !production && process.env.LIVE_RELOAD === '1';
+
+function livereloadOptions() {
+	const { ensureCerts } = require('./scripts/certs.js');
+	const { keyPath, certPath } = ensureCerts();
+	return {
+		watch: 'public',
+		https: {
+			key: fs.readFileSync(keyPath),
+			cert: fs.readFileSync(certPath),
+		},
+	};
+}
 
 /** Resolve @naviary/bigdecimal before the svelte plugin, which probes package.json. */
 function resolveNaviaryBigdecimal() {
@@ -87,7 +102,7 @@ export default {
 		commonjs(),
 
 		!production && serve(),
-		!production && livereload('public'),
+		enableLiveReload && livereload(livereloadOptions()),
 		production && terser(),
 		production && stampServiceWorker()
 	],

@@ -68,9 +68,9 @@ struct ComputeUniforms {
   reuse_prev: u32,     // 1 → every-4th texel copies from prev_tex (1/16)
   skip_interior: u32,  // 1 → 3×3 eroded coarse mask skips safe interiors
   reuse_escaped: u32,  // 1 → copy exterior from last_frame (iters-only refine)
+  origin_x: u32,       // tiled dispatch: add to gid.x (pass-local texel)
+  origin_y: u32,       // tiled dispatch: add to gid.y
   _pad0: u32,
-  _pad1: u32,
-  _pad2: u32,
 };
 
 // Scout / feedback: race-free packed winner (8 bytes).
@@ -236,12 +236,14 @@ fn cs_main(
 
   var n = 0.0;
   var rebase_count = 0u;
-  let gy = gid.y;
-  let in_bounds = gid.x < u.width && gy < u.height;
+  // Tiled submits: gid is local to the strip; origin_* shifts into pass space.
+  let gx = gid.x + u.origin_x;
+  let gy = gid.y + u.origin_y;
+  let in_bounds = gx < u.width && gy < u.height;
   var did_reuse = false;
 
   if (in_bounds) {
-  let coord = vec2i(i32(gid.x), i32(gy));
+  let coord = vec2i(i32(gx), i32(gy));
   // Screen pixel for pass_SxS texel (i,j) is (i*S, j*S). Clip ±1 spans the
   // canvas (not padded tex) so the aim center stays at the canvas center.
   // Scout uses stride=1 with canvas_w=width (scout grid = full view).
@@ -250,15 +252,15 @@ fn cs_main(
   let ch = max(u.canvas_h, 1u);
 
   // 4× finer than prev: pass texel (4i,4j) == prev (i,j) → 1/16 copy.
-  if (u.reuse_prev != 0u && (gid.x & 3u) == 0u && (gy & 3u) == 0u) {
-    let prev = textureLoad(prev_tex, vec2i(i32(gid.x >> 2u), i32(gy >> 2u)), 0);
+  if (u.reuse_prev != 0u && (gx & 3u) == 0u && (gy & 3u) == 0u) {
+    let prev = textureLoad(prev_tex, vec2i(i32(gx >> 2u), i32(gy >> 2u)), 0);
     __TEX_STORE_COPY__
     did_reuse = true;
   }
 
   // Iters-only refine: exterior (g≥0.5 exit) is invariant when only imax grows.
   if (!did_reuse && u.reuse_escaped != 0u) {
-    let lx = i32(gid.x * stride);
+    let lx = i32(gx * stride);
     let ly = i32(gy * stride);
     let lf_dims = vec2i(textureDimensions(last_frame, 0));
     if (lx >= 0 && ly >= 0 && lx < lf_dims.x && ly < lf_dims.y) {
@@ -271,7 +273,7 @@ fn cs_main(
   }
 
   if (!did_reuse) {
-  let sx = f32(gid.x * stride) + 0.5;
+  let sx = f32(gx * stride) + 0.5;
   let sy = f32(gy * stride) + 0.5;
   // Padding past the canvas: leave empty so present never samples junk.
   if (sx > f32(cw) || sy > f32(ch)) {
@@ -281,7 +283,7 @@ fn cs_main(
   // OOB / past-canvas neighbors count as not-interior (padding exit=0).
   var did_skip = false;
   if (u.reuse_prev != 0u && u.skip_interior != 0u) {
-    let px = i32(gid.x >> 2u);
+    let px = i32(gx >> 2u);
     let py = i32(gy >> 2u);
     let dims = vec2i(textureDimensions(prev_tex, 0));
     let prev_stride = stride * 4u;
@@ -579,7 +581,7 @@ fn cs_main(
     var my_key = 0u;
     if (in_bounds && !did_reuse) {
       my_iter = min(u32(n), 0xFFFFu); // fits WIN_ITER_SHIFT packing
-      let idx = gy * u.width + gid.x;
+      let idx = gy * u.width + gx;
       let rb = min(rebase_count, 255u);
       my_key = ((255u - rb) << 16u) | (idx & WIN_INDEX_MASK);
     }

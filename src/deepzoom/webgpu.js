@@ -9,8 +9,9 @@
  * G-buffer: (data0, exit, …) with exit in .g. setColoring() rebuilds WGSL
  * (only the active mode from color.wgsl.js) and recreates the texture pool.
  *
- * Progressive 16→4→1: one full-grid dispatch each; reusePrev copies every
- * 4th texel from the coarser pass (1/16), others recalculate.
+ * Progressive 16→4→1: tiled strip submits (computePassAsync) so mobile
+ * watchdogs can fence between strips and cancel mid-pass on rapid taps.
+ * reusePrev copies every 4th texel from the coarser pass (1/16).
  * skipInterior: 3×3 eroded coarse mask fills safe interiors without PT.
  * reuseEscaped: copy exterior from prev_screen when only imax grew.
  *
@@ -100,6 +101,8 @@ export async function createRenderer(canvas) {
     console.error('WebGPU device lost:', lostReason);
   });
   device.addEventListener('uncapturederror', (e) => {
+    // After loss, Metal/Dawn spam validation failures — ignore them.
+    if (lost) return;
     const err = e.error;
     console.error('WebGPU error:', err && err.message ? err.message : err);
   });
@@ -703,7 +706,7 @@ export async function createRenderer(canvas) {
   function writeComputeUniforms(slot, {
     rotor, center, size, imax, orbitLen, squareRadius, width, height, blaEnabled,
     pixelScale, extended, trackWinner, stride, canvasWidth, canvasHeight, reusePrev,
-    skipInterior, reuseEscaped,
+    skipInterior, reuseEscaped, originX = 0, originY = 0,
   }) {
     const f32 = computeUniformF32;
     const u32 = computeUniformU32;
@@ -736,8 +739,8 @@ export async function createRenderer(canvas) {
     u32[18] = reusePrev ? 1 : 0;
     u32[19] = skipInterior ? 1 : 0;
     u32[20] = reuseEscaped ? 1 : 0;
-    u32[21] = 0;
-    u32[22] = 0;
+    u32[21] = originX >>> 0;
+    u32[22] = originY >>> 0;
     u32[23] = 0;
     const ubo = computeUniformBuffers[slot] || computeUniformBuffers[0];
     device.queue.writeBuffer(ubo, 0, computeUniformBytes);
@@ -891,27 +894,15 @@ export async function createRenderer(canvas) {
   }
 
   /**
-   * Encode one progressive (or scout) compute pass into `encoder` (no submit).
-   * Passes in the same encoder get an implicit barrier between compute passes
-   * (storage write → sample on the next stride).
-   * @param {GPUCommandEncoder} encoder
+   * Resolve pass geometry (full logical size) without encoding.
    * @param {object} frame
-   * @param {{
-   *   stride: number,
-   *   reusePrev?: boolean,
-   *   skipInterior?: boolean,
-   *   reuseEscaped?: boolean,
-   *   trackWinner?: boolean,
-   *   scout?: boolean,
-   * }} opts
-   * @param {number} uboSlot
+   * @param {object} opts
    */
-  function encodeComputePass(encoder, frame, opts = {}, uboSlot = 0) {
+  function resolvePassGeometry(frame, opts = {}) {
     const scout = !!opts.scout;
     const stride = scout ? 1 : Math.max(1, opts.stride | 0);
     const reusePrev = !scout && !!opts.reusePrev;
     const trackWinner = !!opts.trackWinner || scout;
-    // Never skip while tracking winners (n would stay 0). Default on with reuse.
     const skipInterior = reusePrev && !trackWinner && opts.skipInterior !== false;
     const reuseEscaped = !scout && !trackWinner && !!opts.reuseEscaped
       && !!(prevScreenView && hasPrevScreen);
@@ -924,19 +915,15 @@ export async function createRenderer(canvas) {
     let outStride = stride;
 
     if (scout) {
-      // Same tex/16 grid as progressive stride 16; outStride=1 for scout pixel map.
       const idx16 = coarseIndexForStride(16);
       width = Math.max(1, texW / 16);
       height = Math.max(1, texH / 16);
       storeView = coarseStoreViews[idx16];
-      writingStride = -1;
       outStride = 1;
     } else if (stride === 1) {
-      // Dispatch canvas/content size, not padded texW×texH (shader bounds-checks).
       width = Math.max(1, poolContentW || canvasW);
       height = Math.max(1, poolContentH || canvasH);
       storeView = screenStoreView;
-      writingStride = 1;
       if (reusePrev) {
         prevView = coarseSampleViews[coarseIndexForStride(4)];
       }
@@ -946,7 +933,6 @@ export async function createRenderer(canvas) {
       width = texW / stride;
       height = texH / stride;
       storeView = coarseStoreViews[idx];
-      writingStride = stride;
       if (reusePrev) {
         const prevIdx = coarseIndexForStride(stride * 4);
         if (prevIdx < 0) throw new Error(`no coarser pass for stride ${stride}`);
@@ -958,15 +944,74 @@ export async function createRenderer(canvas) {
       lastFrameView = prevScreenView;
     }
 
+    return {
+      scout,
+      stride,
+      outStride,
+      reusePrev,
+      trackWinner,
+      skipInterior,
+      reuseEscaped,
+      width,
+      height,
+      storeView,
+      prevView,
+      lastFrameView,
+    };
+  }
+
+  /**
+   * Encode one progressive (or scout) compute pass into `encoder` (no submit).
+   * Passes in the same encoder get an implicit barrier between compute passes
+   * (storage write → sample on the next stride).
+   * Tile strips: pass `tile` { originX, originY, dispatchW, dispatchH };
+   * uniforms keep full width/height; gid is offset by origin_*.
+   * @param {GPUCommandEncoder} encoder
+   * @param {object} frame
+   * @param {{
+   *   stride: number,
+   *   reusePrev?: boolean,
+   *   skipInterior?: boolean,
+   *   reuseEscaped?: boolean,
+   *   trackWinner?: boolean,
+   *   scout?: boolean,
+   * }} opts
+   * @param {number} uboSlot
+   * @param {{ originX?: number, originY?: number, dispatchW?: number, dispatchH?: number, clearWinner?: boolean, clearScreen?: boolean }|null} tile
+   */
+  function encodeComputePass(encoder, frame, opts = {}, uboSlot = 0, tile = null) {
+    const geo = resolvePassGeometry(frame, opts);
+    const {
+      scout, outStride, reusePrev, trackWinner, skipInterior, reuseEscaped,
+      width, height, storeView, prevView, lastFrameView,
+    } = geo;
+
+    const originX = tile && tile.originX != null ? tile.originX | 0 : 0;
+    const originY = tile && tile.originY != null ? tile.originY | 0 : 0;
+    const dispatchW = tile && tile.dispatchW != null
+      ? Math.max(1, tile.dispatchW | 0)
+      : width;
+    const dispatchH = tile && tile.dispatchH != null
+      ? Math.max(1, tile.dispatchH | 0)
+      : height;
+    const doClearWinner = tile ? tile.clearWinner !== false && trackWinner : trackWinner;
+    const doClearScreen = tile ? tile.clearScreen !== false : true;
+
+    if (scout) {
+      writingStride = -1;
+    } else {
+      writingStride = opts.stride | 0 || 1;
+    }
+
     const prep = uploadFrame(frame);
     const imax = trackWinner
       ? Math.max(1, Math.min(SCOUT_IMAX_CAP, frame.imax | 0))
       : Math.max(1, frame.imax | 0);
 
-    if (trackWinner) clearWinnerBuffer();
+    if (doClearWinner) clearWinnerBuffer();
 
     // Fold beginProgressive clear into this encoder (typically with stride 16).
-    encodePendingScreenClear(encoder);
+    if (doClearScreen) encodePendingScreenClear(encoder);
 
     const slot = uboSlot % COMPUTE_UNIFORM_SLOTS;
     writeComputeUniforms(slot, {
@@ -988,6 +1033,8 @@ export async function createRenderer(canvas) {
       reusePrev,
       skipInterior,
       reuseEscaped,
+      originX,
+      originY,
     });
 
     const bindGroup = getComputeBindGroup(
@@ -1018,8 +1065,8 @@ export async function createRenderer(canvas) {
     pass.setPipeline(prep.extended ? computePipelineExt : computePipeline);
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(
-      Math.ceil(width / WORKGROUP_X),
-      Math.ceil(height / WORKGROUP_Y),
+      Math.ceil(dispatchW / WORKGROUP_X),
+      Math.ceil(dispatchH / WORKGROUP_Y),
     );
     pass.end();
 
@@ -1057,23 +1104,178 @@ export async function createRenderer(canvas) {
     };
   }
 
+  function isCoarsePointer() {
+    return typeof matchMedia === 'function'
+      && matchMedia('(hover: none), (any-pointer: coarse)').matches;
+  }
+
   /**
-   * Dispatch one progressive (or scout) compute pass.
+   * Initial strip height. High imax / mobile → thinner so Metal/Android
+   * watchdogs can fence between tiles; adaptive loop may shrink further.
+   */
+  function tileRowsForPass(width, height, imax, stride) {
+    const pixels = Math.max(1, width) * Math.max(1, height);
+    // Small passes (scout / stride 16) fit in one CB.
+    if (pixels <= 96 * 96) return height;
+    const iter = Math.max(1, imax | 0);
+    const mobile = isCoarsePointer();
+    let rows;
+    if (mobile) {
+      if (iter >= 50000) rows = 8;
+      else if (iter >= 10000) rows = 8;
+      else if (iter >= 4000) rows = 16;
+      else rows = 24;
+    } else {
+      if (iter >= 200000) rows = 8;
+      else if (iter >= 50000) rows = 16;
+      else if (iter >= 10000) rows = 32;
+      else if (iter >= 4000) rows = 48;
+      else rows = 64;
+    }
+    // Coarser strides do less work per texel — allow taller strips.
+    if (stride >= 4) rows *= 2;
+    if (stride >= 16) rows *= 2;
+    // Align to workgroup Y.
+    rows = Math.max(WORKGROUP_Y, Math.ceil(rows / WORKGROUP_Y) * WORKGROUP_Y);
+    return Math.min(height, rows);
+  }
+
+  /** Tile width: full width unless strip is still huge at mobile full-DPR. */
+  function tileColsForPass(width, tileH, imax) {
+    const mobile = isCoarsePointer();
+    if (!mobile) return width;
+    const work = Math.max(1, width) * Math.max(1, tileH) * Math.max(1, imax | 0);
+    // Rough budget: split X when a strip is still a huge iter×pixel product.
+    if (work > 8e7 && width > WORKGROUP_X * 4) {
+      const cols = Math.max(WORKGROUP_X * 4, Math.ceil(width / 4));
+      return Math.min(width, Math.ceil(cols / WORKGROUP_X) * WORKGROUP_X);
+    }
+    return width;
+  }
+
+  function alignTileDim(n, wg) {
+    return Math.max(wg, Math.ceil(Math.max(1, n) / wg) * wg);
+  }
+
+  function assertDeviceAlive() {
+    if (lost) throw new Error(lostReason || 'GPU device lost');
+  }
+
+  function submitEncoder(encoder) {
+    assertDeviceAlive();
+    try {
+      device.queue.submit([encoder.finish()]);
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      if (/is lost|DeviceLost|device lost|Unable to finish|InvalidState/i.test(msg)) {
+        lost = true;
+        lostReason = msg;
+        throw new Error(lostReason || 'GPU device lost');
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Dispatch one progressive (or scout) compute pass (single submit, no tiling).
+   * Prefer computePassAsync for interactive progressive frames on mobile.
    * Progressive: with reusePrev, every 4th texel copies from coarser (1/16).
    * skipInterior (default on with reusePrev): 3×3 eroded coarse mask skips PT.
    * reuseEscaped: copy exterior from prev_screen (iters-only refine).
    * Scout writes the same coarse_16 texture (winner atomics only need the pass).
    */
   function computePass(frame, opts = {}) {
+    assertDeviceAlive();
     const display = configureDisplay();
     if (display.width < 1 || display.height < 1) {
       return { width: 0, height: 0 };
     }
     const encoder = device.createCommandEncoder();
     const result = encodeComputePass(encoder, frame, opts, 0);
-    device.queue.submit([encoder.finish()]);
+    submitEncoder(encoder);
     // bestPassStride / writingStride cleared in finishPass() after GPU idle.
     return result;
+  }
+
+  /**
+   * Tiled progressive/scout: adaptive strip (and optional X) submits + fence.
+   * Time-budget: slow tiles shrink next height; fast tiles grow slowly.
+   * @param {object} frame
+   * @param {object} opts
+   * @param {() => boolean} [shouldContinue] return false to abort remaining tiles
+   * @returns {Promise<{ cancelled: boolean, width: number, height: number, imax: number, orbitLen: number, stride: number, scout: boolean }>}
+   */
+  async function computePassAsync(frame, opts = {}, shouldContinue = null) {
+    assertDeviceAlive();
+    const display = configureDisplay();
+    if (display.width < 1 || display.height < 1) {
+      return {
+        cancelled: false,
+        width: 0,
+        height: 0,
+        imax: 0,
+        orbitLen: 0,
+        stride: opts.stride | 0 || 1,
+        scout: !!opts.scout,
+      };
+    }
+
+    const geo = resolvePassGeometry(frame, opts);
+    const { width, height, scout, outStride } = geo;
+    const imax = geo.trackWinner
+      ? Math.max(1, Math.min(SCOUT_IMAX_CAP, frame.imax | 0))
+      : Math.max(1, frame.imax | 0);
+    const strideHint = scout ? 16 : (opts.stride | 0 || 1);
+    let tileH = tileRowsForPass(width, height, imax, strideHint);
+    let tileW = tileColsForPass(width, tileH, imax);
+    // Soft CB budget (~1 frame). Exceed → shrink; under half → grow.
+    const TILE_BUDGET_MS = isCoarsePointer() ? 64 : 120;
+
+    let result = {
+      width,
+      height,
+      imax,
+      orbitLen: 0,
+      stride: outStride,
+      scout,
+    };
+    let first = true;
+    for (let y0 = 0; y0 < height; ) {
+      const rows = Math.min(tileH, height - y0);
+      for (let x0 = 0; x0 < width; ) {
+        if (shouldContinue && !shouldContinue()) {
+          writingStride = 0;
+          return { ...result, cancelled: true };
+        }
+        assertDeviceAlive();
+        const cols = Math.min(tileW, width - x0);
+        const t0 = performance.now();
+        const encoder = device.createCommandEncoder();
+        result = encodeComputePass(encoder, frame, opts, 0, {
+          originX: x0,
+          originY: y0,
+          dispatchW: cols,
+          dispatchH: rows,
+          clearWinner: first,
+          clearScreen: first,
+        });
+        first = false;
+        submitEncoder(encoder);
+        await device.queue.onSubmittedWorkDone();
+        assertDeviceAlive();
+        const dt = performance.now() - t0;
+        if (dt > TILE_BUDGET_MS) {
+          tileH = alignTileDim(Math.max(WORKGROUP_Y, Math.floor(tileH / 2)), WORKGROUP_Y);
+          tileW = tileColsForPass(width, tileH, imax);
+        } else if (dt < TILE_BUDGET_MS * 0.35 && tileH < height) {
+          tileH = alignTileDim(Math.min(height, tileH + WORKGROUP_Y), WORKGROUP_Y);
+          tileW = tileColsForPass(width, tileH, imax);
+        }
+        x0 += cols;
+      }
+      y0 += rows;
+    }
+    return { ...result, cancelled: false };
   }
 
   /**
@@ -1086,6 +1288,7 @@ export async function createRenderer(canvas) {
    * @param {object[]} optsList
    */
   function computePasses(frame, optsList) {
+    assertDeviceAlive();
     const display = configureDisplay();
     if (display.width < 1 || display.height < 1 || !optsList || !optsList.length) {
       return [];
@@ -1097,7 +1300,17 @@ export async function createRenderer(canvas) {
       results.push(encodeComputePass(encoder, frame, optsList[i], i % COMPUTE_UNIFORM_SLOTS));
       commandBuffers.push(encoder.finish());
     }
-    device.queue.submit(commandBuffers);
+    try {
+      device.queue.submit(commandBuffers);
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      if (/is lost|DeviceLost|device lost|Unable to finish|InvalidState/i.test(msg)) {
+        lost = true;
+        lostReason = msg;
+        throw new Error(lostReason || 'GPU device lost');
+      }
+      throw err;
+    }
     return results;
   }
 
@@ -1118,12 +1331,12 @@ export async function createRenderer(canvas) {
   }
 
   async function readWinner() {
-    if (lost) throw new Error(lostReason || 'GPU device lost');
+    assertDeviceAlive();
     if (lastWinnerW < 1 || lastWinnerH < 1) return null;
 
     const encoder = device.createCommandEncoder();
     encoder.copyBufferToBuffer(winnerBuffer, 0, winnerReadBuffer, 0, WINNER_BYTES);
-    device.queue.submit([encoder.finish()]);
+    submitEncoder(encoder);
     await mapRead(winnerReadBuffer);
 
     const u32 = new Uint32Array(winnerReadBuffer.getMappedRange());
@@ -1141,14 +1354,18 @@ export async function createRenderer(canvas) {
 
   /** Copy finished screen into prev_screen for the next transition underlay. */
   function commitPrevScreen() {
-    if (!screen || !prevScreen || !hasScreen) return;
+    if (lost || !screen || !prevScreen || !hasScreen) return;
     const encoder = device.createCommandEncoder();
     encoder.copyTextureToTexture(
       { texture: screen },
       { texture: prevScreen },
       [texW, texH],
     );
-    device.queue.submit([encoder.finish()]);
+    try {
+      submitEncoder(encoder);
+    } catch {
+      return;
+    }
     hasPrevScreen = true;
   }
 
@@ -1207,6 +1424,7 @@ export async function createRenderer(canvas) {
    * }} opts
    */
   function present(opts = {}) {
+    if (lost) return { width: canvasW, height: canvasH };
     const { width, height } = configureDisplay();
     if (width < 1 || height < 1) return { width, height };
 
@@ -1230,15 +1448,27 @@ export async function createRenderer(canvas) {
     const overlayAim = opts.overlayAim || displayAim;
     const zoomOut = !!opts.zoomOut;
 
-    const encoder = device.createCommandEncoder();
-    const pass = encoder.beginRenderPass({
-      colorAttachments: [{
-        view: context.getCurrentTexture().createView(),
-        clearValue: { r: 0.04, g: 0.04, b: 0.04, a: 1 },
-        loadOp: 'clear',
-        storeOp: 'store',
-      }],
-    });
+    let encoder;
+    let pass;
+    try {
+      encoder = device.createCommandEncoder();
+      pass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: context.getCurrentTexture().createView(),
+          clearValue: { r: 0.04, g: 0.04, b: 0.04, a: 1 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        }],
+      });
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      if (/is lost|DeviceLost|device lost|InvalidState/i.test(msg)) {
+        lost = true;
+        lostReason = msg;
+        return { width, height };
+      }
+      throw err;
+    }
 
     const quadBase = {
       time,
@@ -1305,14 +1535,20 @@ export async function createRenderer(canvas) {
     }
 
     pass.end();
-    device.queue.submit([encoder.finish()]);
+    try {
+      submitEncoder(encoder);
+    } catch (err) {
+      // Present must never throw into rAF — that freezes mobile tabs after loss.
+      if (lost) return { width, height };
+      throw err;
+    }
 
     return { width, height, presentMode: useTransition ? PRESENT_MODE_TRANSITION : PRESENT_MODE_STATIC };
   }
 
   /** Read screen (full-res) for export capture. */
   async function readGbuffer() {
-    if (lost) throw new Error(lostReason || 'GPU device lost');
+    assertDeviceAlive();
     if (!screen || !hasScreen) return null;
 
     const readW = canvasW;
@@ -1326,7 +1562,7 @@ export async function createRenderer(canvas) {
       { buffer: gbufferReadBuffer, bytesPerRow, rowsPerImage: readH },
       { width: readW, height: readH },
     );
-    device.queue.submit([encoder.finish()]);
+    submitEncoder(encoder);
     await mapRead(gbufferReadBuffer);
 
     const mapped = new Uint8Array(gbufferReadBuffer.getMappedRange());
@@ -1380,11 +1616,12 @@ export async function createRenderer(canvas) {
     if (typeof device.destroy === 'function') device.destroy();
   }
 
-  configure();
+    configure();
   return {
     device,
     recompute,
     computePass,
+    computePassAsync,
     computePasses,
     finishPass,
     beginProgressive,
