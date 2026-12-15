@@ -1,197 +1,137 @@
 /**
- * floatexp → WGSL (f32 mantissa). Reference port of Very Plotter floatexp.js v0.10.0.
- * https://philthompson.me/very-plotter/floatexp.js
- *
- * Representation: value ≈ v · 10^e  (decimal exponent).
- * Production shaders use base-2 f32eh / f32eu instead — see audit notes in
- * those files / this module’s compare table in git history / PR notes.
- *
- * f32 adaptations vs JS Number floatexp:
- *   - mantissa f32; exponent i32
- *   - add/sub discard when |Δe| > 38  (10^38 ≈ f32 max; was 307 for f64)
- *   - eq ε 1e-6  (was 1e-15); ln ε 1e-7  (was 1e-20)
- *   - InfNum / string constructors omitted → from_f32
- *   - floatexp ln shadowed kthTerm — fixed; sub underflow returns −b — fixed
+ * f32ei: f32 mantissa + i32 base-2 exponent (no bitcast).
+ * Used when shader-f16 is unavailable. Same math as f32eh.
+ * Shaders use `f32e` via `alias f32e = f32ei`.
  */
 
 export const ARITH_F32EI = /* wgsl */ `
-struct floatexp {
-  v: f32,
+struct f32ei {
+  m: f32,
   e: i32,
 }
+alias f32e = f32ei;
 
-const FE_LOG2_10: f32 = 3.321928094887362;
-const FE_LN10: f32 = 2.302585092994046;
-const FE_ADD_THRESH: i32 = 38;
-const FE_EQ_EPS: f32 = 1e-6;
-
-fn fe_pow10(exp: i32) -> f32 {
-  return exp2(f32(exp) * FE_LOG2_10);
-}
-
-fn fnorm(a: f32ei) -> f32ei {
-  if (a.v == 0.0) {
-    return f32ei(0.0, 0);
+fn to_f32e(x: f32) -> f32e {
+  if (x == 0.0) {
+    return f32e(0.0, 0);
   }
-  let r = frexp(a.v);
-  let pwr = i32(floor(log(abs(r.fract)) / FE_LN10 + f32(r.exp) / FE_LOG2_10));
-  return f32ei(r.fract * exp2(f32(r.exp) - f32(pwr) * FE_LOG2_10), a.e + pwr);
+  let r = frexp(x);
+  return f32e(r.fract, r.exp);
 }
 
-fn from_f32(n: f32) -> f32ei {
-  return fnorm(f32ei(n, 0));
-}
-
-fn mul(a: f32ei, b: f32ei) -> f32ei {
-  return fnorm(f32ei(a.v * b.v, a.e + b.e));
-}
-
-fn div(a: f32ei, b: f32ei) -> f32ei {
-  return fnorm(f32ei(a.v / b.v, a.e - b.e));
-}
-
-fn add(a: f32ei, b: f32ei) -> f32ei {
-  if (b.v == 0.0) {
-    return a;
+fn to_f32(a: f32e) -> f32 {
+  if (a.e < -126) {
+    return 0.0;
   }
-  if (a.v == 0.0) {
+  if (a.e > 127) {
+    return sign(a.m) * 3.4e38;
+  }
+  return ldexp(a.m, a.e);
+}
+
+fn fnorm(a: f32e) -> f32e {
+  if (a.m == 0.0) {
+    return f32e(0.0, 0);
+  }
+  let r = frexp(a.m);
+  return f32e(r.fract, a.e + r.exp);
+}
+
+fn add(a: f32e, b: f32e) -> f32e {
+  if (a.m == 0.0) {
     return b;
   }
-  if (a.e > b.e) {
-    let e_diff = a.e - b.e;
-    if (e_diff > FE_ADD_THRESH) {
-      return a;
-    }
-    return fnorm(f32ei(a.v + b.v / fe_pow10(e_diff), a.e));
-  } else {
-    let e_diff = b.e - a.e;
-    if (e_diff > FE_ADD_THRESH) {
-      return b;
-    }
-    return fnorm(f32ei(b.v + a.v / fe_pow10(e_diff), b.e));
-  }
-}
-
-fn sub(a: f32ei, b: f32ei) -> f32ei {
-  add(a, f32ei(-b.v, b.e));
-}
-
-fn fe_eq(a: f32ei, b: f32ei) -> bool {
-  if (abs(a.v) < FE_EQ_EPS && abs(b.v) < FE_EQ_EPS) {
-    return true;
-  }
-  if (a.e != b.e) {
-    return false;
-  }
-  return abs(a.v - b.v) < FE_EQ_EPS;
-}
-
-fn fe_gt(a: f32ei, b: f32ei) -> bool {
-  if (abs(a.v - b.v) < FE_EQ_EPS) {
-    return a.e > b.e;
-  }
-  if (a.v < 0.0) {
-    if (b.v >= 0.0) {
-      return false;
-    }
-  } else if (a.v > 0.0) {
-    if (b.v <= 0.0) {
-      return true;
-    }
-  } else {
-    return b.v < 0.0;
-  }
-  if (a.e > b.e) {
-    return true;
-  }
-  if (a.e < b.e) {
-    return false;
-  }
-  return a.v > b.v;
-}
-
-fn fe_ge(a: f32ei, b: f32ei) -> bool {
-  return fe_eq(a, b) || fe_gt(a, b);
-}
-
-fn fe_lt(a: f32ei, b: f32ei) -> bool {
-  if (abs(a.v - b.v) < FE_EQ_EPS) {
-    return a.e < b.e;
-  }
-  if (a.v < 0.0) {
-    if (b.v >= 0.0) {
-      return true;
-    }
-  } else if (a.v > 0.0) {
-    if (b.v <= 0.0) {
-      return false;
-    }
-  } else {
-    return b.v > 0.0;
-  }
-  if (a.e > b.e) {
-    return false;
-  }
-  if (a.e < b.e) {
-    return true;
-  }
-  return a.v < b.v;
-}
-
-fn fe_le(a: f32ei, b: f32ei) -> bool {
-  return fe_eq(a, b) || fe_lt(a, b);
-}
-
-const FE_SQRT10: f32 = 3.1622776601683795;
-
-fn fe_sqrt(a: f32ei) -> f32ei {
-  if (a.v == 0.0) {
+  if (b.m == 0.0) {
     return a;
   }
-  // >> arithmetic → ⌊e/2⌋ for odd negative (WGSL i32 / truncates toward 0)
-  if ((a.e & 1) == 0) {
-    return fnorm(f32ei(sqrt(a.v), a.e >> 1));
+  let diff = a.e - b.e;
+  if (diff > 24) {
+    return a;
   }
-  return fnorm(f32ei(sqrt(a.v) * FE_SQRT10, a.e >> 1));
+  if (diff < -24) {
+    return b;
+  }
+  if (diff >= 0) {
+    let sum = a.m + ldexp(b.m, -diff);
+    return fnorm(f32e(sum, a.e));
+  } else {
+    let sum = ldexp(a.m, diff) + b.m;
+    return fnorm(f32e(sum, b.e));
+  }
 }
 
-const FE_LN10_FE: f32ei = f32ei(2.302585092994046, 0);
-const FE_LN_EPSILON: f32ei = f32ei(1.0, -7);
-const FE_ONE: f32ei = f32ei(1.0, 0);
-const FE_KLIMIT: f32ei = f32ei(1.0, 3);
+fn sub(a: f32e, b: f32e) -> f32e {
+  return add(a, f32e(-b.m, b.e));
+}
 
-fn fe_ln(a: f32ei) -> f32ei {
-  var aligned = fnorm(a);
-  aligned.v = aligned.v / 10.0;
-  aligned.e = aligned.e + 1;
+fn mul(a: f32e, b: f32e) -> f32e {
+  return fnorm(f32e(a.m * b.m, a.e + b.e));
+}
 
-  let a_minus_one = sub(from_f32(aligned.v), FE_ONE);
-  var a_minus_one_power = FE_ONE;
-  var kth_term = FE_ONE;
-  var ln = f32ei(0.0, 0);
-  var do_add = false;
-  var k = FE_ONE;
+fn div(a: f32e, b: f32e) -> f32e {
+  return fnorm(f32e(a.m / b.m, a.e - b.e));
+}
 
-  loop {
-    if (!(fe_gt(kth_term, FE_LN_EPSILON) && fe_lt(k, FE_KLIMIT))) {
-      break;
-    }
-    do_add = !do_add;
-    a_minus_one_power = mul(a_minus_one_power, a_minus_one);
-    kth_term = div(a_minus_one_power, k);
-    if (do_add) {
-      ln = add(ln, kth_term);
-    } else {
-      ln = sub(ln, kth_term);
-    }
-    k = add(k, FE_ONE);
+fn mul_f(a: f32e, b: f32) -> f32e {
+  return fnorm(f32e(a.m * b, a.e));
+}
+
+fn from_f32(x: f32) -> f32e {
+  return to_f32e(x);
+}
+
+// Scales are ≥ 0 — compare exponent then mantissa.
+fn smax(a: f32e, b: f32e) -> f32e {
+  if (a.m == 0.0) { return b; }
+  if (b.m == 0.0) { return a; }
+  let prefer_a = select(a.m > b.m, a.e > b.e, a.e != b.e);
+  if (prefer_a) { return a; }
+  return b;
+}
+
+fn mag2_e(x: f32e, y: f32e) -> f32e {
+  return add(mul(x, x), mul(y, y));
+}
+
+/** sqrt(m·2^e) with e made even so the mantissa sqrt stays finite. */
+fn sqrt_e(a: f32e) -> f32e {
+  if (a.m == 0.0) {
+    return f32e(0.0, 0);
   }
+  var e = a.e;
+  var m = a.m;
+  let odd = (e & 1) != 0;
+  m = select(m, m * 0.5, odd);
+  e = select(e, e + 1, odd);
+  return fnorm(f32e(sqrt(m), e / 2));
+}
 
-  return add(ln, mul(from_f32(f32(aligned.e)), FE_LN10_FE));
+/** True when to_f32 would flush (e < -126). */
+fn soft_underflow(s: f32e) -> bool {
+  return s.m != 0.0 && s.e < -126;
+}
+
+fn s_is_zero(a: f32e) -> bool {
+  return a.m == 0.0;
+}
+
+/** SCALAR a < SCALAR b (full f32e range). */
+fn soft_lt_s(a: f32e, b: f32e) -> bool {
+  let az = a.m == 0.0;
+  let bz = b.m == 0.0;
+  let cmp = select(a.m < b.m, a.e < b.e, a.e != b.e);
+  return select(select(false, cmp, !bz), !bz, az);
+}
+
+fn load_sigma() -> f32e {
+  // UBO keeps exp as f32 for alignment; narrow to i32 on load.
+  return fnorm(f32e(u.pixel_scale, i32(u.pixel_scale_exp)));
 }
 `;
 
-/** @returns {string} WGSL f32ei (decimal, f32 mantissa) — reference only */
-export function buildArithFloatexpF32() {
+/**
+ * @returns {string} WGSL f32ei arithmetic (i32 exp, no f16)
+ */
+export function buildArithF32ei() {
   return ARITH_F32EI;
 }

@@ -1,5 +1,5 @@
 import { buildArithF32eh } from './f32eh.wgsl.js';
-import { buildArithF32eu } from './f32eu.wgsl.js';
+import { buildArithF32ei } from './f32ei.wgsl.js';
 import {
   resolveColoring,
   formatStoreHelpers,
@@ -691,11 +691,11 @@ fn fs_present(in: VSOut) -> @location(0) vec4f {
 /**
  * Build compute (f32 + f32e) and present WGSL for one coloring mode.
  * @param {string} [coloringId]
- * @param {{ f16?: boolean }} [opts]  hasF16 → f32eh, else f32eu (alias f32e)
+ * @param {{ f16?: boolean }} [opts]  hasF16 → f32eh, else f32ei (alias f32e)
  */
 export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false } = {}) {
   const color = resolveColoring(coloringId);
-  const arithExt = f16 ? buildArithF32eh() : buildArithF32eu();
+  const arithExt = f16 ? buildArithF32eh() : buildArithF32ei();
   return {
     id: color.id,
     format: color.format,

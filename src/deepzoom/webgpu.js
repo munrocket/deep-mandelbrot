@@ -82,7 +82,7 @@ export async function createRenderer(canvas) {
 
   // Timestamp-query feature is available on the adapter but not requested by default:
   // enabling it can change backend scheduling; turn on later via a dedicated profiler path.
-  // Prefer f32eh (f32 mantissa + f16 exp); fall back to f32eu (f32 + u32 exp).
+  // Prefer f32eh (f32 mantissa + f16 exp); fall back to f32ei (f32 + i32 exp).
   const requiredFeatures = [];
   if (adapter.features.has('shader-f16')) {
     requiredFeatures.push('shader-f16');
