@@ -6,6 +6,11 @@ import {
   presentFor,
   DEFAULT_COLORING,
 } from './color.wgsl.js';
+import {
+  applyWinnerSnippets,
+  PROGRESSIVE_SNIPPETS,
+  SCOUT_SNIPPETS,
+} from './scouts.wgsl.js';
 
 /**
  * WGSL: Mandelbrot deep zoom via perturbation theory + BLA skips.
@@ -68,7 +73,7 @@ struct ComputeUniforms {
   bla_enabled: u32,
   pixel_scale: f32,    // σ as f32, or f32e mantissa
   pixel_scale_exp: f32,// 0 in f32 mode; base-2 exp (narrowed to f16/u32 in f32e)
-  track_winner: u32,   // 1 → contribute to winner atomic reduction
+  _pad_track: u32,     // UBO slot kept; scout winner is compile-time only
   stride: u32,         // screen pixels per pass texel (8/4/2/1); scout uses 1
   canvas_w: u32,       // real canvas width (clip ±1 spans this, not padded tex)
   canvas_h: u32,       // real canvas height
@@ -80,28 +85,23 @@ struct ComputeUniforms {
   _pad0: u32,
 };
 
-// Scout / feedback: race-free packed winner (8 bytes).
-// packed = (iter << WIN_ITER_SHIFT) | (pixel_index & WIN_INDEX_MASK)
-// so a single atomicMax cannot pair a high iter with a stale index.
-struct Winner {
-  packed: atomic<u32>,
-  _pad: u32,
-};
-
-const WIN_ITER_SHIFT: u32 = 16u;       // 16-bit iter → max 65535 (scout cap)
-const WIN_INDEX_MASK: u32 = 0xFFFFu;   // 16-bit index → max 65535
-
+// Bind groups by update frequency (lower = changes more often):
+//   0 — per dispatch: uniforms + write target
+//   1 — per progressive stage / frame: sampled inputs (+ scout winner)
+//   2 — per reference view: orbit + BLA (rarely rebound)
 @group(0) @binding(0) var<uniform> u: ComputeUniforms;
-// Double-single orbit: xy = hi, zw = lo (Z ≈ hi + lo, ~48 bits in 2 Z w).
-@group(0) @binding(1) var<storage, read> orbit: array<vec4f>;
-@group(0) @binding(2) var gbuffer: texture_storage_2d<rgba16float, write>;
-// BLA buffer: u32 L, M, minLevel, entryCount; u32 offsets[64]; f32 entries[N*8]
-@group(0) @binding(3) var<storage, read> bla_raw: array<u32>;
-@group(0) @binding(4) var<storage, read_write> winner: Winner;
+@group(0) @binding(1) var gbuffer: texture_storage_2d<rgba16float, write>;
+
 // Previous coarser pass (or 1×1 dummy). Sampled when reuse_prev != 0.
-@group(0) @binding(5) var prev_tex: texture_2d<f32>;
+@group(1) @binding(0) var prev_tex: texture_2d<f32>;
 // Prior full-res frame. Sampled when reuse_escaped != 0 (iters bump).
-@group(0) @binding(6) var last_frame: texture_2d<f32>;
+@group(1) @binding(1) var last_frame: texture_2d<f32>;
+__WINNER_BIND__
+
+// Double-single orbit: xy = hi, zw = lo (Z ≈ hi + lo, ~48 bits in 2 Z w).
+@group(2) @binding(0) var<storage, read> orbit: array<vec4f>;
+// BLA buffer: u32 L, M, minLevel, entryCount; u32 offsets[64]; f32 entries[N*8]
+@group(2) @binding(1) var<storage, read> bla_raw: array<u32>;
 
 const BLA_HEADER_U32: u32 = 68u; // 4 + 64
 // Cap BLA applications (between unlimited and strict 1024) for deep high-iter views.
@@ -223,26 +223,14 @@ fn load_sigma() -> f32 {
  * Running scale s / σ use SCALAR; delta w is f32; orbit Z is double-single.
  */
 const COMPUTE_BODY = /* wgsl */ `
-var<workgroup> wg_best_iter: atomic<u32>;
-var<workgroup> wg_best_idx: atomic<u32>;
-
+__WINNER_WG__
 @compute @workgroup_size(8, 8)
 fn cs_main(
-  @builtin(global_invocation_id) gid: vec3u,
-  @builtin(local_invocation_index) lid: u32,
+__WINNER_CS_PARAMS__
 ) {
-  // Winner path: all lanes must reach barriers — never early-return before reduction.
-  // track_winner is uniform, so this barrier stays in uniform control flow.
-  if (u.track_winner != 0u) {
-    if (lid == 0u) {
-      atomicStore(&wg_best_iter, 0u);
-      atomicStore(&wg_best_idx, 0u);
-    }
-    workgroupBarrier();
-  }
-
+__WINNER_INIT__
   var n = 0.0;
-  var rebase_count = 0u;
+__WINNER_STATE__
   // Tiled submits: gid is local to the strip; origin_* shifts into pass space.
   let gx = gid.x + u.origin_x;
   let gy = gid.y + u.origin_y;
@@ -403,19 +391,13 @@ fn cs_main(
       break;
     }
 
-    // Glitch: |Z+W|² < 2 |W|²  ⟺  |Z|² + 2 Re(Z·W) < |W|²
-    // Evaluate in SCALAR so sf2==0 (s subnormal) still rebases — including while
-    // soft (ultra-deep σ). Black-diamond keep_w avoids zeroing a live w.
+    // Zhuoran/mathr rebase: |Z+W|² < |W|² (SCALAR so soft s still rebases).
+    // Black-diamond keep_w avoids zeroing a live w.
     var resume_at_z1 = false;
     let z2 = dot(Z, Z);
-    let reZW: SCALAR = add(mul_f(Wx, Z.x), mul_f(Wy, Z.y));
-    let lhs: SCALAR = add(from_f32(z2), mul_f(reZW, 2.0));
-    // Conservative Pauldelbrot: |Z+W|² < G |Z|² with G=1e-2 (tiny Z only).
-    let want_rebase = (m + 1u >= u.orbit_len)
-      || soft_lt_s(lhs, W2)
-      || (z2 > 0.0 && z2 < 1.0e-8 && soft_lt_s(z2_soft, from_f32(z2 * 1.0e-2)));
+    let want_rebase = (m + 1u >= u.orbit_len) || soft_lt_s(z2_soft, W2);
     if (want_rebase) {
-      rebase_count = rebase_count + 1u;
+__WINNER_ON_REBASE__
       let zl_s: SCALAR = sqrt_e(z2_soft);
       // Black-diamond guard: soft |Z+W|==0 but w live and s subnormal → keep w.
       let zl_zero = s_is_zero(zl_s);
@@ -580,33 +562,7 @@ fn cs_main(
   } // !did_reuse
   } // in_bounds
 
-  // Workgroup max → one race-free atomicMax into the packed global winner.
-  // Among equal iters, prefer *fewer* rebases (stable interior) over glitchy edges.
-  if (u.track_winner != 0u) {
-    var my_iter = 0u;
-    var my_key = 0u;
-    if (in_bounds && !did_reuse) {
-      my_iter = min(u32(n), 0xFFFFu); // fits WIN_ITER_SHIFT packing
-      let idx = gy * u.width + gx;
-      let rb = min(rebase_count, 255u);
-      my_key = ((255u - rb) << 16u) | (idx & WIN_INDEX_MASK);
-    }
-    atomicMax(&wg_best_iter, my_iter);
-    workgroupBarrier();
-    let best_iter = atomicLoad(&wg_best_iter);
-    if (my_iter == best_iter && best_iter > 0u) {
-      atomicMax(&wg_best_idx, my_key);
-    }
-    workgroupBarrier();
-    if (lid == 0u) {
-      let w_iter = atomicLoad(&wg_best_iter);
-      let w_idx = atomicLoad(&wg_best_idx) & WIN_INDEX_MASK;
-      if (w_iter > 0u) {
-        let packed = (w_iter << WIN_ITER_SHIFT) | w_idx;
-        atomicMax(&winner.packed, packed);
-      }
-    }
-  }
+__WINNER_TAIL__
 }
 `;
 
@@ -621,12 +577,13 @@ function assembleComputeBody(color) {
     .replaceAll('__TEX_STORE_COPY__', stores.storeCopy);
 }
 
-function buildComputeShader(arith, color, { ext = false, f16 = false } = {}) {
+function buildComputeShader(arith, color, { ext = false, f16 = false, scout = false } = {}) {
   const scalar = ext ? 'f32e' : 'f32';
   const enable = ext && f16 ? 'enable f16;\n' : '';
   const bla = BLA_FUNCS.replaceAll('SCALAR', scalar);
   const body = assembleComputeBody(color).replaceAll('SCALAR', scalar);
-  return enable + COMPUTE_PRELUDE + COMPUTE_HEAD + arith + bla + body;
+  const raw = enable + COMPUTE_PRELUDE + COMPUTE_HEAD + arith + bla + body;
+  return applyWinnerSnippets(raw, scout ? SCOUT_SNIPPETS : PROGRESSIVE_SNIPPETS);
 }
 
 /** One content quad per texture; VS forward-maps baked → display aim. */
@@ -702,17 +659,24 @@ fn fs_present(in: VSOut) -> @location(0) vec4f {
  */
 export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false } = {}) {
   const color = resolveColoring(coloringId);
+  const mk = (opts) => buildComputeShader(
+    opts.ext ? (opts.f16 ? buildArithF32eh() : buildArithF32ei()) : ARITH_F32,
+    color,
+    opts,
+  );
   return {
     id: color.id,
     format: color.format,
     n: color.n,
     bytesPerPixel: 8,
     f16: !!f16,
-    compute: buildComputeShader(ARITH_F32, color, { ext: false }),
-    computeExt: buildComputeShader(buildArithF32ei(), color, { ext: true, f16: false }),
-    computeExtF16: f16
-      ? buildComputeShader(buildArithF32eh(), color, { ext: true, f16: true })
-      : null,
+    compute: mk({ ext: false }),
+    computeExt: mk({ ext: true, f16: false }),
+    computeExtF16: f16 ? mk({ ext: true, f16: true }) : null,
+    // Scout pipelines include winner atomics (absent from progressive WGSL).
+    computeScout: mk({ ext: false, scout: true }),
+    computeScoutExt: mk({ ext: true, f16: false, scout: true }),
+    computeScoutExtF16: f16 ? mk({ ext: true, f16: true, scout: true }) : null,
     present: PRESENT_SHELL.replace('__COLORIZE__', presentFor(color)),
   };
 }

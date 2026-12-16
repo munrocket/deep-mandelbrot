@@ -2,7 +2,7 @@
  * Perturbation + rebasing (+ optional BLA) for Mandelbrot pixels.
  *
  *   z_{n+1} = 2 Z_m z_n + z_n^2 + c
- *   rebase when |Z_m + z_n| < |z_n|  →  z := Z+z, m := 0
+ *   rebase (literature): |Z+δ|² < |δ|²  →  z := Z+z, m := 0
  */
 import { lookupBLA } from './bla.js';
 
@@ -27,7 +27,7 @@ export function perturbPixel(ref, c, opts = {}) {
   const { Zx, Zy, M } = ref;
 
   while (n < maxIters && perturbs < maxPerturb && blaSteps < maxBlaSteps) {
-    // Rebase when |Z+δ| < |δ| or ref exhausted
+    // Zhuoran/mathr rebase (literature): |Z+δ|² < |δ|², or ref exhausted.
     const Zmx = m < M ? Zx[m] : 0;
     const Zmy = m < M ? Zy[m] : 0;
     const Zzx = Zmx + zx;

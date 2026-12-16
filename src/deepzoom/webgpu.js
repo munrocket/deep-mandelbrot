@@ -191,10 +191,16 @@ export async function createRenderer(canvas) {
   let computeModule;
   let computeModuleExt;
   let computeModuleExtF16;
+  let computeModuleScout;
+  let computeModuleScoutExt;
+  let computeModuleScoutExtF16;
   let presentModule;
   let computePipeline;
   let computePipelineExt;
   let computePipelineExtF16;
+  let computePipelineScout;
+  let computePipelineScoutExt;
+  let computePipelineScoutExtF16;
   let presentPipeline;
 
   async function rebuildPipelines(nextBuilt) {
@@ -203,6 +209,11 @@ export async function createRenderer(canvas) {
     computeModuleExt = device.createShaderModule({ code: nextBuilt.computeExt });
     computeModuleExtF16 = nextBuilt.computeExtF16
       ? device.createShaderModule({ code: nextBuilt.computeExtF16 })
+      : null;
+    computeModuleScout = device.createShaderModule({ code: nextBuilt.computeScout });
+    computeModuleScoutExt = device.createShaderModule({ code: nextBuilt.computeScoutExt });
+    computeModuleScoutExtF16 = nextBuilt.computeScoutExtF16
+      ? device.createShaderModule({ code: nextBuilt.computeScoutExtF16 })
       : null;
     presentModule = device.createShaderModule({ code: nextBuilt.present });
 
@@ -220,6 +231,20 @@ export async function createRenderer(canvas) {
         compute: { module: computeModuleExtF16, entryPoint: 'cs_main' },
       })
       : null;
+    computePipelineScout = await device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module: computeModuleScout, entryPoint: 'cs_main' },
+    });
+    computePipelineScoutExt = await device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module: computeModuleScoutExt, entryPoint: 'cs_main' },
+    });
+    computePipelineScoutExtF16 = computeModuleScoutExtF16
+      ? await device.createComputePipelineAsync({
+        layout: 'auto',
+        compute: { module: computeModuleScoutExtF16, entryPoint: 'cs_main' },
+      })
+      : null;
 
     presentPipeline = await device.createRenderPipelineAsync({
       layout: 'auto',
@@ -233,8 +258,11 @@ export async function createRenderer(canvas) {
     });
 
     const pipelineErr = await device.popErrorScope();
-    const modules = [computeModule, computeModuleExt, presentModule];
+    const modules = [
+      computeModule, computeModuleExt, computeModuleScout, computeModuleScoutExt, presentModule,
+    ];
     if (computeModuleExtF16) modules.push(computeModuleExtF16);
+    if (computeModuleScoutExtF16) modules.push(computeModuleScoutExtF16);
     const infos = await Promise.all(modules.map((m) => m.getCompilationInfo()));
     const shaderMsgs = infos
       .flatMap((info) => info.messages)
@@ -252,10 +280,20 @@ export async function createRenderer(canvas) {
     }
   }
 
-  function extPipelineForScale(scale) {
+  function extPipelineForScale(scale, scout = false) {
+    if (scout) {
+      return useF32ehExp(scale, hasF16) && computePipelineScoutExtF16
+        ? computePipelineScoutExtF16
+        : computePipelineScoutExt;
+    }
     return useF32ehExp(scale, hasF16) && computePipelineExtF16
       ? computePipelineExtF16
       : computePipelineExt;
+  }
+
+  function pipelineForPass(extended, scale, scout) {
+    if (!extended) return scout ? computePipelineScout : computePipeline;
+    return extPipelineForScale(scale, scout);
   }
 
   await rebuildPipelines(built);
@@ -337,8 +375,15 @@ export async function createRenderer(canvas) {
   let uploadedOrbit = null;
   let uploadedBla = null;
 
-  /** Cache compute / present bind groups by resource identity (WWDC / Babylon). */
-  const computeBindGroupCache = new Map();
+  /**
+   * Cache compute bind groups by update frequency (matches WGSL @group):
+   *   0 — uniforms + gbuffer (per dispatch / pass)
+   *   1 — prev/last (+ winner scout) (per progressive stage)
+   *   2 — orbit + BLA (per reference realloc)
+   */
+  const computeBgCache0 = new Map();
+  const computeBgCache1 = new Map();
+  const computeBgCache2 = new Map();
   const presentBindGroupCache = new Map();
   const viewIds = new WeakMap();
   let nextViewId = 1;
@@ -356,7 +401,9 @@ export async function createRenderer(canvas) {
   }
 
   function clearBindGroupCaches() {
-    computeBindGroupCache.clear();
+    computeBgCache0.clear();
+    computeBgCache1.clear();
+    computeBgCache2.clear();
     presentBindGroupCache.clear();
   }
 
@@ -756,7 +803,7 @@ export async function createRenderer(canvas) {
       f32[12] = scale;
       f32[13] = 0;
     }
-    u32[14] = trackWinner ? 1 : 0;
+    u32[14] = 0; // _pad_track (winner is compile-time scout-only)
     u32[15] = Math.max(1, stride | 0);
     // Clip ±1 must span the canvas, not the padded texture (keeps center aligned).
     u32[16] = Math.max(1, canvasWidth | 0);
@@ -891,34 +938,67 @@ export async function createRenderer(canvas) {
     pendingScreenClear = false;
   }
 
-  function getComputeBindGroup(extended, extF16, storeView, prevView, lastFrameView, uboSlot) {
+  function computePipelineFor(extended, extF16, scout) {
+    if (!extended) return scout ? computePipelineScout : computePipeline;
+    if (scout) {
+      return extF16 && computePipelineScoutExtF16
+        ? computePipelineScoutExtF16
+        : computePipelineScoutExt;
+    }
+    return extF16 && computePipelineExtF16 ? computePipelineExtF16 : computePipelineExt;
+  }
+
+  /** @returns {[GPUBindGroup, GPUBindGroup, GPUBindGroup]} */
+  function getComputeBindGroups(extended, extF16, storeView, prevView, lastFrameView, uboSlot, scout = false) {
     const slot = uboSlot % COMPUTE_UNIFORM_SLOTS;
-    const key = [
-      extended ? (extF16 ? 'h' : 'i') : '0',
-      viewCacheId(storeView),
-      viewCacheId(prevView),
-      viewCacheId(lastFrameView),
-      String(slot),
-    ].join('|');
-    let bg = computeBindGroupCache.get(key);
-    if (bg) return bg;
-    const pipeline = !extended
-      ? computePipeline
-      : (extF16 && computePipelineExtF16 ? computePipelineExtF16 : computePipelineExt);
-    bg = device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: computeUniformBuffers[slot] } },
-        { binding: 1, resource: { buffer: orbitBuffer } },
-        { binding: 2, resource: storeView },
-        { binding: 3, resource: { buffer: blaBuffer } },
-        { binding: 4, resource: { buffer: winnerBuffer } },
-        { binding: 5, resource: prevView },
-        { binding: 6, resource: lastFrameView },
-      ],
-    });
-    computeBindGroupCache.set(key, bg);
-    return bg;
+    const pipeKey = `${scout ? 's' : 'p'}|${extended ? (extF16 ? 'h' : 'i') : '0'}`;
+    const pipeline = computePipelineFor(extended, extF16, scout);
+
+    const key0 = `${pipeKey}|${viewCacheId(storeView)}|${slot}`;
+    let bg0 = computeBgCache0.get(key0);
+    if (!bg0) {
+      bg0 = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: computeUniformBuffers[slot] } },
+          { binding: 1, resource: storeView },
+        ],
+      });
+      computeBgCache0.set(key0, bg0);
+    }
+
+    const key1 = `${pipeKey}|${viewCacheId(prevView)}|${viewCacheId(lastFrameView)}`;
+    let bg1 = computeBgCache1.get(key1);
+    if (!bg1) {
+      const entries = [
+        { binding: 0, resource: prevView },
+        { binding: 1, resource: lastFrameView },
+      ];
+      // Scout WGSL declares group 1 binding 2 (winner); progressive does not.
+      if (scout) {
+        entries.push({ binding: 2, resource: { buffer: winnerBuffer } });
+      }
+      bg1 = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(1),
+        entries,
+      });
+      computeBgCache1.set(key1, bg1);
+    }
+
+    // Orbit/BLA buffer objects are stable until ensure* realloc; one entry per pipe.
+    let bg2 = computeBgCache2.get(pipeKey);
+    if (!bg2) {
+      bg2 = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(2),
+        entries: [
+          { binding: 0, resource: { buffer: orbitBuffer } },
+          { binding: 1, resource: { buffer: blaBuffer } },
+        ],
+      });
+      computeBgCache2.set(pipeKey, bg2);
+    }
+
+    return [bg0, bg1, bg2];
   }
 
   /**
@@ -1065,8 +1145,9 @@ export async function createRenderer(canvas) {
       originY,
     });
 
-    const bindGroup = getComputeBindGroup(
-      prep.extended, prep.extF16, storeView, prevView, lastFrameView, slot,
+    const useScoutPipe = trackWinner; // winner atomics live only in scout WGSL
+    const [bg0, bg1, bg2] = getComputeBindGroups(
+      prep.extended, prep.extF16, storeView, prevView, lastFrameView, slot, useScoutPipe,
     );
 
     let passDesc;
@@ -1090,10 +1171,10 @@ export async function createRenderer(canvas) {
     const pass = passDesc
       ? encoder.beginComputePass(passDesc)
       : encoder.beginComputePass();
-    pass.setPipeline(
-      prep.extended ? extPipelineForScale(prep.scale) : computePipeline,
-    );
-    pass.setBindGroup(0, bindGroup);
+    pass.setPipeline(pipelineForPass(prep.extended, prep.scale, useScoutPipe));
+    pass.setBindGroup(0, bg0);
+    pass.setBindGroup(1, bg1);
+    pass.setBindGroup(2, bg2);
     pass.dispatchWorkgroups(
       Math.ceil(dispatchW / WORKGROUP_X),
       Math.ceil(dispatchH / WORKGROUP_Y),
