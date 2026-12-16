@@ -48,18 +48,6 @@
     "iters": 50000
   },
   {
-    "id": "double-scepter-valley",
-    "section": "valleys",
-    "name": "Double Scepter Valley",
-    "blurb": "Cusp above the upper period-3 bulb (Mu-Ency R2.1/3.C(1/2)). Mirrored pairs of scepter structures.",
-    "motif": "Mirrored scepter pairs",
-    "source": "Mu-Ency",
-    "x": "0.100",
-    "y": "0.838",
-    "scale": 0.04,
-    "iters": 8192
-  },
-  {
     "id": "triple-spiral-valley",
     "section": "valleys",
     "name": "Triple Spiral Valley",
@@ -140,7 +128,7 @@
     "source": "RobotMoon Julia / classic c",
     "x": "-0.122561167",
     "y": "0.744861767",
-    "scale": 0.12,
+    "scale": 0.25,
     "iters": 4096
   },
   {

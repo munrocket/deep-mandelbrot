@@ -12,7 +12,7 @@ export const DEFAULT_COLORING = 'smooth';
 /** @type {readonly string[]} */
 export const COLORING_IDS = Object.freeze([
   'smooth',
-  'lolipop',
+  'lollipop',
   'grid',
   'stripe',
   'distance',
@@ -23,7 +23,8 @@ export const COLORING_IDS = Object.freeze([
  * @returns {typeof COLORING[keyof typeof COLORING] & { id: string }}
  */
 export function resolveColoring(id) {
-  const mapped = id === 'angle' ? 'grid' : id;
+  const mapped = id === 'angle' ? 'grid'
+    : (id === 'plastic' || id === 'lolipop' ? 'lollipop' : id);
   const key = COLORING_IDS.includes(mapped) ? mapped : DEFAULT_COLORING;
   return { id: key, ...COLORING[key] };
 }
@@ -78,7 +79,7 @@ export const COLORING = {
   textureStore(gbuffer, coord, gstore(vec4f(select(lognu, 0.0, interior), exit, 0.0, 0.0)));
 `,
     present: COMMON + /* wgsl */ `
-  fn colorize(g: vec4f) -> vec4f {
+  fn colorize(g: vec4f, _win: vec2f) -> vec4f {
     let live = g.g >= 0.5;
     let rgb = palette_cos(g.r + fmod(u.time, TAU));
     return vec4f(select(vec3f(0.0), rgb, live), 1.0);
@@ -86,16 +87,43 @@ export const COLORING = {
   `,
   },
 
-  lolipop: {
-    n: 1,
+  // Prior lolipop albedo + Phong normals (gcollombet/mandelbrot_rust_wgpu).
+  lollipop: {
+    n: 2,
     format: 'rgba16float',
-    stateInit: '',
-    onBla: '',
-    onStep: '',
+    stateInit: /* wgsl */ `
+  var der = vec2f(1.0, 0.0);
+`,
+    onBla: /* wgsl */ `
+          {
+            let Ad = vec2f(b.ax, b.ay);
+            der = cmul(Ad, der);
+            let d2 = dot(der, der);
+            der = select(der, der * inverseSqrt(max(d2, 1e-30)) * 1e6, d2 > 1e20);
+          }
+`,
+    onStep: /* wgsl */ `
+    {
+      der = 2.0 * cmul(z_full, der);
+      // Keep der finite across deep orbits (direction matters more than scale).
+      let d2 = dot(der, der);
+      der = select(der, der * inverseSqrt(max(d2, 1e-30)) * 1e6, d2 > 1e20);
+    }
+`,
     writeResult: /* wgsl */ `
   let interior = n >= f32(steps) - 0.5 && zz <= u.square_radius;
   let exit = select(1.0, 0.0, interior);
-  textureStore(gbuffer, coord, gstore(vec4f(select(lognu, 0.0, interior), exit, 0.0, 0.0)));
+  let zden = max(dot(z_esc, z_esc), 1e-30);
+  var nd = vec2f(dot(der, z_esc), der.y * z_esc.x - der.x * z_esc.y) / zden;
+  let ndlen = length(nd);
+  nd = select(nd, nd * (1e4 / max(ndlen, 1e-30)), ndlen > 1e4);
+  nd = select(nd, vec2f(0.0), !(nd.x == nd.x && nd.y == nd.y));
+  textureStore(gbuffer, coord, gstore(vec4f(
+    select(lognu, 0.0, interior),
+    exit,
+    select(nd.x, 0.0, interior),
+    select(nd.y, 0.0, interior),
+  )));
 `,
     present: COMMON + /* wgsl */ `
 fn pcg1f(n: u32) -> u32 {
@@ -119,12 +147,44 @@ fn lolipop_albedo(x: f32) -> vec3f {
   let bu = fract(x * bands);
   let bv = floor(x * bands) / bands;
   let col = rainbow(rand11(bv) + 0.2 * bu);
-  return mix(vec3f(0.92, 0.97, 1.0), col, 1. - smoothstep(.0, .03, bu) + smoothstep(.07, .1, bu));
+  return mix(vec3f(0.92, 1.0, 1.0), col, 1. - smoothstep(-.04, -.01, bu) + smoothstep(.07, .1, bu));
 }
 
-fn colorize(g: vec4f) -> vec4f {
+// Window / clip as a cheap environment field.
+fn window_env_srgb(p: vec2f) -> vec3f {
+  let dx = p.x / 5.0;
+  let dy = p.y / 5.0;
+  return vec3f(
+    0.5 + 0.5 * cos(1.4 + sin(dx) - 0.5),
+    0.5 + 0.5 * sin(-3.14 + sin(dy - dx)),
+    0.5 + 0.5 * cos(-3.14 + cos(dx * 3.14) - 0.5),
+  );
+}
+
+// Blackle Mori soft diffuse: tiny half-Lambert blend.
+fn soft_phong_diff(N: vec3f, L: vec3f) -> f32 {
+  let shade = dot(L, N);
+  return mix(max(shade, 0.0), shade * 0.5 + 0.5, 0.1);
+}
+
+fn colorize(g: vec4f, win: vec2f) -> vec4f {
   let live = g.g >= 0.5;
-  let rgb = lolipop_albedo(g.r + fmod(u.time, TAU));
+  let albedo = srgb_to_linear(lolipop_albedo(g.r + 0.3*u.time));
+  let env = srgb_to_linear(window_env_srgb(win));
+
+  let N = normalize(vec3f(g.b, g.a, 1.0));
+  let V = vec3f(0.0, 0.0, 1.0);
+  let L = normalize(vec3f(cos(u.time * 0.5), sin(u.time * 0.5), 1.5));
+  let H = normalize(L + V);
+  let R = reflect(-V, N);
+  let env_spec = srgb_to_linear(window_env_srgb(R.xy * 5.0));
+
+  let diff = soft_phong_diff(N, L);
+  let ndoth = max(dot(N, H), 0.0);
+  let ambient = 0.18 * env * albedo;
+  let diffuse = 0.82 * albedo * min(diff * 2.5, 1.0);
+  let specular = 0.35 * env_spec * pow(ndoth, 32.0);
+  let rgb = linear_to_srgb(ambient + diffuse + specular);
   return vec4f(select(vec3f(0.0), rgb, live), 1.0);
 }
 `,
@@ -155,7 +215,7 @@ fn colorize(g: vec4f) -> vec4f {
   )));
 `,
     present: COMMON + /* wgsl */ `
-fn colorize(g: vec4f) -> vec4f {
+fn colorize(g: vec4f, _win: vec2f) -> vec4f {
   let live = g.g >= 0.5;
   let hue = g.r / 64.0;
   let sat = g.b * 0.7;
@@ -187,7 +247,7 @@ fn colorize(g: vec4f) -> vec4f {
   textureStore(gbuffer, coord, gstore(vec4f(select(stripe, 0.0, interior), exit, 0.0, 0.0)));
 `,
     present: COMMON + /* wgsl */ `
-fn colorize(g: vec4f) -> vec4f {
+fn colorize(g: vec4f, _win: vec2f) -> vec4f {
   let live = g.g >= 0.5;
   let rgb = palette_cos(g.r * TAU + fmod(u.time, TAU));
   return vec4f(select(vec3f(0.0), rgb, live), 1.0);
@@ -223,7 +283,7 @@ fn colorize(g: vec4f) -> vec4f {
   textureStore(gbuffer, coord, gstore(vec4f(select(logd, 0.0, interior), exit, 0.0, 0.0)));
 `,
     present: COMMON + /* wgsl */ `
-fn colorize(g: vec4f) -> vec4f {
+fn colorize(g: vec4f, _win: vec2f) -> vec4f {
   let live = g.g >= 0.5;
   let rgb = palette_cos(g.r * 0.35 - fmod(u.time, TAU));
   return vec4f(select(vec3f(0.0), rgb, live), 1.0);

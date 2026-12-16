@@ -597,6 +597,7 @@ struct PresentUniforms {
 struct VSOut {
   @builtin(position) pos: vec4f,
   @location(0) tex_uv: vec2f, // padded-tex UV for content
+  @location(1) win: vec2f,    // display clip xy ≈ [-1,1] (window / environment)
 };
 
 @group(0) @binding(0) var<uniform> u: PresentUniforms;
@@ -622,9 +623,11 @@ fn vs_quad(@builtin(vertex_index) vi: u32) -> VSOut {
   );
   let uv = corners[vi];
   let a = vec2f(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y);
+  let clip = forward_clip(a);
   var out: VSOut;
-  out.pos = vec4f(forward_clip(a), 0.0, 1.0);
+  out.pos = vec4f(clip, 0.0, 1.0);
   out.tex_uv = uv * u.content_scale;
+  out.win = clip;
   return out;
 }
 
@@ -640,7 +643,7 @@ fn fs_present(in: VSOut) -> @location(0) vec4f {
   if (u.discard_empty != 0u && g.g < 0.5) {
     discard;
   }
-  return colorize(g);
+  return colorize(g, in.win);
 }
 `;
 
