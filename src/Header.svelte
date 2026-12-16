@@ -2,6 +2,8 @@
   export let showLoc = 'center (-0.75, 0) scale 2';
   export let onReset = () => {};
   export let onOpenGuide = () => {};
+  export let autopilotActive = false;
+  export let onToggleAutopilot = () => {};
 
   const SITE = 'https://mandelbrot.js.org/';
 
@@ -67,9 +69,31 @@
       >
         <span class="guide-label" aria-hidden="true">?</span>
       </button>
+      <button
+        id="autopilot"
+        class="icon-btn has-background-link has-text-white"
+        class:autopilot-on={autopilotActive}
+        type="button"
+        on:click={onToggleAutopilot}
+        title={autopilotActive ? 'Stop Autopilot (Space)' : 'Autopilot (Space)'}
+        aria-label={autopilotActive ? 'Stop Autopilot' : 'Start Autopilot'}
+        aria-pressed={autopilotActive}
+      >
+        {#if autopilotActive}
+          <svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor" />
+            <rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor" />
+          </svg>
+        {:else}
+          <svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="currentColor" d="M8 5.14v13.72L19 12 8 5.14z" />
+          </svg>
+        {/if}
+      </button>
       <div class="loc" title={showLoc}>
         <span class="loc-xy">{locXy}</span>
         {#if locScale}<span class="loc-scale">{locScale}</span>{/if}
+        {#if autopilotActive}<span class="loc-auto">autopilot</span>{/if}
       </div>
       <button
         id="reload"
@@ -227,6 +251,16 @@
   .loc-scale {
     flex-shrink: 0;
     color: #eee;
+  }
+
+  .loc-auto {
+    flex-shrink: 0;
+    color: #7ec8ff;
+  }
+
+  .icon-btn.autopilot-on {
+    background: #3273dc !important;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
   }
 
   @media screen and (max-width: 720px) {

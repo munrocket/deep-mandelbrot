@@ -2,13 +2,21 @@
  * Deep zoom Mandelbrot: BigDecimal reference → WebGPU storage buffer,
  * perturbation + BLA (GPU). Series approximation is intentionally omitted.
  */
-export { bd, rounding, digitsForScale, toNumber, add, sub, mul, div, trimToDigits } from './bd.js';
+export {
+  bd, rounding, digitsForScale, toNumber, negLog10Abs,
+  add, sub, mul, div, trimToDigits,
+} from './bd.js';
 export { searchOriginNewtonRaphson, autoIterations } from './search.js';
 export {
   originFromScoutPixel,
   shouldUpgradeOrigin,
   pendingWinnerStillDeep,
 } from './scout.js';
+export {
+  acquireAutopilotTarget,
+  sampleItersForAutopilot,
+  AUTOPILOT_LOG_STEP,
+} from './autopilot.js';
 
 import { bd, sub, div, rounding, digitsForScale, toNumber, trimToDigits } from './bd.js';
 import { computeReference, extendReference, packOrbitArray, itersForScale } from './reference.js';

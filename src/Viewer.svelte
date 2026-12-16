@@ -2,9 +2,11 @@
   import { onMount } from 'svelte';
   import {
     bd, prepareView, add, sub, mul, div, rounding, digitsForScale, toNumber,
+    negLog10Abs,
     autoIterations, searchOriginNewtonRaphson,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep,
     shouldAutoBla, preparedCacheKey,
+    acquireAutopilotTarget, sampleItersForAutopilot, AUTOPILOT_LOG_STEP,
   } from './deepzoom/index.js';
   import {
     createRenderer,
@@ -56,6 +58,9 @@
   export let coloring = 'smooth';
   export let onBumpIters = (_dir) => {};
   export let onColoringChange = () => {};
+  /** Bound from App/Header — Autopilot on/off. */
+  export let autopilotActive = false;
+  export let onToggleAutopilot = () => {};
 
   let gpuCanvas;
   let controlCanvas;
@@ -294,6 +299,129 @@
     const CLICK_ZOOM_OUT = 5;
     /** Pinch zoom gain: PC trackpad + mobile two-finger (rotation stays 1:1). */
     const PINCH_ZOOM_GAIN = 1;
+
+    /** Autopilot: continuous dive + boundary retarget. */
+    const AUTOPILOT_SPEED = 0.85;
+    const AUTOPILOT_STEER = 7.2;
+    /** Dive with interactive warp, then settle a progressive frame. */
+    const AUTOPILOT_DIVE_MS = 180;
+    const AUTOPILOT_MIN_HX = 1e-300;
+    let autopilotOn = false;
+    let autopilotTarget = null;
+    let lastAutopilotLogZoom = -Infinity;
+    let autopilotRaf = 0;
+    let autopilotLast = 0;
+    let autopilotDiveStarted = 0;
+    let autopilotSettling = false;
+    let autopilotAcquireBusy = false;
+
+    function stopAutopilot() {
+      const wasOn = autopilotOn;
+      autopilotOn = false;
+      autopilotActive = false;
+      autopilotSettling = false;
+      autopilotAcquireBusy = false;
+      autopilotTarget = null;
+      if (autopilotRaf) {
+        cancelAnimationFrame(autopilotRaf);
+        autopilotRaf = 0;
+      }
+      if (wasOn && interactiveWarp) {
+        endInteractiveWarp({ push: true });
+      }
+    }
+
+    function interruptAutopilot() {
+      if (autopilotOn || autopilotActive) stopAutopilot();
+    }
+
+    function maybeAcquireAutopilotTarget(force = false) {
+      if (!autopilotOn || autopilotAcquireBusy) return;
+      const logZ = negLog10Abs(aim.hx);
+      if (logZ == null || !Number.isFinite(logZ)) return;
+      if (!force && logZ - lastAutopilotLogZoom < AUTOPILOT_LOG_STEP) return;
+      autopilotAcquireBusy = true;
+      lastAutopilotLogZoom = logZ;
+      try {
+        const found = acquireAutopilotTarget(aim, {
+          maxIter: sampleItersForAutopilot(prevIters || showIters || 1000, aim.hx),
+        });
+        if (found) {
+          autopilotTarget = { x: found.x, y: found.y };
+        } else {
+          lastAutopilotLogZoom -= AUTOPILOT_LOG_STEP * 0.65;
+        }
+      } finally {
+        autopilotAcquireBusy = false;
+      }
+    }
+
+    function startAutopilot() {
+      if (dead || deviceLostMarked || !renderer || renderer.lost) return;
+      autopilotOn = true;
+      autopilotActive = true;
+      autopilotTarget = { x: bd(aim.x), y: bd(aim.y) };
+      lastAutopilotLogZoom = -Infinity;
+      autopilotSettling = false;
+      autopilotLast = performance.now();
+      autopilotDiveStarted = autopilotLast;
+      maybeAcquireAutopilotTarget(true);
+      if (!autopilotRaf) autopilotRaf = requestAnimationFrame(autopilotTick);
+    }
+
+    onToggleAutopilot = () => {
+      if (autopilotOn) stopAutopilot();
+      else startAutopilot();
+    };
+
+    function autopilotTick(now) {
+      if (!autopilotOn || dead || deviceLostMarked) {
+        autopilotRaf = 0;
+        return;
+      }
+      autopilotRaf = requestAnimationFrame(autopilotTick);
+
+      if (autopilotSettling) {
+        if (drawInFlight || interactiveWarp || needsDraw) return;
+        autopilotSettling = false;
+        autopilotDiveStarted = now;
+        autopilotLast = now;
+        maybeAcquireAutopilotTarget(false);
+        return;
+      }
+
+      const dt = Math.min(0.05, Math.max(0.001, (now - autopilotLast) / 1000));
+      autopilotLast = now;
+
+      const dig = currentDigits(aim.hx);
+      const r = rounding(dig);
+      const steer = 1 - Math.exp(-AUTOPILOT_STEER * dt);
+      if (autopilotTarget) {
+        aim.x = add(aim.x, mul(sub(autopilotTarget.x, aim.x, r), bd(steer), r), r);
+        aim.y = add(aim.y, mul(sub(autopilotTarget.y, aim.y, r), bd(steer), r), r);
+      }
+
+      const factor = Math.exp(-AUTOPILOT_SPEED * dt);
+      const hxN = Math.abs(toNumber(aim.hx));
+      if (!(hxN > 0) || !Number.isFinite(hxN) || hxN * factor < AUTOPILOT_MIN_HX) {
+        stopAutopilot();
+        return;
+      }
+      aim.hx = mul(aim.hx, bd(factor), r);
+      aim.hy = mul(aim.hy, bd(factor), r);
+
+      displayAim = floatAim(aim);
+      commitAimChrome();
+      if (!interactiveWarp) startInteractiveWarp();
+
+      maybeAcquireAutopilotTarget(false);
+
+      if (now - autopilotDiveStarted >= AUTOPILOT_DIVE_MS) {
+        autopilotSettling = true;
+        if (interactiveWarp) endInteractiveWarp({ push: false });
+        else scheduleDraw();
+      }
+    }
 
     function aimKey(a) {
       return `${a.x}|${a.y}|${a.hx}|${a.phi || 0}`;
@@ -1332,7 +1460,12 @@
       displayAim = floatAim(aim);
     }
 
-    function endInteractiveWarp() {
+    /**
+     * @param {{ push?: boolean }} [opts]
+     *   push (default true) → history entry for a finished gesture.
+     *   Autopilot settle passes push:false to avoid history spam.
+     */
+    function endInteractiveWarp(opts = {}) {
       interactiveWarp = false;
       preferProgressive = true;
       transitionActive = false;
@@ -1340,7 +1473,7 @@
       transitionTo = null;
       displayAim = floatAim(aim);
       // One history entry for the finished pan/pinch/wheel gesture.
-      commitAimChrome({ push: true });
+      commitAimChrome(opts.push === false ? { replace: true } : { push: true });
       clearTimeout(wheelTimer);
       clearTimeout(redrawTimer);
       wheelTimer = null;
@@ -1543,6 +1676,7 @@
 
     function onMouseDown(e) {
       if (performance.now() < ignoreMouseUntil) return;
+      interruptAutopilot();
       noteMousePos(e);
       mouseDownPos = getPos(e);
 
@@ -1720,6 +1854,7 @@
       e.preventDefault();
       // Safari 15+ also emits wheel during trackpad pinch — gesture path owns that.
       if (gestureActive) return;
+      interruptAutopilot();
       noteMousePos(e);
       // Pivot = mouse (as if two fingers met at the cursor). Chrome pinch = wheel only.
       const pos = mousePivot();
@@ -1923,6 +2058,7 @@
       // Real mouse → aim box / middle-pan. Fingers go through TouchEvents when available.
       if (e.pointerType === 'mouse') return;
       if (supportsTouchEvents && e.pointerType === 'touch') return;
+      interruptAutopilot();
       e.preventDefault();
       try { control.setPointerCapture(e.pointerId); } catch { /* ignore */ }
       const { offsetX, offsetY } = eventOffsets(e);
@@ -1967,6 +2103,7 @@
     // Primary finger path: phones, iPad/tablet, PC multitouch screens.
     function onTouchStart(e) {
       e.preventDefault();
+      interruptAutopilot();
       syncTouchesFromList(e.touches);
       syncTouchModeFromPointers();
     }
@@ -2000,6 +2137,7 @@
       if (activePointers.size > 0) return;
 
       if (e.type === 'gesturestart') {
+        interruptAutopilot();
         gestureActive = true;
         gestureLastScale = 1;
         gesturePhi0 = aim.phi || 0;
@@ -2113,12 +2251,22 @@
     }
 
     onMobileZoomOut = () => {
+      interruptAutopilot();
       const { w, h } = viewPixelSize();
       const mid = getPosFromXY(w * 0.5, h * 0.5);
       zoomAbout(mid, CLICK_ZOOM_OUT);
     };
 
     onReset = () => {
+      // Drop autopilot without endInteractiveWarp — reset clears warp/draw next.
+      autopilotOn = false;
+      autopilotActive = false;
+      autopilotSettling = false;
+      autopilotTarget = null;
+      if (autopilotRaf) {
+        cancelAnimationFrame(autopilotRaf);
+        autopilotRaf = 0;
+      }
       // Cancel in-flight touch pan/pinch + debounced redraws so reset always wins.
       interactiveWarp = false;
       preferProgressive = false;
@@ -2180,6 +2328,15 @@
     function onHashChange() {
       if (writingUrl || dead) {
         return;
+      }
+      // Guide / Back-Forward jumps: stop autopilot without a gesture settle.
+      autopilotOn = false;
+      autopilotActive = false;
+      autopilotSettling = false;
+      autopilotTarget = null;
+      if (autopilotRaf) {
+        cancelAnimationFrame(autopilotRaf);
+        autopilotRaf = 0;
       }
       const next = parseAim(location.hash);
       if (!next) {
@@ -2328,6 +2485,12 @@
 
     return () => {
       dead = true;
+      autopilotOn = false;
+      autopilotActive = false;
+      if (autopilotRaf) {
+        cancelAnimationFrame(autopilotRaf);
+        autopilotRaf = 0;
+      }
       cancelAnimationFrame(presentRaf);
       control.removeEventListener('mousedown', onMouseDown);
       control.removeEventListener('mouseup', onMouseUp);

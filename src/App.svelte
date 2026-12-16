@@ -4,6 +4,8 @@
 	import Footer from './Footer.svelte';
 	import Guide from './Guide.svelte';
 
+	import { onMount } from 'svelte';
+
 	let showLoc = 'center (-0.75, 0) scale 2';
 	let onReset = () => {};
 	let showIters = 2048;
@@ -13,18 +15,43 @@
 	let onBumpIters = (_dir) => {};
 	let onColoringChange = () => {};
 	let guideOpen = false;
+	let autopilotActive = false;
+	let onToggleAutopilot = () => {};
 
 	function openGuide() {
+		if (autopilotActive) onToggleAutopilot();
 		guideOpen = true;
 	}
 
 	function closeGuide() {
 		guideOpen = false;
 	}
+
+	function onKeyDown(e) {
+		if (e.code !== 'Space' && e.key !== ' ') return;
+		const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+		if (tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable)) {
+			return;
+		}
+		if (guideOpen) return;
+		e.preventDefault();
+		onToggleAutopilot();
+	}
+
+	onMount(() => {
+		window.addEventListener('keydown', onKeyDown);
+		return () => window.removeEventListener('keydown', onKeyDown);
+	});
 </script>
 
 <main>
-	<Header {showLoc} {onReset} onOpenGuide={openGuide} />
+	<Header
+		{showLoc}
+		{onReset}
+		onOpenGuide={openGuide}
+		{autopilotActive}
+		{onToggleAutopilot}
+	/>
 	<Viewer
 		bind:showLoc
 		bind:onReset
@@ -34,6 +61,8 @@
 		bind:coloring
 		bind:onBumpIters
 		bind:onColoringChange
+		bind:autopilotActive
+		bind:onToggleAutopilot
 	/>
 	<Footer
 		{showIters}
