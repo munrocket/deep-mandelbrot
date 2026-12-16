@@ -28,13 +28,16 @@ import {
 import { DEFAULT_COLORING, resolveColoring } from './color.wgsl.js';
 import { bd, sub, toNumber, digitsForScale, rounding } from './bd.js';
 
-// rotor(8)+center(8)+size(8)+imax/orbit(8)+radius/w/h/bla(16)+scale/exp/track/stride(16)
-// +canvas/reuse/skip/escaped/pad(16)=96
-const COMPUTE_UNIFORM_SIZE = 96;
+// rotor+center+size(24)+imax/orbit/radius/flags(16)+w/h/scale/exp(16)
+// +stride/canvas/origin/pad(24)=80; flags: reuse_prev|skip_interior|reuse_escaped
+const COMPUTE_UNIFORM_SIZE = 80;
+const FLAG_REUSE_PREV = 1;
+const FLAG_SKIP_INTERIOR = 2;
+const FLAG_REUSE_ESCAPED = 4;
 /** Slots so 4+1 can share one submit without clobbering uniforms mid-encoder. */
 const COMPUTE_UNIFORM_SLOTS = 2;
-// time/mode/discard/pad(16)+content/aspect(16)+delta/disp(16)+baked/pad(16)=64
-const PRESENT_UNIFORM_SIZE = 64;
+// time/discard/content_scale(16)+map_mat(16)+map_off/pad(16)=48
+const PRESENT_UNIFORM_SIZE = 48;
 const WINNER_BYTES = 8;
 /** Scout iter ceiling: matches 16-bit packed winner. */
 const SCOUT_IMAX_CAP = 65535;
@@ -733,8 +736,6 @@ export async function createRenderer(canvas) {
     const bla = frame.blaBuffer instanceof Float32Array && frame.blaBuffer.byteLength > 0
       ? frame.blaBuffer
       : emptyBla;
-    const blaEnabled = !!(frame.blaBuffer && frame.blaBuffer.byteLength > 0
-      && new Uint32Array(frame.blaBuffer.buffer, frame.blaBuffer.byteOffset, 2)[1] > 0);
     ensureBlaBuffer(bla.byteLength);
     if (uploadedBla !== bla) {
       device.queue.writeBuffer(blaBuffer, 0, bla.buffer, bla.byteOffset, bla.byteLength);
@@ -750,7 +751,6 @@ export async function createRenderer(canvas) {
     const extended = useExtendedScale(scale);
     return {
       orbitLen,
-      blaEnabled,
       scale,
       extended,
       /** Mid-deep f16 exp; false → f32ei (no f16 or σ ≤ 1e-151). */
@@ -776,8 +776,8 @@ export async function createRenderer(canvas) {
   }
 
   function writeComputeUniforms(slot, {
-    rotor, center, size, imax, orbitLen, squareRadius, width, height, blaEnabled,
-    pixelScale, extended, trackWinner, stride, canvasWidth, canvasHeight, reusePrev,
+    rotor, center, size, imax, orbitLen, squareRadius, width, height,
+    pixelScale, extended, stride, canvasWidth, canvasHeight, reusePrev,
     skipInterior, reuseEscaped, originX = 0, originY = 0,
   }) {
     const f32 = computeUniformF32;
@@ -791,9 +791,11 @@ export async function createRenderer(canvas) {
     u32[6] = imax >>> 0;
     u32[7] = orbitLen >>> 0;
     f32[8] = squareRadius;
-    u32[9] = width >>> 0;
-    u32[10] = height >>> 0;
-    u32[11] = blaEnabled ? 1 : 0;
+    u32[9] = (reusePrev ? FLAG_REUSE_PREV : 0)
+      | (skipInterior ? FLAG_SKIP_INTERIOR : 0)
+      | (reuseEscaped ? FLAG_REUSE_ESCAPED : 0);
+    u32[10] = width >>> 0;
+    u32[11] = height >>> 0;
     const scale = pixelScale != null ? pixelScale : 1;
     if (extended) {
       const { m, e } = frexp64(scale);
@@ -803,17 +805,13 @@ export async function createRenderer(canvas) {
       f32[12] = scale;
       f32[13] = 0;
     }
-    u32[14] = 0; // _pad_track (winner is compile-time scout-only)
-    u32[15] = Math.max(1, stride | 0);
+    u32[14] = Math.max(1, stride | 0);
     // Clip ±1 must span the canvas, not the padded texture (keeps center aligned).
-    u32[16] = Math.max(1, canvasWidth | 0);
-    u32[17] = Math.max(1, canvasHeight | 0);
-    u32[18] = reusePrev ? 1 : 0;
-    u32[19] = skipInterior ? 1 : 0;
-    u32[20] = reuseEscaped ? 1 : 0;
-    u32[21] = originX >>> 0;
-    u32[22] = originY >>> 0;
-    u32[23] = 0;
+    u32[15] = Math.max(1, canvasWidth | 0);
+    u32[16] = Math.max(1, canvasHeight | 0);
+    u32[17] = originX >>> 0;
+    u32[18] = originY >>> 0;
+    u32[19] = 0;
     const ubo = computeUniformBuffers[slot] || computeUniformBuffers[0];
     device.queue.writeBuffer(ubo, 0, computeUniformBytes);
   }
@@ -895,21 +893,17 @@ export async function createRenderer(canvas) {
     const baked = bakedAim || disp;
     const { mapMat, mapOff } = buildForwardMap(baked, disp, aspect);
     presentUniformF32[0] = time || 0;
-    presentUniformU32[1] = 0; // unused (coloring is compiled in)
-    presentUniformU32[2] = discardEmpty ? 1 : 0;
-    presentUniformU32[3] = 0;
-    presentUniformF32[4] = contentScale ? contentScale[0] : 1;
-    presentUniformF32[5] = contentScale ? contentScale[1] : 1;
-    presentUniformF32[6] = 0;
-    presentUniformF32[7] = 0;
-    presentUniformF32[8] = mapMat[0];
-    presentUniformF32[9] = mapMat[1];
-    presentUniformF32[10] = mapMat[2];
-    presentUniformF32[11] = mapMat[3];
-    presentUniformF32[12] = mapOff[0];
-    presentUniformF32[13] = mapOff[1];
-    presentUniformF32[14] = 0;
-    presentUniformF32[15] = 0;
+    presentUniformU32[1] = discardEmpty ? 1 : 0;
+    presentUniformF32[2] = contentScale ? contentScale[0] : 1;
+    presentUniformF32[3] = contentScale ? contentScale[1] : 1;
+    presentUniformF32[4] = mapMat[0];
+    presentUniformF32[5] = mapMat[1];
+    presentUniformF32[6] = mapMat[2];
+    presentUniformF32[7] = mapMat[3];
+    presentUniformF32[8] = mapOff[0];
+    presentUniformF32[9] = mapOff[1];
+    presentUniformF32[10] = 0;
+    presentUniformF32[11] = 0;
     device.queue.writeBuffer(buffer, 0, presentUniformBytes);
   }
 
@@ -1131,10 +1125,8 @@ export async function createRenderer(canvas) {
       squareRadius: prep.squareRadius,
       width,
       height,
-      blaEnabled: prep.blaEnabled,
       pixelScale: prep.scale,
       extended: prep.extended,
-      trackWinner,
       stride: outStride,
       canvasWidth: scout ? width : (poolContentW || canvasW),
       canvasHeight: scout ? height : (poolContentH || canvasH),

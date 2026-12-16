@@ -61,6 +61,8 @@ fn gstore(v: vec4f) -> vec4f {
 `;
 
 const COMPUTE_HEAD = /* wgsl */ `
+// flags: bit0 reuse_prev | bit1 skip_interior | bit2 reuse_escaped
+// BLA on/off is bla_raw M (emptyBla → M=0); no uniform bit.
 struct ComputeUniforms {
   rotor: vec2f,
   center: vec2f,       // offset / σ
@@ -68,21 +70,17 @@ struct ComputeUniforms {
   imax: u32,
   orbit_len: u32,
   square_radius: f32,
+  flags: u32,
   width: u32,          // pass width
   height: u32,         // pass height
-  bla_enabled: u32,
   pixel_scale: f32,    // σ as f32, or f32e mantissa
   pixel_scale_exp: f32,// 0 in f32 mode; base-2 exp (narrowed to f16/u32 in f32e)
-  _pad_track: u32,     // UBO slot kept; scout winner is compile-time only
-  stride: u32,         // screen pixels per pass texel (8/4/2/1); scout uses 1
+  stride: u32,         // screen pixels per pass texel (16/4/1); scout uses 1
   canvas_w: u32,       // real canvas width (clip ±1 spans this, not padded tex)
   canvas_h: u32,       // real canvas height
-  reuse_prev: u32,     // 1 → every-4th texel copies from prev_tex (1/16)
-  skip_interior: u32,  // 1 → 3×3 eroded coarse mask skips safe interiors
-  reuse_escaped: u32,  // 1 → copy exterior from last_frame (iters-only refine)
   origin_x: u32,       // tiled dispatch: add to gid.x (pass-local texel)
   origin_y: u32,       // tiled dispatch: add to gid.y
-  _pad0: u32,
+  _pad0: u32,          // UBO size → 80
 };
 
 // Bind groups by update frequency (lower = changes more often):
@@ -159,12 +157,10 @@ fn lookup_bla(m: u32, w_hat: vec2f, s2: SCALAR) -> BlaHit {
   var hit: BlaHit;
   hit.ok = 0u;
   hit.l = 0u;
-  if (u.bla_enabled == 0u) {
-    return hit;
-  }
   let L = bla_raw[0];
   let M = bla_raw[1];
   let min_level = bla_raw[2];
+  // M==0 when emptyBla / no table (replaces a former bla_enabled uniform).
   if (M == 0u || m == 0u || m >= M) {
     return hit;
   }
@@ -247,14 +243,14 @@ __WINNER_STATE__
   let ch = max(u.canvas_h, 1u);
 
   // 4× finer than prev: pass texel (4i,4j) == prev (i,j) → 1/16 copy.
-  if (u.reuse_prev != 0u && (gx & 3u) == 0u && (gy & 3u) == 0u) {
+  if ((u.flags & 1u) != 0u && (gx & 3u) == 0u && (gy & 3u) == 0u) {
     let prev = textureLoad(prev_tex, vec2i(i32(gx >> 2u), i32(gy >> 2u)), 0);
     __TEX_STORE_COPY__
     did_reuse = true;
   }
 
   // Iters-only refine: exterior (g≥0.5 exit) is invariant when only imax grows.
-  if (!did_reuse && u.reuse_escaped != 0u) {
+  if (!did_reuse && (u.flags & 4u) != 0u) {
     let lx = i32(gx * stride);
     let ly = i32(gy * stride);
     let lf_dims = vec2i(textureDimensions(last_frame, 0));
@@ -277,7 +273,7 @@ __WINNER_STATE__
   // Solid-guess: if 3×3 coarse neighborhood is interior, skip PT/BLA.
   // OOB / past-canvas neighbors count as not-interior (padding exit=0).
   var did_skip = false;
-  if (u.reuse_prev != 0u && u.skip_interior != 0u) {
+  if ((u.flags & 3u) == 3u) { // reuse_prev | skip_interior
     let px = i32(gx >> 2u);
     let py = i32(gy >> 2u);
     let dims = vec2i(textureDimensions(prev_tex, 0));
@@ -590,15 +586,12 @@ function buildComputeShader(arith, color, { ext = false, f16 = false, scout = fa
 const PRESENT_SHELL = /* wgsl */ `
 struct PresentUniforms {
   time: f32,
-  _pad_mode: u32,             // was color_mode; coloring is compiled in
   discard_empty: u32,
-  _pad0: u32,
   content_scale: vec2f,       // canvas / padded-tex
-  _pad1: vec2f,
   // CPU-baked clip = M·a + off (O(1); never upload absolute hx ~1e-38).
   map_mat: vec4f,             // (m00, m10, m01, m11)
   map_off: vec2f,
-  _pad2: vec2f,
+  _pad: vec2f,
 };
 
 struct VSOut {
