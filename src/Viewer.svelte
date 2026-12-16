@@ -301,11 +301,11 @@
     const PINCH_ZOOM_GAIN = 1;
 
     /** Autopilot: continuous dive + boundary retarget. */
-    const AUTOPILOT_SPEED = 0.85;
-    const AUTOPILOT_STEER = 7.2;
+    const AUTOPILOT_SPEED = 1.8;
+    const AUTOPILOT_STEER = 6.0;
     /** Dive with interactive warp, then settle a progressive frame. */
-    const AUTOPILOT_DIVE_MS = 180;
-    const AUTOPILOT_MIN_HX = 1e-300;
+    const AUTOPILOT_DIVE_MS = 500;
+    const AUTOPILOT_MIN_HX = 1e-40;
     let autopilotOn = false;
     let autopilotTarget = null;
     let lastAutopilotLogZoom = -Infinity;

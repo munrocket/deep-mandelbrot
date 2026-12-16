@@ -7,16 +7,16 @@ import {
 } from './bd.js';
 
 /** −log10 zoom increase required before picking a new target. */
-export const AUTOPILOT_LOG_STEP = 0.44;
+export const AUTOPILOT_LOG_STEP = 0.7;
 
-const GRID = 7;
-const COVERAGE = 0.72;
+const GRID = 11;
+const COVERAGE = 0.52;
 const FLOAT_HX_MIN = 1e-30;
-const SAMPLE_ITER_MAX = 1000;
+const SAMPLE_ITER_MAX = 2400;
 
 /**
  * Iteration budget for the probe grid. Kept below typical render iters so the
- * shallow-dwell cut (`iter * 0.07`) still leaves boundary candidates at home zoom.
+ * shallow-dwell cut (`iter * 0.22`) still leaves boundary candidates at home zoom.
  *
  * @param {number} [_currentIters] unused; kept for call-site compatibility
  * @param {*} [hx] view half-width (number or BigDecimal)
@@ -24,8 +24,8 @@ const SAMPLE_ITER_MAX = 1000;
 export function sampleItersForAutopilot(_currentIters, hx) {
   const lg = hx != null ? negLog10Abs(hx) : null;
   const depth = lg != null && Number.isFinite(lg) ? Math.max(0, lg) : 0;
-  // Base 150 at home scale; +60 per decade of zoom; hard cap SAMPLE_ITER_MAX.
-  return Math.min(SAMPLE_ITER_MAX, Math.max(150, Math.round(150 + depth * 60)));
+  // Base 320 at home scale; +100 per decade of zoom; hard cap SAMPLE_ITER_MAX.
+  return Math.min(SAMPLE_ITER_MAX, Math.max(320, Math.round(320 + depth * 100)));
 }
 
 function escapeFloat(cx, cy, maxIters) {
@@ -147,7 +147,8 @@ export function acquireAutopilotTarget(aim, opts = {}) {
   for (let y = 1; y < rows - 1; y++) {
     for (let x = 1; x < cols - 1; x++) {
       const v = values[y * cols + x];
-      if (v >= iter * 0.997 || v < Math.max(10, iter * 0.07)) continue;
+      // Prefer deep boundary: reject quick escapes so we dive into high-dwell filaments.
+      if (v >= iter * 0.997 || v < Math.max(40, iter * 0.22)) continue;
 
       let localMin = Infinity;
       let localMax = -Infinity;
@@ -164,12 +165,12 @@ export function acquireAutopilotTarget(aim, opts = {}) {
       }
 
       const gradient = Math.min(1, (localMax - localMin) / Math.max(20, iter * 0.4));
-      const dwell = Math.min(1, v / (iter * 0.92));
+      const dwell = Math.min(1, v / (iter * 0.82));
       const mixed = inside > 0 && escaped > 0 ? 1 : 0;
       const dx = (x / (cols - 1) - 0.5) * 2;
       const dy = (y / (rows - 1) - 0.5) * 2;
-      const centerBias = 1 - Math.min(1, Math.hypot(dx, dy)) * 0.16;
-      const score = (mixed * 1.5 + gradient * 0.95 + dwell * 0.78) * centerBias;
+      const centerBias = 1 - Math.min(1, Math.hypot(dx, dy)) * 0.06;
+      const score = (mixed * 0.9 + gradient * 0.45 + dwell * 2.1) * centerBias;
 
       if (!best || score > best.score) {
         const { fx, fy } = gridFxFy(x, y, cols, rows, coverage);
@@ -192,8 +193,9 @@ export function acquireAutopilotTarget(aim, opts = {}) {
       const v = sampleAt(
         aim, fx, fy, iter, useFloat, win, cos, sin, r, cx0, cy0, hx, hy,
       );
-      if (v >= iter * 0.997 || v < iter * 0.08) continue;
-      const score = v / iter - 0.018 * Math.hypot(rx, ry);
+      if (v >= iter * 0.997 || v < iter * 0.24) continue;
+      // Stronger dwell preference when refining aim inside the winning cell.
+      const score = v / iter * 1.35 - 0.008 * Math.hypot(rx, ry);
       if (score > refScore) {
         refScore = score;
         refined = { ...best, fx, fy, v };
