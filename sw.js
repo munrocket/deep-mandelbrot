@@ -1,7 +1,7 @@
 /* Minimal network-first SW: fresh assets online, cache fallback offline.
  * CACHE is stamped to a unique id on production `npm run build` / deploy. */
 
-const CACHE = 'deepmandel-177b142-mxqp2qfm';
+const CACHE = 'deepmandel-d863376-mxrqapo1';
 
 self.addEventListener('install', (e) => {
   e.waitUntil(self.skipWaiting());
