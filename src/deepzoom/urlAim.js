@@ -1,10 +1,13 @@
 /**
  * Persist view aim + coloring + iters + mode in the URL hash:
- *   #x=…&y=…&scale=…&phi=…&c=stripe&iters=…&mode=bla
+ *   #x=…&y=…&scale=…&phi=…&c=stripe&iters=…&mode=bla&tinyz=1
  * scale is half-width. Aspect (hy) is fixed on draw.
- * Default view (-0.75, 0, min(hx,hy)=2, smooth, PT) → empty hash.
+ * Default view (-0.75, 0, min(hx,hy)=2, smooth, PT, no tinyz) → empty hash.
  * Half-extents use min: hx = 2·max(1,aspect) so the set fits any aspect.
  * Interactive auto-BLA is scale-based (|hx| ≤ 1e-20); hash mode= pins the choice.
+ * tinyz is off unless the URL has it (forced) or the view is deep enough that
+ * the app writes hash tinyz=1 last. A legacy ?tinyz is read once, then moved
+ * into that hash param.
  */
 import { bd, BD0, add, rounding, digitsForScale, toNumber } from './bd.js';
 import { DEFAULT_COLORING, resolveColoring } from './color.wgsl.js';
@@ -39,6 +42,17 @@ export function hashHasMode(hash) {
   if (!raw) return false;
   try {
     return new URLSearchParams(raw).has('mode');
+  } catch {
+    return false;
+  }
+}
+
+/** True when the hash explicitly sets tinyz (presence forces the tiny-Z path). */
+export function hashHasTinyZ(hash) {
+  const raw = String(hash || '').replace(/^#/, '');
+  if (!raw) return false;
+  try {
+    return new URLSearchParams(raw).has('tinyz');
   } catch {
     return false;
   }
@@ -120,7 +134,7 @@ function parseIters(raw) {
 
 /**
  * @param aim
- * @param {{ coloring?: string, digits?: number, iters?: number|null, mode?: string, aspect?: number, push?: boolean }} [opts]
+ * @param {{ coloring?: string, digits?: number, iters?: number|null, mode?: string, tinyz?: boolean, aspect?: number, push?: boolean }} [opts]
  * @returns {string} query without `#`; empty string for the default home view
  */
 export function serializeAim(aim, {
@@ -128,6 +142,7 @@ export function serializeAim(aim, {
   digits,
   iters = null,
   mode = DEFAULT_MODE,
+  tinyz = false,
   aspect,
 } = {}) {
   const dig = Math.max(2, digits != null ? (digits | 0) : digitsForScale(aim.hx));
@@ -156,7 +171,7 @@ export function serializeAim(aim, {
     && m === DEFAULT_MODE
     && (i == null || i === 2048);
 
-  if (isDefaultHome) return '';
+  if (isDefaultHome && !tinyz) return '';
 
   const p = new URLSearchParams();
   p.set('x', xs);
@@ -166,10 +181,11 @@ export function serializeAim(aim, {
   if (c !== DEFAULT_COLORING) p.set('c', c);
   if (i != null) p.set('iters', String(i));
   if (m !== DEFAULT_MODE) p.set('mode', 'bla');
+  if (tinyz) p.set('tinyz', '1');
   return p.toString();
 }
 
-/** @returns {null | { x, y, hx, hy, phi: number, coloring: string, iters: number|null, mode: string }} */
+/** @returns {null | { x, y, hx, hy, phi: number, coloring: string, iters: number|null, mode: string, tinyz: boolean }} */
 export function parseAim(hash) {
   const raw = String(hash || '').replace(/^#/, '');
   if (!raw) return null;
@@ -196,6 +212,7 @@ export function parseAim(hash) {
       coloring: normalizeColoring(p.get('c')),
       iters: parseIters(p.get('iters')),
       mode: normalizeMode(p.get('mode')),
+      tinyz: p.has('tinyz'),
     };
   } catch {
     return null;
@@ -207,10 +224,41 @@ export function readAimFromLocation() {
 }
 
 /**
+ * Drop a pasted `/https://mandelbrot.js.org` (or `//https://…`) prefix and a
+ * bare leading `//`, so history saves `/#x=…` rather than the proxy path.
+ */
+function cleanPathname(pathname) {
+  let path = String(pathname || '/');
+  let decoded = path;
+  try { decoded = decodeURIComponent(path); } catch { /* keep path */ }
+  const re = /\/+https?:\/\/(?:www\.)?mandelbrot\.js\.org\/?(.*)$/i;
+  const m = decoded.match(re) || path.match(re);
+  if (m) {
+    path = m[1] || '';
+    const hi = path.indexOf('#');
+    if (hi >= 0) path = path.slice(0, hi);
+    const qi = path.indexOf('?');
+    if (qi >= 0) path = path.slice(0, qi);
+  }
+  path = path.replace(/^\/{2,}/, '/');
+  if (!path || path[0] !== '/') path = `/${path}`;
+  return path;
+}
+
+function locationWithoutQueryTinyZ(hash) {
+  const params = new URLSearchParams(location.search);
+  params.delete('tinyz');
+  const search = params.toString();
+  const q = search ? `?${search}` : '';
+  return `${cleanPathname(location.pathname)}${q}${hash || ''}`;
+}
+
+/**
  * @param aim
- * @param {{ coloring?: string, digits?: number, iters?: number|null, mode?: string, push?: boolean }} [opts]
+ * @param {{ coloring?: string, digits?: number, iters?: number|null, mode?: string, tinyz?: boolean, push?: boolean }} [opts]
  *   push: true → history.pushState (Back/Forward between zooms);
  *         false/omit → replaceState (live pan/wheel without spamming history).
+ *   tinyz: true writes hash tinyz=1 last and drops a legacy ?tinyz.
  */
 export function writeAimToLocation(aim, opts = {}) {
   if (typeof history === 'undefined' || typeof location === 'undefined') return;
@@ -220,14 +268,9 @@ export function writeAimToLocation(aim, opts = {}) {
     if (push) history.pushState(null, '', url);
     else history.replaceState(null, '', url);
   };
-  if (!q) {
-    if (location.hash) {
-      const path = `${location.pathname}${location.search}` || '/';
-      apply(path);
-    }
-    return;
-  }
-  const next = '#' + q;
-  if (location.hash === next) return;
-  apply(next);
+  const url = locationWithoutQueryTinyZ(q ? '#' + q : '');
+  const here = `${location.pathname}${location.search}${location.hash}`;
+  if (here === url) return;
+  // Absolute, so a dirty path like /https://mandelbrot.js.org/ cannot keep the prefix.
+  apply(`${location.origin}${url}`);
 }

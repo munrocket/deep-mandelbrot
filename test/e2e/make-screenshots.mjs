@@ -181,25 +181,40 @@ function chromeSession(page, state = {}) {
     async goto(url) {
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 120000 });
     },
-    async waitForCapture(timeoutMs) {
-      await page.waitForFunction(
-        () => {
-          if (window.__gpuDeviceLost) return true;
-          const hud = document.querySelector('footer.statusbar .hud');
-          // Desktop HUD is `BLA: 12ms cpu + 34ms gpu` (space after colon from formatTiming).
-          const ready = hud && /^(?:BLA|PT):\s*\d+(?:\.\d+)?(?:ms|s)(?:\s+scout\s*\+\s*\d+(?:\.\d+)?(?:ms|s))?\s+cpu\s*\+\s*\d+(?:\.\d+)?(?:ms|s)\s+gpu$/.test(hud.textContent.trim());
-          const cap = window.__gbufferCapture;
-          return !!(ready && cap && cap.rgba && cap.width > 0 && cap.height > 0);
-        },
-        null,
-        { timeout: timeoutMs },
-      );
-      const lost = await page.evaluate(() => window.__gpuDeviceLost || null);
-      if (lost || state.deviceLost) {
-        const reason =
-          (lost && lost.reason) || state.deviceLost || 'GPU device lost';
-        throw new Error(`GPU device lost: ${reason}`);
+    async captureStatus() {
+      if (state.deviceLost) {
+        return { lost: true, reason: state.deviceLost, ready: false, hud: '' };
       }
+      return page.evaluate(() => {
+        if (window.__gpuDeviceLost) {
+          return {
+            lost: true,
+            reason: (window.__gpuDeviceLost && window.__gpuDeviceLost.reason) || 'GPU device lost',
+            ready: false,
+            hud: '',
+          };
+        }
+        const hudEl = document.querySelector('footer.statusbar .hud');
+        const hud = hudEl ? hudEl.textContent.trim() : '';
+        // Desktop HUD is `BLA: 12ms cpu + 34ms gpu` (space after colon from formatTiming).
+        const hudReady = /^(?:BLA|PT):\s*\d+(?:\.\d+)?(?:ms|s)(?:\s+scout\s*\+\s*\d+(?:\.\d+)?(?:ms|s))?\s+cpu\s*\+\s*\d+(?:\.\d+)?(?:ms|s)\s+gpu$/.test(hud);
+        const cap = window.__gbufferCapture;
+        return {
+          lost: false,
+          ready: !!(hudReady && cap && cap.rgba && cap.width > 0 && cap.height > 0),
+          hud,
+        };
+      });
+    },
+    async waitForCapture(timeoutMs) {
+      const t0 = Date.now();
+      while (Date.now() - t0 < timeoutMs) {
+        const status = await this.captureStatus();
+        if (status.lost) throw new Error(`GPU device lost: ${status.reason || 'GPU device lost'}`);
+        if (status.ready) return;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      throw new Error(`waitForCapture: Timeout ${timeoutMs}ms exceeded.`);
     },
     async readCapture() {
       const lost = await page.evaluate(() => window.__gpuDeviceLost || null);
@@ -231,16 +246,82 @@ function chromeSession(page, state = {}) {
   };
 }
 
+let liveLen = 0;
+
+function fmtDur(ms) {
+  const s = ms / 1000;
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const m = Math.floor(s / 60);
+  return `${m}m${String(Math.floor(s % 60)).padStart(2, '0')}s`;
+}
+
+function clearLive() {
+  if (!liveLen || !process.stdout.isTTY) {
+    liveLen = 0;
+    return;
+  }
+  process.stdout.write(`\r${' '.repeat(liveLen)}\r`);
+  liveLen = 0;
+}
+
+function live(text) {
+  if (!process.stdout.isTTY) return;
+  const pad = text.length < liveLen ? ' '.repeat(liveLen - text.length) : '';
+  process.stdout.write(`\r${text}${pad}`);
+  liveLen = text.length;
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/** One live line while the footer is still working. Ready/fail lines stay. */
+async function waitWithProgress(session, id, mode, timeoutMs) {
+  const t0 = Date.now();
+  let lastAt = 0;
+  let lastHud = null;
+  while (Date.now() - t0 < timeoutMs) {
+    let status;
+    try {
+      status = await session.captureStatus();
+    } catch {
+      status = { lost: false, ready: false, hud: 'loading' };
+    }
+    if (status.lost) {
+      clearLive();
+      throw new Error(`GPU device lost: ${status.reason || 'GPU device lost'}`);
+    }
+    if (status.ready) {
+      clearLive();
+      return;
+    }
+    const now = Date.now();
+    const hud = status.hud || '…';
+    const gap = process.stdout.isTTY ? 250 : 5000;
+    const elapsed = now - t0;
+    const hudChanged = hud !== lastHud;
+    if (hudChanged || (now - lastAt >= gap && elapsed >= gap)) {
+      lastAt = now;
+      lastHud = hud;
+      const line = `  ${id} [${mode}]  ${fmtDur(elapsed)}  ${hud}`;
+      if (process.stdout.isTTY) live(line);
+      else console.log(line);
+    }
+    await sleep(200);
+  }
+  clearLive();
+  throw new Error(`waitForCapture: Timeout ${timeoutMs}ms exceeded.`);
+}
+
 async function captureOne(session, fixture, mode) {
   const id = fixture.id;
   const url = captureUrl(BASE, fixture, mode);
   console.log(`\n→ ${id} [${mode}]`);
-  console.log(`  ${url}`);
 
   const t0 = Date.now();
   const timeoutMs = timeoutForFixture(fixture);
   await session.goto(url);
-  await session.waitForCapture(timeoutMs);
+  await waitWithProgress(session, id, mode, timeoutMs);
   const raw = await session.readCapture();
 
   const rgba = new Float32Array(raw.rgba);
@@ -282,6 +363,7 @@ async function captureOne(session, fixture, mode) {
     console.warn(`  skip write (unexpected black): ${filename}  ${meta}`);
     return {
       id,
+      scale: String(fixture.scale),
       filename,
       width: raw.width,
       height: raw.height,
@@ -309,6 +391,7 @@ async function captureOne(session, fixture, mode) {
     console.warn(`  skip write (flat exterior): ${filename}  ${meta}`);
     return {
       id,
+      scale: String(fixture.scale),
       filename,
       width: raw.width,
       height: raw.height,
@@ -344,6 +427,7 @@ async function captureOne(session, fixture, mode) {
 
   return {
     id,
+    scale: String(fixture.scale),
     filename,
     width: raw.width,
     height: raw.height,
@@ -382,7 +466,8 @@ function loadTimings() {
 function writeTimings(results) {
   const timings = loadTimings();
   for (const r of results) {
-    if (!timings[r.id]) timings[r.id] = {};
+    const { scale: _oldScale, ...rest } = timings[r.id] || {};
+    const next = r.scale != null ? { scale: r.scale, ...rest } : { ...rest };
     const entry = {
       cpu: r.cpuMs | 0,
       gpu: r.gpuMs | 0,
@@ -401,7 +486,8 @@ function writeTimings(results) {
     };
     if (r.error) entry.error = r.error;
     if (r.flat) entry.flat = true;
-    timings[r.id][r.mode] = entry;
+    next[r.mode] = entry;
+    timings[r.id] = next;
   }
   const outPath = path.join(OUT_DIR, 'timings.json');
   fs.writeFileSync(outPath, JSON.stringify(timings, null, 2) + '\n');

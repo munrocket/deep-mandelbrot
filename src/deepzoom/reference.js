@@ -125,6 +125,79 @@ function bitLength(n) {
 }
 
 /**
+ * Threshold below which orbit samples Z_m are packed in f32e tiny-Z format
+ * inside orbit[i].zw (just above f32's 2^-126 normal floor, avoiding FTZ flush).
+ */
+const TINY_Z_EXP = -124;
+const TINY_Z_ABS = 2 ** TINY_Z_EXP;
+const TINY_Z_MAX_NEG_EXP = 16383; // 14-bit unsigned magnitude → down to 2^-16383
+
+/**
+ * Encode a tiny non-zero complex sample (mx, my) * 2^e (with e <= -1, |mx|,|my| < 1)
+ * as two guaranteed-normal f32 bit patterns (u0, u1):
+ *   u0: [sign_x:1][64 + ((-e) & 127):8][|mx|_23:23]
+ *   u1: [sign_y:1][64 + (((-e) >> 7) & 127):8][|my|_23:23]
+ * Exponent bytes stay in [64, 191] so stored f32s are never 0, subnormal, Inf, or NaN.
+ */
+function encodeTinyZWords(negX, qx, negY, qy, e) {
+  let ee = e;
+  let rx = qx;
+  let ry = qy;
+  if (rx >= 0x800000 || ry >= 0x800000) {
+    ee += 1;
+    rx >>>= 1;
+    ry >>>= 1;
+  }
+  const negE = Math.max(1, Math.min(TINY_Z_MAX_NEG_EXP, -ee));
+  const exp0 = 64 + (negE & 127);
+  const exp1 = 64 + ((negE >>> 7) & 127);
+  const u0 = (((negX ? 1 : 0) << 31) | (exp0 << 23) | (rx & 0x7fffff)) >>> 0;
+  const u1 = (((negY ? 1 : 0) << 31) | (exp1 << 23) | (ry & 0x7fffff)) >>> 0;
+  return [u0, u1];
+}
+
+/** Extract tiny-Z words directly from BigInt fixed-point (scaled by 2^bits). */
+function encodeTinyZBigInt(Zx, Zy, bits) {
+  const negX = Zx < 0n;
+  const negY = Zy < 0n;
+  const ax = negX ? -Zx : Zx;
+  const ay = negY ? -Zy : Zy;
+  const blX = ax !== 0n ? bitLength(ax) : 0;
+  const blY = ay !== 0n ? bitLength(ay) : 0;
+  const bl = blX > blY ? blX : blY;
+  if (bl === 0) return null;
+  const e = bl - bits;
+  if (e > TINY_Z_EXP) return null;
+  const shift = bl - 23;
+  let qx;
+  let qy;
+  if (shift > 0) {
+    const sh = BigInt(shift);
+    const round = 1n << BigInt(shift - 1);
+    qx = Number((ax + round) >> sh);
+    qy = Number((ay + round) >> sh);
+  } else {
+    const sh = BigInt(-shift);
+    qx = Number(ax << sh);
+    qy = Number(ay << sh);
+  }
+  return encodeTinyZWords(negX, qx, negY, qy, e);
+}
+
+/** Fallback tiny-Z encoder from f64 when ref.tinyZ is absent. */
+function encodeTinyZFloat(zx, zy) {
+  const ax = Math.abs(zx);
+  const ay = Math.abs(zy);
+  const m = ax > ay ? ax : ay;
+  if (!(m > 0 && m < TINY_Z_ABS)) return null;
+  const e = Math.floor(Math.log2(m)) + 1; // m ∈ [2^(e-1), 2^e)
+  const scale = 2 ** (23 - e);
+  const qx = Math.round(ax * scale);
+  const qy = Math.round(ay * scale);
+  return encodeTinyZWords(zx < 0, qx, zy < 0, qy, e);
+}
+
+/**
  * Binary fixed → f64. Keep ~53 significant bits (magnitude-adaptive) so
  * tiny components (e.g. Cy ~ 1e-26 at deep zoom) are not truncated to 0.
  * Fast path when |k| ≥ 2^(bits-40) (|Z| ≳ 2^-40): fixed shift, no bitLength.
@@ -142,6 +215,56 @@ function binToNumber(k, bits, fastDrop, fastScale, fastMin) {
   const sig = drop > 0 ? mag >> BigInt(drop) : mag;
   const v = Number(sig) * 2 ** (drop - bits);
   return neg ? -v : v;
+}
+
+
+/**
+ * Full-orbit escape lognu with the reference fixed-point step (no stored orbit).
+ * Bailout |Z|² ≥ 256 and lognu = log(nu+1)·5, matching the CPU oracle / shader.
+ *
+ * @param {import('./bd.js').BigDecimal|string|number} Cx
+ * @param {import('./bd.js').BigDecimal|string|number} Cy
+ * @param {number} maxIters
+ * @param {number} digits
+ * @param {(n: number, limit: number) => void} [onProgress] called every 256 steps
+ * @returns {{ escaped: boolean, n: number, lognu: number, capped: boolean }}
+ */
+export function mandelbrotLognu(Cx, Cy, maxIters, digits, onProgress) {
+  const dig = Math.max(2, digits | 0);
+  const bits = Math.ceil(dig * LOG2_10) + 8;
+  const B = BigInt(bits);
+  const half = 1n << (B - 1n);
+  const mask = (1n << B) - 1n;
+  // xx, yy are |component|² · 2^bits, so xx+yy ≥ 256·2^bits means |Z|² ≥ 256.
+  const escapeSum = 1n << BigInt(bits + 8);
+  const fastDrop = bits > 53 ? BigInt(bits - 53) : 0n;
+  const fastScale = bits > 53 ? 2 ** -53 : 2 ** -bits;
+  const fastMin = 1n << BigInt(Math.max(0, bits - 40));
+
+  const Cx0 = decToBinFixed(toDecFixed(Cx, dig), dig, bits);
+  const Cy0 = decToBinFixed(toDecFixed(Cy, dig), dig, bits);
+  let Zx = 0n;
+  let Zy = 0n;
+
+  const limit = maxIters | 0;
+  for (let n = 0; n < limit; n++) {
+    if (onProgress && (n & 255) === 0) onProgress(n, limit);
+    const xx = mulBin(Zx, Zx, B, half, mask);
+    const yy = mulBin(Zy, Zy, B, half, mask);
+    const zz = xx + yy;
+    if (zz >= escapeSum) {
+      let zzN = binToNumber(zz, bits, fastDrop, fastScale, fastMin);
+      if (!(zzN === zzN) || !Number.isFinite(zzN)) zzN = 256 * 4;
+      zzN = Math.min(zzN, 1e30);
+      const nu = n - Math.log2(Math.log2(Math.max(zzN, 1.0001))) + 4;
+      const lognu = Math.log(nu + 1) * 5;
+      return { escaped: true, n, lognu, capped: false };
+    }
+    const xy = mulBin(Zx, Zy, B, half, mask);
+    Zx = xx - yy + Cx0;
+    Zy = xy + xy + Cy0;
+  }
+  return { escaped: false, n: limit, lognu: 0, capped: true };
 }
 
 /**
@@ -182,6 +305,7 @@ function computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2) {
   const fastDrop = bits > 53 ? BigInt(bits - 53) : 0n;
   const fastScale = bits > 53 ? 2 ** -53 : 2 ** -bits;
   const fastMin = 1n << BigInt(Math.max(0, bits - 40));
+  const tinyMin = bits > -TINY_Z_EXP ? (1n << BigInt(bits + TINY_Z_EXP)) : 0n;
 
   const Cx0 = decToBinFixed(toDecFixed(Cx, digits), digits, bits);
   const Cy0 = decToBinFixed(toDecFixed(Cy, digits), digits, bits);
@@ -190,6 +314,7 @@ function computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2) {
 
   const Zxa = new Float64Array(maxIters);
   const Zya = new Float64Array(maxIters);
+  let tinyZ = null;
 
   let M = maxIters;
   let nMax = maxIters;
@@ -200,6 +325,18 @@ function computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2) {
     const zy = binToNumber(Zy, bits, fastDrop, fastScale, fastMin);
     Zxa[i] = zx;
     Zya[i] = zy;
+    if (
+      tinyMin > 0n
+      && (Zx !== 0n || Zy !== 0n)
+      && (Zx < 0n ? -Zx : Zx) < tinyMin
+      && (Zy < 0n ? -Zy : Zy) < tinyMin
+    ) {
+      const words = encodeTinyZBigInt(Zx, Zy, bits);
+      if (words) {
+        if (!tinyZ) tinyZ = new Map();
+        tinyZ.set(i, words);
+      }
+    }
     M = i + 1;
 
     if (nMax === maxIters && zx * zx + zy * zy >= escapeR2) {
@@ -220,6 +357,7 @@ function computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2) {
     M,
     C: C(bd(Cx), bd(Cy)),
     digits,
+    tinyZ,
     // Continuation state for extendReference (same C / digits / bits).
     _fp: {
       bits,
@@ -244,12 +382,14 @@ function extendReferenceFixed(ref, maxIters, escapeR2) {
   const fastDrop = bits > 53 ? BigInt(bits - 53) : 0n;
   const fastScale = bits > 53 ? 2 ** -53 : 2 ** -bits;
   const fastMin = 1n << BigInt(Math.max(0, bits - 40));
+  const tinyMin = bits > -TINY_Z_EXP ? (1n << BigInt(bits + TINY_Z_EXP)) : 0n;
   const POST_BAILOUT = 10;
 
   const Zxa = new Float64Array(maxIters);
   const Zya = new Float64Array(maxIters);
   Zxa.set(ref.Zx);
   Zya.set(ref.Zy);
+  let tinyZ = ref.tinyZ ? new Map(ref.tinyZ) : null;
 
   let M = ref.M;
   let nMax = maxIters;
@@ -267,6 +407,18 @@ function extendReferenceFixed(ref, maxIters, escapeR2) {
     const zy = binToNumber(Zy, bits, fastDrop, fastScale, fastMin);
     Zxa[i] = zx;
     Zya[i] = zy;
+    if (
+      tinyMin > 0n
+      && (Zx !== 0n || Zy !== 0n)
+      && (Zx < 0n ? -Zx : Zx) < tinyMin
+      && (Zy < 0n ? -Zy : Zy) < tinyMin
+    ) {
+      const words = encodeTinyZBigInt(Zx, Zy, bits);
+      if (words) {
+        if (!tinyZ) tinyZ = new Map();
+        tinyZ.set(i, words);
+      }
+    }
     M = i + 1;
 
     if (nMax === maxIters && zx * zx + zy * zy >= escapeR2) {
@@ -287,6 +439,7 @@ function extendReferenceFixed(ref, maxIters, escapeR2) {
     M,
     C: ref.C,
     digits: ref.digits,
+    tinyZ,
     _fp: {
       bits,
       Cx0,
@@ -304,19 +457,54 @@ function extendReferenceFixed(ref, maxIters, escapeR2) {
  *   orbit[i] = (x_hi, y_hi, x_lo, y_lo)  with Z ≈ hi + lo
  * orbit[0] = Z_1 = C.
  * Keeps ~48 bits through 2 Z w on the GPU (plain f32 hi+lo collapses).
+ *
+ * Tiny non-zero samples (0 < max(|Zx|,|Zy|) < 2^-124, which would flush to 0
+ * in f32 below 2^-126) are encoded with hi = (0, 0) and lo = normal-f32-safe
+ * packed (mx23, my23, exp14), decoded to f32e in the shader's slow path.
  */
-export function packOrbitArray(ref) {
-  const { Zx, Zy, M } = ref;
+export function packOrbitArray(ref, opts = {}) {
+  const { Zx, Zy, M, tinyZ } = ref;
+  const allowTinyZ = opts.tinyz !== false;
   const out = new Float32Array(M * 4);
+  const u32 = new Uint32Array(out.buffer);
+  let hasTinyZ = false;
   for (let i = 0; i < M; i++) {
     const o = i * 4;
-    const xh = Math.fround(Zx[i]);
-    const yh = Math.fround(Zy[i]);
+    if (allowTinyZ) {
+      const tiny = tinyZ ? tinyZ.get(i) : null;
+      if (tiny) {
+        out[o] = 0;
+        out[o + 1] = 0;
+        u32[o + 2] = tiny[0];
+        u32[o + 3] = tiny[1];
+        hasTinyZ = true;
+        continue;
+      }
+      const zx0 = Zx[i];
+      const zy0 = Zy[i];
+      const m = Math.max(Math.abs(zx0), Math.abs(zy0));
+      if (m > 0 && m < TINY_Z_ABS) {
+        const words = encodeTinyZFloat(zx0, zy0);
+        if (words) {
+          out[o] = 0;
+          out[o + 1] = 0;
+          u32[o + 2] = words[0];
+          u32[o + 3] = words[1];
+          hasTinyZ = true;
+          continue;
+        }
+      }
+    }
+    const zx = Zx[i];
+    const zy = Zy[i];
+    const xh = Math.fround(zx);
+    const yh = Math.fround(zy);
     out[o] = xh;
     out[o + 1] = yh;
-    out[o + 2] = Math.fround(Zx[i] - xh);
-    out[o + 3] = Math.fround(Zy[i] - yh);
+    out[o + 2] = Math.fround(zx - xh);
+    out[o + 3] = Math.fround(zy - yh);
   }
+  out.hasTinyZ = hasTinyZ;
   return out;
 }
 

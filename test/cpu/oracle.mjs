@@ -1,21 +1,117 @@
 /**
- * BigDecimal Mandelbrot oracle for CPU↔GPU tests.
+ * Mandelbrot oracle for CPU↔GPU tests.
+ * Pixel → C in BigDecimal. The orbit uses the reference fixed-point BigInt
+ * step (same z²+C, no decimal rounding per iteration).
  * Pixel-center sampling + shader-matching lognu + packing-style stretch.
  */
 import {
-  BD0,
   add,
   sub,
   mul,
   bd,
   rounding,
   digitsForScale,
-  cmp,
-  toNumber,
 } from '../../src/deepzoom/bd.js';
+import { mandelbrotLognu } from '../../src/deepzoom/reference.js';
 import { EXPORT_W, EXPORT_H, stretchGray } from '../e2e/packing.mjs';
 
 export { EXPORT_W, EXPORT_H, stretchGray };
+
+/** Extra decimal digits on top of digitsForScale (guard K=2) for the CPU orbit. */
+const CPU_EXTRA_DIGITS = 8;
+
+function cpuDigits(hx) {
+  return digitsForScale(hx) + CPU_EXTRA_DIGITS;
+}
+
+/**
+ * G-buffer is rgba16float, so the PNG stretch sees this bin.
+ * Float16Array is round-ties-to-even; Node 20 has no Float16Array, so the
+ * same rounding is done on the f32 bits.
+ */
+const f16Box = typeof Float16Array === 'function' ? new Float16Array(1) : null;
+const f32Box = new Float32Array(1);
+const u32Box = new Uint32Array(f32Box.buffer);
+
+function lognuAsF16(x) {
+  if (f16Box) {
+    f16Box[0] = x;
+    return f16Box[0];
+  }
+  return roundTiesToEvenF16(x);
+}
+
+function f16BitsToNumber(bits) {
+  const sign = bits & 0x8000 ? -1 : 1;
+  const exp = (bits >>> 10) & 0x1f;
+  const frac = bits & 0x3ff;
+  if (exp === 0) return sign * frac * 2 ** -24;
+  if (exp === 31) return frac ? NaN : sign * Infinity;
+  return sign * (1 + frac / 1024) * 2 ** (exp - 15);
+}
+
+function roundTiesToEvenF16(x) {
+  f32Box[0] = x;
+  const bits = u32Box[0];
+  const sign = (bits >>> 16) & 0x8000;
+  const exp = (bits >>> 23) & 0xff;
+  const mant = bits & 0x7fffff;
+  if (exp === 0xff) return mant === 0 ? (sign ? -Infinity : Infinity) : NaN;
+  if (exp === 0) return sign ? -0 : 0;
+  const unbiased = exp - 127;
+  if (unbiased > 15) return sign ? -Infinity : Infinity;
+  if (unbiased < -25) return sign ? -0 : 0;
+
+  if (unbiased < -14) {
+    const sig = mant | 0x800000;
+    const shift = -unbiased - 1;
+    const low = sig & ((1 << shift) - 1);
+    const half = 1 << (shift - 1);
+    let mag = sig >>> shift;
+    if (low > half || (low === half && (mag & 1))) mag += 1;
+    if (mag === 0) return sign ? -0 : 0;
+    if (mag === 0x400) return f16BitsToNumber(sign | (1 << 10));
+    return f16BitsToNumber(sign | mag);
+  }
+
+  const low = mant & 0x1fff;
+  let frac = mant >>> 13;
+  if (low > 0x1000 || (low === 0x1000 && (frac & 1))) frac += 1;
+  let e = unbiased + 15;
+  if (frac === 0x400) {
+    frac = 0;
+    e += 1;
+  }
+  if (e >= 31) return sign ? -Infinity : Infinity;
+  return f16BitsToNumber(sign | (e << 10) | frac);
+}
+
+/**
+ * Round-toward-zero (truncate) f32 → f16.
+ * WebGPU / Metal rgba16float textureStore is permitted to use RTZ (Apple Silicon)
+ * or RNE (Vulkan/DX12), so valid GPU outputs can land in either adjacent f16 bin.
+ */
+function truncToZeroF16(x) {
+  f32Box[0] = x;
+  const bits = u32Box[0];
+  const sign = (bits >>> 16) & 0x8000;
+  const exp = (bits >>> 23) & 0xff;
+  const mant = bits & 0x7fffff;
+  if (exp === 0xff) return mant === 0 ? (sign ? -Infinity : Infinity) : NaN;
+  if (exp === 0) return sign ? -0 : 0;
+  const unbiased = exp - 127;
+  if (unbiased > 15) return f16BitsToNumber(sign | 0x7bff);
+  if (unbiased < -24) return sign ? -0 : 0;
+  if (unbiased < -14) {
+    const sig = mant | 0x800000;
+    const shift = -unbiased - 1;
+    const mag = sig >>> shift;
+    return mag === 0 ? (sign ? -0 : 0) : f16BitsToNumber(sign | mag);
+  }
+  const frac = mant >>> 13;
+  const e = unbiased + 15;
+  return f16BitsToNumber(sign | (e << 10) | frac);
+}
 
 /** Clip coords for pixel center (same map as compute shader). */
 export function pixelClip(px, py, width, height) {
@@ -33,7 +129,7 @@ export function pixelClip(px, py, width, height) {
  */
 export function pixelToComplex(aim, px, py, width = EXPORT_W, height = EXPORT_H) {
   const hx = bd(aim.hx != null ? aim.hx : aim.scale);
-  const dig = digitsForScale(hx);
+  const dig = cpuDigits(hx);
   const r = rounding(dig);
   const hy = aim.hy != null ? bd(aim.hy) : mul(hx, bd(height / width), r);
   const { fx, fy } = pixelClip(px, py, width, height);
@@ -60,35 +156,18 @@ export function pixelToComplex(aim, px, py, width = EXPORT_W, height = EXPORT_H)
  * Full Mandelbrot at C with shader lognu:
  *   nu    = n - log2(log2(max(zz, 1.0001))) + 4
  *   lognu = log(nu + 1) * 5
+ * Iteration is the reference binary fixed-point orbit.
  */
-export function smoothLognu_BD(Cx, Cy, maxIters, r) {
-  let zx = BD0;
-  let zy = BD0;
-  const er2 = bd(256);
-  const two = bd(2);
-
-  for (let n = 0; n < maxIters; n++) {
-    const xx = mul(zx, zx, r);
-    const yy = mul(zy, zy, r);
-    const zz = add(xx, yy, r);
-    if (cmp(zz, er2) >= 0) {
-      let zzN = toNumber(zz);
-      if (!(zzN === zzN) || !Number.isFinite(zzN)) zzN = 256 * 4;
-      zzN = Math.min(zzN, 1e30);
-      const nu = n - Math.log2(Math.log2(Math.max(zzN, 1.0001))) + 4;
-      const lognu = Math.log(nu + 1) * 5;
-      return { escaped: true, n, lognu, capped: false };
-    }
-    const xy2 = mul(mul(zx, zy, r), two, r);
-    zx = add(sub(xx, yy, r), Cx, r);
-    zy = add(xy2, Cy, r);
-  }
-  return { escaped: false, n: maxIters, lognu: 0, capped: true };
+export function smoothLognu_BD(Cx, Cy, maxIters, r, onProgress) {
+  const digits = r && typeof r === 'object' && r.digits != null
+    ? r.digits
+    : (typeof r === 'number' ? r : 16);
+  return mandelbrotLognu(Cx, Cy, maxIters, digits, onProgress);
 }
 
-function probePixel(aim, px, py, width, height, maxIters) {
+function probePixel(aim, px, py, width, height, maxIters, onProgress) {
   const { Cx, Cy, rounding: r } = pixelToComplex(aim, px, py, width, height);
-  return smoothLognu_BD(Cx, Cy, maxIters, r);
+  return smoothLognu_BD(Cx, Cy, maxIters, r, onProgress);
 }
 
 /**
@@ -125,7 +204,7 @@ export function estimateStretchAndPredict(aim, points, opts = {}) {
   const height = opts.height || EXPORT_H;
   const maxIters = opts.maxIters;
   const hx = aim.hx != null ? aim.hx : aim.scale;
-  const digits = digitsForScale(hx);
+  const digits = cpuDigits(hx);
 
   let pts = points;
   let gridW = opts.gridW || 0;
@@ -146,8 +225,31 @@ export function estimateStretchAndPredict(aim, points, opts = {}) {
   let exterior = 0;
 
   const predicted = [];
-  for (const pt of pts) {
-    const res = probePixel(aim, pt.x, pt.y, width, height, maxIters);
+  const onProgress = opts.onProgress;
+  for (let i = 0; i < pts.length; i++) {
+    const pt = pts[i];
+    const t0 = performance.now();
+    const res = probePixel(
+      aim, pt.x, pt.y, width, height, maxIters,
+      onProgress
+        ? (n, limit) => onProgress({
+          i, total: pts.length, x: pt.x, y: pt.y, n, limit, ms: performance.now() - t0,
+        })
+        : undefined,
+    );
+    if (onProgress) {
+      onProgress({
+        i,
+        total: pts.length,
+        x: pt.x,
+        y: pt.y,
+        n: res.n,
+        limit: maxIters,
+        done: true,
+        res,
+        ms: performance.now() - t0,
+      });
+    }
     if (res.escaped) {
       exterior++;
       if (res.lognu < lognuMin) lognuMin = res.lognu;
@@ -167,10 +269,29 @@ export function estimateStretchAndPredict(aim, points, opts = {}) {
   if (exterior === 0) {
     lognuMin = 0;
     lognuMax = 0;
-    for (const p of predicted) p.gray = 0;
-  } else {
     for (const p of predicted) {
-      p.gray = p.escaped ? stretchGray(p.lognu, lognuMin, lognuMax) : 0;
+      p.gray = 0;
+      p.grayMin = 0;
+      p.grayMax = 0;
+    }
+  } else {
+    // PNG gray uses the full-image stretch. The sample span is much narrower.
+    // Hardware rgba16float textureStore may round RNE or RTZ (Metal), so accept
+    // either adjacent f16 bin via [grayMin, grayMax].
+    const lo = Number.isFinite(opts.stretchMin) ? opts.stretchMin : lognuMin;
+    const hi = Number.isFinite(opts.stretchMax) ? opts.stretchMax : lognuMax;
+    for (const p of predicted) {
+      if (!p.escaped) {
+        p.gray = 0;
+        p.grayMin = 0;
+        p.grayMax = 0;
+      } else {
+        const gRne = stretchGray(lognuAsF16(p.lognu), lo, hi);
+        const gRtz = stretchGray(truncToZeroF16(p.lognu), lo, hi);
+        p.gray = gRne;
+        p.grayMin = Math.min(gRne, gRtz);
+        p.grayMax = Math.max(gRne, gRtz);
+      }
     }
   }
 

@@ -20,6 +20,7 @@
  */
 import {
   buildShaders,
+  buildTinyZExtShaders,
   EXTENDED_SCALE_THRESHOLD,
   F32EI_DEPTH_THRESHOLD,
   WORKGROUP_X,
@@ -228,6 +229,89 @@ export async function createRenderer(canvas, opts = {}) {
   let computePipelineScoutPtExtF16;
   let presentPipeline;
 
+  // Lazily compiled extended f32ei tiny-Z pipelines: only built when an orbit
+  // actually contains tiny samples (0 < |Z_m| < 2^-124, auto past 1e-151 or ?tinyz).
+  let tinyZColoringId = null;
+  let tinyZPipelines = null;
+  let tinyZPromise = null;
+
+  function buildTinyZModules(id) {
+    const sh = buildTinyZExtShaders(id);
+    return {
+      ext: device.createShaderModule({ code: sh.computeExt }),
+      ptExt: device.createShaderModule({ code: sh.computePtExt }),
+      scoutExt: device.createShaderModule({ code: sh.computeScoutExt }),
+      scoutPtExt: device.createShaderModule({ code: sh.computeScoutPtExt }),
+    };
+  }
+
+  async function ensureTinyZPipelines() {
+    if (tinyZPipelines && tinyZColoringId === coloringId) return tinyZPipelines;
+    if (tinyZPromise && tinyZColoringId === coloringId) return tinyZPromise;
+    const targetId = coloringId;
+    tinyZColoringId = targetId;
+    tinyZPromise = (async () => {
+      device.pushErrorScope('validation');
+      const m = buildTinyZModules(targetId);
+      const mk = (mod) => device.createComputePipelineAsync({
+        layout: 'auto',
+        compute: { module: mod, entryPoint: 'cs_main' },
+      });
+      const [ext, ptExt, scoutExt, scoutPtExt] = await Promise.all([
+        mk(m.ext), mk(m.ptExt), mk(m.scoutExt), mk(m.scoutPtExt),
+      ]);
+      const err = await device.popErrorScope();
+      if (err) {
+        if (tinyZColoringId === targetId) {
+          tinyZPromise = null;
+          tinyZColoringId = null;
+        }
+        throw new Error(`Invalid tiny-Z ShaderModule / pipeline: ${err.message}`);
+      }
+      const pipes = { ext, ptExt, scoutExt, scoutPtExt };
+      if (coloringId === targetId) {
+        tinyZPipelines = pipes;
+      }
+      return pipes;
+    })();
+    return tinyZPromise;
+  }
+
+  function ensureTinyZPipelinesSync() {
+    if (tinyZPipelines && tinyZColoringId === coloringId) return tinyZPipelines;
+    const m = buildTinyZModules(coloringId);
+    const mk = (mod) => device.createComputePipeline({
+      layout: 'auto',
+      compute: { module: mod, entryPoint: 'cs_main' },
+    });
+    tinyZColoringId = coloringId;
+    tinyZPipelines = {
+      ext: mk(m.ext),
+      ptExt: mk(m.ptExt),
+      scoutExt: mk(m.scoutExt),
+      scoutPtExt: mk(m.scoutPtExt),
+    };
+    tinyZPromise = Promise.resolve(tinyZPipelines);
+    return tinyZPipelines;
+  }
+
+  function frameNeedsTinyZ(frame) {
+    if (!frame || !frame.orbit || !frame.orbit.hasTinyZ) return false;
+    // Sub-f64 σ is already past the f32ei gate; normalized size is O(1).
+    if (frame.sigma && frame.sigma.m) return true;
+    const hx = frame.size ? frame.size[0] : 1;
+    const hy = frame.size ? frame.size[1] : 1;
+    const scale = frame.pixelScale != null
+      ? frame.pixelScale
+      : Math.max(Math.abs(hx), Math.abs(hy), 1e-300);
+    return useExtendedScale(scale);
+  }
+
+  async function ensureTinyZ(frame) {
+    if (!frameNeedsTinyZ(frame)) return;
+    await ensureTinyZPipelines();
+  }
+
   async function rebuildPipelines(nextBuilt) {
     device.pushErrorScope('validation');
     computeModule = device.createShaderModule({ code: nextBuilt.compute });
@@ -327,9 +411,9 @@ export async function createRenderer(canvas, opts = {}) {
     }
   }
 
-  function pipelineForPass(extended, scale, scout, useBla) {
-    const extF16 = extended && useF32ehExp(scale, hasF16);
-    return computePipelineFor(extended, extF16, scout, useBla);
+  function pipelineForPass(extended, scale, scout, useBla, tinyz = false) {
+    const extF16 = extended && !tinyz && useF32ehExp(scale, hasF16);
+    return computePipelineFor(extended, extF16, scout, useBla, tinyz);
   }
 
   await rebuildPipelines(built);
@@ -458,6 +542,9 @@ export async function createRenderer(canvas, opts = {}) {
     await rebuildPipelines(nextBuilt);
     built = nextBuilt;
     coloringId = nextBuilt.id;
+    tinyZPipelines = null;
+    tinyZColoringId = null;
+    tinyZPromise = null;
     clearBindGroupCaches();
     const keepW = canvasW || configuredW;
     const keepH = canvasH || configuredH;
@@ -782,18 +869,24 @@ export async function createRenderer(canvas, opts = {}) {
 
     const hx = frame.size[0];
     const hy = frame.size[1];
-    const scale = frame.pixelScale != null
-      ? frame.pixelScale
-      : Math.max(Math.abs(hx), Math.abs(hy), 1e-300);
-    const inv = 1 / scale;
-    const extended = useExtendedScale(scale);
+    const subF64 = !!(frame.sigma && frame.sigma.m);
+    const scale = subF64
+      ? 0
+      : (frame.pixelScale != null
+        ? frame.pixelScale
+        : Math.max(Math.abs(hx), Math.abs(hy), 1e-300));
+    const inv = subF64 ? 1 : 1 / scale;
+    const extended = subF64 || useExtendedScale(scale);
+    const hasTinyZ = extended && !!orbit.hasTinyZ;
     return {
       orbitLen,
       scale,
+      sigma: subF64 ? frame.sigma : null,
       extended,
       hasBla,
-      /** Mid-deep f16 exp; false → f32ei (no f16 or σ ≤ 1e-151). */
-      extF16: useF32ehExp(scale, hasF16),
+      hasTinyZ,
+      /** Mid-deep f16 exp; false → f32ei (no f16, σ ≤ 1e-151, or tiny-Z orbit). */
+      extF16: !hasTinyZ && !subF64 && useF32ehExp(scale, hasF16),
       center: [frame.center[0] * inv, frame.center[1] * inv],
       size: [hx * inv, hy * inv],
       squareRadius: frame.squareRadius != null ? frame.squareRadius : 65536,
@@ -816,7 +909,7 @@ export async function createRenderer(canvas, opts = {}) {
 
   function writeComputeUniforms(slot, {
     rotor, center, size, imax, orbitLen, squareRadius, width, height,
-    pixelScale, extended, stride, canvasWidth, canvasHeight, reusePrev,
+    pixelScale, sigma, extended, stride, canvasWidth, canvasHeight, reusePrev,
     skipInterior, reuseEscaped, originX = 0, originY = 0,
   }) {
     const f32 = computeUniformF32;
@@ -836,7 +929,10 @@ export async function createRenderer(canvas, opts = {}) {
     u32[10] = width >>> 0;
     u32[11] = height >>> 0;
     const scale = pixelScale != null ? pixelScale : 1;
-    if (extended) {
+    if (sigma && sigma.m) {
+      f32[12] = sigma.m;
+      f32[13] = sigma.e;
+    } else if (extended) {
       const { m, e } = frexp64(scale);
       f32[12] = m;
       f32[13] = e;
@@ -971,7 +1067,14 @@ export async function createRenderer(canvas, opts = {}) {
     pendingScreenClear = false;
   }
 
-  function computePipelineFor(extended, extF16, scout, useBla) {
+  function computePipelineFor(extended, extF16, scout, useBla, tinyz = false) {
+    if (extended && tinyz) {
+      const tz = (tinyZPipelines && tinyZColoringId === coloringId)
+        ? tinyZPipelines
+        : ensureTinyZPipelinesSync();
+      if (useBla) return scout ? tz.scoutExt : tz.ext;
+      return scout ? tz.scoutPtExt : tz.ptExt;
+    }
     if (useBla) {
       if (!extended) return scout ? computePipelineScout : computePipeline;
       if (scout) {
@@ -991,10 +1094,10 @@ export async function createRenderer(canvas, opts = {}) {
   }
 
   /** @returns {[GPUBindGroup, GPUBindGroup, GPUBindGroup]} */
-  function getComputeBindGroups(extended, extF16, storeView, prevView, lastFrameView, uboSlot, scout = false, useBla = true) {
+  function getComputeBindGroups(extended, extF16, storeView, prevView, lastFrameView, uboSlot, scout = false, useBla = true, tinyz = false) {
     const slot = uboSlot % COMPUTE_UNIFORM_SLOTS;
-    const pipeKey = `${scout ? 's' : 'p'}|${useBla ? 'b' : 't'}|${extended ? (extF16 ? 'h' : 'i') : '0'}`;
-    const pipeline = computePipelineFor(extended, extF16, scout, useBla);
+    const pipeKey = `${scout ? 's' : 'p'}|${useBla ? 'b' : 't'}|${extended ? (extF16 ? 'h' : 'i') : '0'}|${extended && tinyz ? 'z' : '0'}`;
+    const pipeline = computePipelineFor(extended, extF16, scout, useBla, tinyz);
 
     const key0 = `${pipeKey}|${viewCacheId(storeView)}|${slot}`;
     let bg0 = computeBgCache0.get(key0);
@@ -1177,6 +1280,7 @@ export async function createRenderer(canvas, opts = {}) {
       width,
       height,
       pixelScale: prep.scale,
+      sigma: prep.sigma,
       extended: prep.extended,
       stride: outStride,
       canvasWidth: scout ? width : (poolContentW || canvasW),
@@ -1190,7 +1294,7 @@ export async function createRenderer(canvas, opts = {}) {
 
     const useScoutPipe = trackWinner; // winner atomics live only in scout WGSL
     const [bg0, bg1, bg2] = getComputeBindGroups(
-      prep.extended, prep.extF16, storeView, prevView, lastFrameView, slot, useScoutPipe, prep.hasBla,
+      prep.extended, prep.extF16, storeView, prevView, lastFrameView, slot, useScoutPipe, prep.hasBla, prep.hasTinyZ,
     );
 
     let passDesc;
@@ -1214,7 +1318,7 @@ export async function createRenderer(canvas, opts = {}) {
     const pass = passDesc
       ? encoder.beginComputePass(passDesc)
       : encoder.beginComputePass();
-    pass.setPipeline(pipelineForPass(prep.extended, prep.scale, useScoutPipe, prep.hasBla));
+    pass.setPipeline(pipelineForPass(prep.extended, prep.scale, useScoutPipe, prep.hasBla, prep.hasTinyZ));
     pass.setBindGroup(0, bg0);
     pass.setBindGroup(1, bg1);
     pass.setBindGroup(2, bg2);
@@ -1367,6 +1471,10 @@ export async function createRenderer(canvas, opts = {}) {
    */
   async function computePassAsync(frame, opts = {}, shouldContinue = null) {
     assertDeviceAlive();
+    if (frameNeedsTinyZ(frame)) {
+      await ensureTinyZPipelines();
+      assertDeviceAlive();
+    }
     const display = configureDisplay();
     if (display.width < 1 || display.height < 1) {
       return {
@@ -1824,6 +1932,7 @@ export async function createRenderer(canvas, opts = {}) {
     finishPass,
     beginProgressive,
     commitPrevScreen,
+    ensureTinyZ,
     scout,
     present,
     setColoring,

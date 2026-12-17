@@ -1,5 +1,11 @@
-import { buildArithF32eh } from './f32eh.wgsl.js';
-import { buildArithF32ei } from './f32ei.wgsl.js';
+import { buildArithF32eh, MAKE_FLOAT_F32EH } from './f32eh.wgsl.js';
+import { buildArithF32ei, MAKE_FLOAT_F32EI } from './f32ei.wgsl.js';
+import {
+  TINYZ_CLEAR_Z,
+  TINYZ_LOAD,
+  TINYZ_ZFULL,
+  TINYZ_ZW,
+} from './tinyz.wgsl.js';
 import {
   resolveColoring,
   formatStoreHelpers,
@@ -7,45 +13,40 @@ import {
   DEFAULT_COLORING,
 } from './color.wgsl.js';
 import {
-  applyWinnerSnippets,
   PROGRESSIVE_SNIPPETS,
   SCOUT_SNIPPETS,
+  applyWinnerSnippets,
 } from './scouts.wgsl.js';
 
 /**
- * WGSL: Mandelbrot deep zoom via perturbation theory + BLA skips.
+ * WGSL compute + present shaders for deep-zoom Mandelbrot perturbation.
  *
- * Deltas use a running scale s: W = s·w, c = σ·ĉ.
- * Renormalize when |w| grows so deep zooms can escape before f32 overflow.
- * BLA A,B are scale-invariant; radius uses |W| = s|w|.
+ * Recurrence (Zhuoran / mathr):
+ *   Reference orbit: Z_0 = 0, Z_{m+1} = Z_m² + C  (stored as double-single Z_hi + Z_lo)
+ *   Pixel offset:    Δc = σ · dc                  (unit-scaled pixel coordinate dc)
+ *   Perturbation:    δ  = s · w                   (running scale s, f32 mantissa w)
+ *   Full orbit:      z  = Z_m + δ
+ *   Step:            δ_{n+1} = 2·Z_m·δ_n + δ_n² + Δc
  *
- * Two compute variants share one body (SCALAR → f32 | f32e):
- *   COMPUTE_SHADER      — f32 scales (σ ≥ ~1e-18)
- *   COMPUTE_SHADER_EXT  — f32e mantissa+exp (deeper; needed once s² underflows)
+ * Compute backends share one body via native WGSL `alias float = ...`:
+ *   f32   — scale ≥ EXTENDED_SCALE_THRESHOLD (5e-18): `alias float = f32`
+ *   f32eh — 1e-151 < scale < 5e-18 (with shader-f16): `alias float = f32eh`
+ *   f32ei — scale ≤ 1e-151 (or no f16 / tiny-Z orbit): `alias float = f32ei`
  *
- * Coloring is assembled from color.wgsl.js (only the active mode is compiled).
- * G-buffer: rgba16float (data0, exit, data1?, data2?); exit is always .g.
- *
- * Progressive 16→4→1: one full-grid dispatch per stride; every 4th texel
- * copies from the coarser pass (1/16 reuse), others recalculate.
- * With skip_interior, a 3×3 eroded coarse mask fills safe interiors without PT.
- * With reuse_escaped, exteriors copy from last_frame (iters-only refine).
- * Present: one or two content quads; VS forward-maps baked → display aim.
+ * Progressive compute omits scout winner atomics/barriers (see scouts.wgsl.js).
+ * Coloring hooks come from color.wgsl.js — only the active mode is compiled.
  */
 
 /**
- * Below this σ, use f32e (mantissa+exp) for scales / BLA radius.
- * f32 s² underflows near ~1e-19, which makes every BLA skip look valid
- * (vacuous BLA accepts / black-diamond PT).
- * Gate at 5e-18 (not 1e-18): views with |hx|≳1e-18 still use max(hx,hy) as σ
- * and need headroom before s² approaches the f32 normal floor (~1e-38).
+ * Extended-scale threshold (matches GPU f32 normal floor √(2^-126) ≈ 1.08e-19
+ * with ~50× headroom so s² never underflows in BLA radius or rebase guards).
  */
 export const EXTENDED_SCALE_THRESHOLD = 5e-18;
 
 /**
- * At/below this σ, prefer f32ei (i32 exp) over f32eh (f16 exp) even when
- * shader-f16 is available. Soft PT intermediates stress f16 exp earlier than
- * the ±2048 exact-int cliff; switch at 1e-151 for headroom.
+ * At/below this σ, switch from f32eh (f16 exp) to f32ei (i32 exp) and auto-enable
+ * tiny-Z packing. Soft PT intermediates stress f16 exp near 4·log2(σ) ≈ -2008;
+ * switching at 1e-151 keeps headroom below the ±2048 f16 exact-integer cliff.
  */
 export const F32EI_DEPTH_THRESHOLD = 1e-151;
 
@@ -74,7 +75,7 @@ struct ComputeUniforms {
   width: u32,          // pass width
   height: u32,         // pass height
   pixel_scale: f32,    // σ as f32, or f32e mantissa
-  pixel_scale_exp: f32,// 0 in f32 mode; base-2 exp (narrowed to f16/u32 in f32e)
+  pixel_scale_exp: f32,// 0 in f32 mode; base-2 exp (narrowed to f16/i32 in f32e)
   stride: u32,         // screen pixels per pass texel (16/4/1); scout uses 1
   canvas_w: u32,       // real canvas width (clip ±1 spans this, not padded tex)
   canvas_h: u32,       // real canvas height
@@ -96,7 +97,7 @@ struct ComputeUniforms {
 @group(1) @binding(1) var last_frame: texture_2d<f32>;
 __WINNER_BIND__
 
-// Double-single orbit: xy = hi, zw = lo (Z ≈ hi + lo, ~48 bits in 2 Z w).
+// Double-single orbit: xy = Z_hi, zw = Z_lo (Z ≈ Z_hi + Z_lo, ~48 bits in 2·Z·w).
 @group(2) @binding(0) var<storage, read> orbit: array<vec4f>;
 __BLA_BIND__
 
@@ -109,7 +110,7 @@ fn cmul(a: vec2f, b: vec2f) -> vec2f {
   return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 
-// (hi + lo) * w with separate products so lo is not lost in f32(hi+lo).
+// (Z_hi + Z_lo) * w with separate products so Z_lo is not lost in f32(Z_hi + Z_lo).
 fn cmul_ds(hi: vec2f, lo: vec2f, w: vec2f) -> vec2f {
   return cmul(hi, w) + cmul(lo, w);
 }
@@ -136,9 +137,9 @@ struct BlaHit {
 };
 `;
 
-/** BLA helpers after ARITH so radius can use SCALAR (f32 or f32e). */
+/** BLA lookup (placed after ARITH so |δ|² uses `float`). */
 const BLA_FUNCS = /* wgsl */ `
-fn lookup_bla(m: u32, w2_s: SCALAR, rem: u32, L: u32, M: u32, min_l: i32) -> BlaHit {
+fn lookup_bla(m: u32, w2_s: float, rem: u32, L: u32, M: u32, min_l: i32) -> BlaHit {
   var hit: BlaHit;
   hit.ok = 0u;
   hit.l = 0u;
@@ -183,35 +184,33 @@ const BLA_INIT = /* wgsl */ `
 `;
 
 const BLA_TRY = /* wgsl */ `
-      if (bla_M > 0u && m > 0u && z2 > 1.0e-8 && i32(countTrailingZeros(m)) >= bla_min_l) {
-        let rem = steps - n;
-        let s2: SCALAR = mul(s, s);
-        let w2_s: SCALAR = mul_f(s2, w2f);
-        // Early-out above any packed R (ε=2^-24 → R ≪ 1e-2 → r2=1e-4 = 0.8192 * 2^-13).
-        if (bla_lt_r2(w2_s, 1.0e-4, 0.8192, -13)) {
-          let b = lookup_bla(m, w2_s, rem, bla_L, bla_M, bla_min_l);
+        // BLA: skip l steps via δ <- A·δ + B·Δc when |δ|² < R²
+        if (bla_M > 0u && m > 0u) {
+          let s2: float = mul(st.s, st.s);
+          let delta_mag2: float = mul_f(s2, w_mag2);
+          let b = lookup_bla(m, delta_mag2, max_iters - n, bla_L, bla_M, bla_min_l);
           if (b.ok != 0u) {
             let A = vec2f(b.ax, b.ay);
             let B = vec2f(b.bx, b.by);
-            let aw = cmul(A, W);
-            var nzx: f32;
-            var nzy: f32;
-            if (ratio_f != 0.0) {
-              let bc = cmul(B, pixel_delta * ratio_f);
-              nzx = aw.x + bc.x;
-              nzy = aw.y + bc.y;
+            let aw = cmul(A, w);
+            var w_next: vec2f;
+            if (!st.underflow) {
+              w_next = aw + cmul(B, dc) * st.sigma_over_s;
             } else {
-              let ratio_s: SCALAR = div(sigma, s);
-              let cx: SCALAR = mul_f(ratio_s, pixel_delta.x);
-              let cy: SCALAR = mul_f(ratio_s, pixel_delta.y);
-              let bcx: SCALAR = sub(mul_f(cx, B.x), mul_f(cy, B.y));
-              let bcy: SCALAR = add(mul_f(cx, B.y), mul_f(cy, B.x));
-              nzx = to_f32(add(from_f32(aw.x), bcx));
-              nzy = to_f32(add(from_f32(aw.y), bcy));
+              // When s underflows f32, compute (σ/s)·B·dc in float before narrowing.
+              let ratio_s: float = div(sigma, st.s);
+              let dcr: float = mul_f(ratio_s, dc.x);
+              let dci: float = mul_f(ratio_s, dc.y);
+              let bc_re: float = sub(mul_f(dcr, B.x), mul_f(dci, B.y));
+              let bc_im: float = add(mul_f(dcr, B.y), mul_f(dci, B.x));
+              w_next = vec2f(
+                to_f32(add(from_f32(aw.x), bc_re)),
+                to_f32(add(from_f32(aw.y), bc_im)),
+              );
             }
-            if (nzx == nzx && nzy == nzy && abs(nzx) < 1e30 && abs(nzy) < 1e30) {
-              uu = nzx;
-              vv = nzy;
+            if (w_next.x == w_next.x && w_next.y == w_next.y
+              && abs(w_next.x) < 1e30 && abs(w_next.y) < 1e30) {
+              w = w_next;
               n += b.l;
               m += b.l;
               __COLOR_ON_BLA__
@@ -219,39 +218,63 @@ const BLA_TRY = /* wgsl */ `
             }
           }
         }
-      }
 `;
 
-/** f32 scale helpers — same roles as f32e add/sub/mul, identity conversions. */
+/** f32 arithmetic backend — `alias float = f32`, identity conversions. */
 const ARITH_F32 = /* wgsl */ `
-fn add(a: f32, b: f32) -> f32 { return a + b; }
-fn sub(a: f32, b: f32) -> f32 { return a - b; }
-fn mul(a: f32, b: f32) -> f32 { return a * b; }
-fn div(a: f32, b: f32) -> f32 { return a / b; }
-fn mul_f(a: f32, b: f32) -> f32 { return a * b; }
-fn scale_pow2(a: f32, k: i32) -> f32 { return ldexp(a, k); }
-fn from_f32(x: f32) -> f32 { return x; }
-fn to_f32(a: f32) -> f32 { return a; }
-fn smax(a: f32, b: f32) -> f32 { return max(a, b); }
-fn soft_lt_s(a: f32, b: f32) -> bool { return a < b; }
-fn mag2_e(x: f32, y: f32) -> f32 { return x * x + y * y; }
-fn sqrt_e(a: f32) -> f32 { return sqrt(max(a, 0.0)); }
-fn soft_underflow(s: f32) -> bool { return s == 0.0; }
-fn s_hi_exp(s: f32) -> bool { return s > 3.4e10; }
-fn s_sq_tiny(s: f32) -> bool { return s < 8.881784e-16; }
-fn s_is_zero(a: f32) -> bool { return a == 0.0; }
-fn bla_lt_r2(w2_s: f32, r2: f32, _r2_m: f32, _r2_e: i32) -> bool {
+alias float = f32;
+
+fn add(a: float, b: float) -> float { return a + b; }
+fn sub(a: float, b: float) -> float { return a - b; }
+fn mul(a: float, b: float) -> float { return a * b; }
+fn div(a: float, b: float) -> float { return a / b; }
+fn mul_f(a: float, b: f32) -> float { return a * b; }
+fn scale_pow2(a: float, k: i32) -> float { return ldexp(a, k); }
+fn from_f32(x: f32) -> float { return x; }
+fn to_f32(a: float) -> f32 { return a; }
+fn s_max(a: float, b: float) -> float { return max(a, b); }
+fn s_lt(a: float, b: float) -> bool { return a < b; }
+fn s_mag2(x: float, y: float) -> float { return x * x + y * y; }
+fn s_sqrt(a: float) -> float { return sqrt(max(a, 0.0)); }
+fn s_underflows_f32(s: float) -> bool { return s == 0.0; }
+fn s_near_f32_max(s: float) -> bool { return s > 3.4e10; }
+fn s_sq_below_fast_gate(s: float) -> bool { return s < 8.881784e-16; }
+fn s_is_zero(a: float) -> bool { return a == 0.0; }
+fn bla_lt_r2(w2_s: float, r2: f32, _r2_m: f32, _r2_e: i32) -> bool {
   return r2 > 0.0 && w2_s < r2;
 }
 
-fn load_sigma() -> f32 {
+fn load_sigma() -> float {
   return max(u.pixel_scale, 1e-45);
 }
 `;
 
+/** Construct f32 `float` from (mantissa, base-2 exponent) for tiny-Z decoding. */
+export const MAKE_FLOAT_F32 = /* wgsl */ `
+fn make_float(m: f32, e: i32) -> float { return ldexp(m, e); }
+`;
+
+/** Cached scale-dependent f32 values — recomputed only when running scale s changes. */
+const SCALE_HELPERS = /* wgsl */ `
+struct ScaleState {
+  s: float,
+  f32_val: f32,
+  underflow: bool,
+  sigma_over_s: f32,
+};
+
+fn init_scale(sigma: float) -> ScaleState {
+  return ScaleState(sigma, to_f32(sigma), s_underflows_f32(sigma), 1.0);
+}
+
+fn make_scale(s: float, sigma: float) -> ScaleState {
+  return ScaleState(s, to_f32(s), s_underflows_f32(s), to_f32(div(sigma, s)));
+}
+`;
+
 /**
- * Shared perturbation kernel. SCALAR is replaced with f32 or f32e.
- * Running scale s / σ use SCALAR; delta w is f32; orbit Z is double-single.
+ * Shared perturbation kernel. Uses native WGSL `alias float = f32 | f32eh | f32ei`.
+ * Running scale s and pixel scale σ use `float`; mantissa w is f32; orbit Z is double-single.
  */
 const COMPUTE_BODY = /* wgsl */ `
 __WINNER_WG__
@@ -277,7 +300,7 @@ __WINNER_STATE__
   let cw = max(u.canvas_w, 1u);
   let ch = max(u.canvas_h, 1u);
 
-  // 4× finer than prev: pass texel (4i,4j) == prev (i,j) → 1/16 copy.
+  // Progressive reuse: 1/16 coarser copy, iters-refine copy, 3x3 solid-guess
   if ((u.flags & 1u) != 0u && (gx & 3u) == 0u && (gy & 3u) == 0u) {
     let prev = textureLoad(prev_tex, vec2i(i32(gx >> 2u), i32(gy >> 2u)), 0);
     __TEX_STORE_COPY__
@@ -339,124 +362,105 @@ __WINNER_STATE__
     }
   }
   if (!did_skip) {
-  let sigma: SCALAR = load_sigma();
+  // Pixel offset: Δc = σ · dc (rotated complex coordinate)
+  let sigma: float = load_sigma();
   let ax = 2.0 * sx / f32(cw) - 1.0;
   let ay = 1.0 - 2.0 * sy / f32(ch);
   let zmap = u.size * vec2f(ax, ay);
-  let pixel_delta = u.center + vec2f(
+  let dc = u.center + vec2f(
     zmap.x * u.rotor.y - zmap.y * u.rotor.x,
     dot(zmap, u.rotor),
   );
 
-  // Running scale: W = s · w, c = σ · pixel_delta.
-  // Cache f32 s_f, soft, ratio_f = to_f32(σ/s) — only recompute when s changes.
-  var s: SCALAR = sigma;
-  var s_f: f32 = to_f32(s);
-  var soft: bool = soft_underflow(s);
-  var ratio_f: f32 = 1.0;
-  var uu = pixel_delta.x;
-  var vv = pixel_delta.y;
-  var zz = 0.0;
+  // Perturbation state: δ = s · w, Δc = σ · dc, z = Z_m + δ
+  var st = init_scale(sigma);
+  var w = dc;
+  var z_mag2 = 0.0;
   var m = 0u;
-  let steps = u.imax;
+  let max_iters = u.imax;
   let orbit_last = u.orbit_len - 1u;
   var z_esc = vec2f(0.0, 0.0);
-  // Bailout as R² — compare |W|² without sqrt.
-  let esc2 = max(u.square_radius, 16.0);
+  // Bailout as R² — compare |δ|² without sqrt.
+  let bailout_r2 = max(u.square_radius, 16.0);
 __BLA_INIT__
   __COLOR_STATE__
 
+  // Perturbation loop: δ_{n+1} = 2·Z_m·δ_n + δ_n^2 + Δc
   loop {
-    if (n >= steps) {
+    if (n >= max_iters) {
       break;
     }
 
-    var w2f = uu * uu + vv * vv;
-    // Lazy exact power-of-2 renorm when |w| > 2^20 (1,048,576) or |w| < 2^-20.
+    // Renormalize: absorb |w| > 2^20 or |w| < 2^-20 into scale s
+    var w_mag2 = dot(w, w);
     // Runs before overflow break so large finite |w| (e.g. after a big BLA jump
-    // where uu^2 overflows f32 while s*|w| is tiny) is absorbed into s.
-    if (w2f > 1.0995116e12) {
-      let wm = max(abs(uu), abs(vv));
+    // where w² overflows f32 while s·|w| is tiny) is absorbed into s.
+    if (w_mag2 > 1.0995116e12) {
+      let wm = max(abs(w.x), abs(w.y));
       if (!(wm == wm) || wm > 1e38) {
-        zz = max(to_f32(mul_f(mul(s, s), w2f)), u.square_radius * 4.0);
-        z_esc = vec2f(uu, vv);
+        z_mag2 = max(to_f32(mul_f(mul(st.s, st.s), w_mag2)), u.square_radius * 4.0);
+        z_esc = w;
         break;
       }
-      let rf = frexp(wm);
-      let k = rf.exp;
-      let inv = ldexp(1.0, -k);
-      uu = uu * inv;
-      vv = vv * inv;
-      s = scale_pow2(s, k);
-      s_f = to_f32(s);
-      soft = soft_underflow(s);
-      ratio_f = to_f32(div(sigma, s));
-      w2f = uu * uu + vv * vv;
-    } else if (!(w2f == w2f)) {
-      zz = u.square_radius * 4.0;
-      z_esc = vec2f(uu, vv);
+      let k = frexp(wm).exp;
+      w = w * ldexp(1.0, -k);
+      st = make_scale(scale_pow2(st.s, k), sigma);
+      w_mag2 = dot(w, w);
+    } else if (!(w_mag2 == w_mag2)) {
+      z_mag2 = u.square_radius * 4.0;
+      z_esc = w;
       break;
-    } else if (w2f < 9.094947e-13 && (uu != 0.0 || vv != 0.0)) {
-      let wm = max(abs(uu), abs(vv));
-      let rf = frexp(wm);
-      let k = rf.exp;
-      let s_try: SCALAR = scale_pow2(s, k);
-      if (!soft_lt_s(s_try, sigma)) {
-        let inv = ldexp(1.0, -k);
-        uu = uu * inv;
-        vv = vv * inv;
-        s = s_try;
-        s_f = to_f32(s);
-        soft = soft_underflow(s);
-        ratio_f = to_f32(div(sigma, s));
-        w2f = uu * uu + vv * vv;
+    } else if (w_mag2 < 9.094947e-13 && (w.x != 0.0 || w.y != 0.0)) {
+      let wm = max(abs(w.x), abs(w.y));
+      let k = frexp(wm).exp;
+      let s_try: float = scale_pow2(st.s, k);
+      if (!s_lt(s_try, sigma)) {
+        w = w * ldexp(1.0, -k);
+        st = make_scale(s_try, sigma);
+        w_mag2 = dot(w, w);
       }
     }
 
-    let Od = orbit_ds(m);
-    var Zhi = vec2f(Od.x, Od.y);
-    var Zlo = vec2f(Od.z, Od.w);
-    let W = vec2f(uu, vv);
-    let z2 = dot(Zhi, Zhi);
+    // Reference orbit: Z_m = Z_hi + Z_lo
+    let ref_ds = orbit_ds(m);
+    var Z_hi = ref_ds.xy;
+    var Z_lo = ref_ds.zw;
+    let Z_mag2 = dot(Z_hi, Z_hi);
 
-    // Pure-f32 fast path (covers ~99.9% of iterations in both normal and deep soft modes).
-    // When soft, s_f == 0 so sw == 0, z_full == Zhi + Zlo, and s_f * ww == 0 (< 2^-86).
-    if (z2 > 1.0e-16 && m < orbit_last && !s_hi_exp(s)) {
-      let sw = s_f * W;
-      let z_full = Zhi + (Zlo + sw);
-      zz = dot(z_full, z_full);
-      if (zz > u.square_radius) {
-        z_esc = z_full;
+    // Fast path (f32): bailout check, no-rebase guard, BLA skip, PT step
+    // Covers ~99.9% of iterations in both normal and deep extended modes.
+    // When s underflows f32, st.f32_val == 0 so sw == 0 and z == Z_hi + Z_lo.
+    if (Z_mag2 > 1.0e-16 && m < orbit_last && !s_near_f32_max(st.s)) {
+      let sw = st.f32_val * w;
+      let z = Z_hi + (Z_lo + sw);
+      z_mag2 = dot(z, z);
+      if (z_mag2 > u.square_radius) {
+        z_esc = z;
         break;
       }
-      let s_tiny = s_sq_tiny(s);
-      let w2_full = (s_f * s_f) * w2f;
+      let s_tiny = s_sq_below_fast_gate(st.s);
+      let delta_mag2_f = (st.f32_val * st.f32_val) * w_mag2;
       let fast_no_rebase = select(
-        zz > 1.0e-20 && zz < 1.0e30 && zz >= w2_full,
-        zz > 1.0e-16 && zz < 1.0e30,
+        z_mag2 > 1.0e-20 && z_mag2 < 1.0e30 && z_mag2 >= delta_mag2_f,
+        z_mag2 > 1.0e-16 && z_mag2 < 1.0e30,
         s_tiny,
       );
       if (fast_no_rebase) {
 __BLA_TRY__
-        let zw = cmul_ds(Zhi, Zlo, W);
-        let ww = cmul(W, W);
-        let nuu = 2.0 * zw.x + s_f * ww.x + ratio_f * pixel_delta.x;
-        let nvv = 2.0 * zw.y + s_f * ww.y + ratio_f * pixel_delta.y;
-        if (nuu != nuu || nvv != nvv) {
-          zz = max(w2_full, u.square_radius * 4.0);
-          z_esc = W;
+        // PT step (f32): w <- 2·Z·w + s·w² + (σ/s)·dc
+        let zw = cmul_ds(Z_hi, Z_lo, w);
+        let ww = cmul(w, w);
+        let w_next = 2.0 * zw + st.f32_val * ww + st.sigma_over_s * dc;
+        if (w_next.x != w_next.x || w_next.y != w_next.y) {
+          z_mag2 = max(delta_mag2_f, u.square_radius * 4.0);
+          z_esc = w;
           break;
         }
-        if (nuu == 0.0 && nvv == 0.0 && soft && ratio_f == 0.0) {
-          s = sigma;
-          s_f = to_f32(s);
-          soft = soft_underflow(s);
-          ratio_f = 1.0;
-          uu = pixel_delta.x;
-          vv = pixel_delta.y;
+        if (w_next.x == 0.0 && w_next.y == 0.0 && st.underflow && st.sigma_over_s == 0.0) {
+          st = init_scale(sigma);
+          w = dc;
         } else {
-          uu = nuu;
-          vv = nvv;
+          w = w_next;
         }
         __COLOR_ON_STEP__
         n += 1u;
@@ -465,118 +469,101 @@ __BLA_TRY__
       }
     }
 
-    // Slow/exact SCALAR fallback: rebase, orbit end, tiny |Z|, high s, or near-zero cancellation.
-    let w_live = w2f > 0.0;
-    var Z = Zhi + Zlo;
-    let Wx: SCALAR = mul_f(s, uu);
-    let Wy: SCALAR = mul_f(s, vv);
-    let W2: SCALAR = mag2_e(Wx, Wy);
+    // Slow path (float): exact extended-range evaluation
+__TINYZ_LOAD__
+    let delta_re: float = mul_f(st.s, w.x);
+    let delta_im: float = mul_f(st.s, w.y);
+    let delta_mag2: float = s_mag2(delta_re, delta_im);
 
-    let sw = vec2f(to_f32(Wx), to_f32(Wy));
-    var z_full = Zhi + (Zlo + sw);
-    let zx_s: SCALAR = add(add(from_f32(Zhi.x), from_f32(Zlo.x)), Wx);
-    let zy_s: SCALAR = add(add(from_f32(Zhi.y), from_f32(Zlo.y)), Wy);
-    let z2_soft: SCALAR = mag2_e(zx_s, zy_s);
-    zz = dot(z_full, z_full);
-    let zf = to_f32(z2_soft);
-    let zz_bad = !(zz == zz) || (zz == 0.0 && !s_is_zero(z2_soft));
-    zz = select(zz, zf, zz_bad && zf > 0.0);
-    z_esc = z_full;
+    let sw = vec2f(to_f32(delta_re), to_f32(delta_im));
+__TINYZ_ZFULL__
+    let z_mag2_s: float = s_mag2(z_re, z_im);
+    z_mag2 = dot(z, z);
+    let zf = to_f32(z_mag2_s);
+    let z_mag2_bad = !(z_mag2 == z_mag2) || (z_mag2 == 0.0 && !s_is_zero(z_mag2_s));
+    z_mag2 = select(z_mag2, zf, z_mag2_bad && zf > 0.0);
+    z_esc = z;
 
-    if (soft_lt_s(from_f32(esc2), W2) && (!(zz == zz) || zz > 1e30)) {
-      zz = max(to_f32(W2), u.square_radius * 4.0);
-      z_esc = W;
+    if (s_lt(from_f32(bailout_r2), delta_mag2) && (!(z_mag2 == z_mag2) || z_mag2 > 1e30)) {
+      z_mag2 = max(to_f32(delta_mag2), u.square_radius * 4.0);
+      z_esc = w;
       break;
     }
 
-    // Zhuoran/mathr rebase: |Z+W|² ≤ |W|² (SCALAR so soft s still rebases; also rebase
-    // when Z flushed to 0 in f32 so |Z+W|==|W| resets m=0 instead of stepping past Z≈0).
+    // Rebasing (Zhuoran): |Z_m + δ|² < |δ|² or orbit end -> δ <- Z_m + δ, m <- 0
+    // Also rebase when reference Z is exact 0 so the step restarts at Z_1.
     // Black-diamond keep_w avoids zeroing a live w.
     var resume_at_z1 = false;
-    let z_zero = Zhi.x == 0.0 && Zhi.y == 0.0 && Zlo.x == 0.0 && Zlo.y == 0.0;
-    let want_rebase = (m + 1u >= u.orbit_len) || soft_lt_s(z2_soft, W2) || (z_zero && w_live);
+    let z_zero = Z_hi.x == 0.0 && Z_hi.y == 0.0 && Z_lo.x == 0.0 && Z_lo.y == 0.0;
+    let want_rebase = (m + 1u >= u.orbit_len) || s_lt(z_mag2_s, delta_mag2) || (z_zero && w_live);
     if (want_rebase) {
 __WINNER_ON_REBASE__
-      let zl_s: SCALAR = sqrt_e(z2_soft);
-      let zl_zero = s_is_zero(zl_s);
-      let keep_w = zl_zero && w_live && (s_f == 0.0 || soft);
-      if (zl_zero && !keep_w) {
-        s = sigma;
-        uu = 0.0;
-        vv = 0.0;
-      } else if (!zl_zero) {
-        s = smax(zl_s, sigma);
-        uu = to_f32(div(zx_s, s));
-        vv = to_f32(div(zy_s, s));
+      let z_norm: float = s_sqrt(z_mag2_s);
+      let z_norm_zero = s_is_zero(z_norm);
+      let keep_w = z_norm_zero && w_live && (st.f32_val == 0.0 || st.underflow);
+      var next_s: float = st.s;
+      if (z_norm_zero && !keep_w) {
+        next_s = sigma;
+        w = vec2f(0.0);
+      } else if (!z_norm_zero) {
+        next_s = s_max(z_norm, sigma);
+        w = vec2f(to_f32(div(z_re, next_s)), to_f32(div(z_im, next_s)));
       }
-      s_f = to_f32(s);
-      soft = soft_underflow(s);
-      ratio_f = to_f32(div(sigma, s));
-      Zhi = vec2f(0.0);
-      Zlo = vec2f(0.0);
-      Z = vec2f(0.0);
+      st = make_scale(next_s, sigma);
+      Z_hi = vec2f(0.0);
+      Z_lo = vec2f(0.0);
+__TINYZ_CLEAR_Z__
       resume_at_z1 = true;
     }
 
-    // f32 zz can miss escape while s is soft (to_f32(W) flushed); trust SCALAR |Z+W|.
-    if (zz > u.square_radius || soft_lt_s(from_f32(u.square_radius), z2_soft)) {
-      if (!(zz > u.square_radius)) {
-        let zf2 = to_f32(z2_soft);
-        zz = select(u.square_radius * 4.0, zf2, zf2 == zf2 && zf2 > 0.0);
+    // Escape check (float): catch bailout when f32 z flushed to 0
+    if (z_mag2 > u.square_radius || s_lt(from_f32(u.square_radius), z_mag2_s)) {
+      if (!(z_mag2 > u.square_radius)) {
+        let zf2 = to_f32(z_mag2_s);
+        z_mag2 = select(u.square_radius * 4.0, zf2, zf2 == zf2 && zf2 > 0.0);
       }
       break;
     }
 
-    // Tiny-|Z| / post-rebase / soft-s: full SCALAR PT step, then rescale.
-    let tiny_z = resume_at_z1 || soft || z2 < 1.0e-16;
-    if (tiny_z) {
-      let cx: SCALAR = mul_f(sigma, pixel_delta.x);
-      let cy: SCALAR = mul_f(sigma, pixel_delta.y);
-      let bd = resume_at_z1 && s_is_zero(zx_s) && s_is_zero(zy_s) && w_live;
-      let use_zx = resume_at_z1 && !bd;
-      var Ux: SCALAR = Wx;
-      var Uy: SCALAR = Wy;
-      if (use_zx) {
-        Ux = zx_s;
-        Uy = zy_s;
+    // PT step (float): full extended-range step near critical points / post-rebase
+    let need_exact_step = resume_at_z1 || st.underflow || Z_mag2 < 1.0e-16;
+    if (need_exact_step) {
+      let dc_re: float = mul_f(sigma, dc.x);
+      let dc_im: float = mul_f(sigma, dc.y);
+      let bd = resume_at_z1 && s_is_zero(z_re) && s_is_zero(z_im) && w_live;
+      let use_z = resume_at_z1 && !bd;
+      var U_re: float = delta_re;
+      var U_im: float = delta_im;
+      if (use_z) {
+        U_re = z_re;
+        U_im = z_im;
       }
-      var Zw_x: SCALAR = from_f32(0.0);
-      var Zw_y: SCALAR = from_f32(0.0);
+      var Zw_re: float = from_f32(0.0);
+      var Zw_im: float = from_f32(0.0);
       if (!resume_at_z1) {
-        Zw_x = sub(mul_f(Wx, Z.x), mul_f(Wy, Z.y));
-        Zw_y = add(mul_f(Wx, Z.y), mul_f(Wy, Z.x));
+__TINYZ_ZW__
       }
-      let U2x: SCALAR = sub(mul(Ux, Ux), mul(Uy, Uy));
-      let U2y: SCALAR = mul_f(mul(Ux, Uy), 2.0);
-      let nx: SCALAR = add(add(mul_f(Zw_x, 2.0), U2x), cx);
-      let ny: SCALAR = add(add(mul_f(Zw_y, 2.0), U2y), cy);
-      let n2: SCALAR = mag2_e(nx, ny);
-      let nm: SCALAR = sqrt_e(n2);
-      if (s_is_zero(nm)) {
-        if (soft) {
-          s = sigma;
-          s_f = to_f32(s);
-          soft = soft_underflow(s);
-          ratio_f = 1.0;
-          uu = pixel_delta.x;
-          vv = pixel_delta.y;
+      let U2_re: float = sub(mul(U_re, U_re), mul(U_im, U_im));
+      let U2_im: float = mul_f(mul(U_re, U_im), 2.0);
+      let next_re: float = add(add(mul_f(Zw_re, 2.0), U2_re), dc_re);
+      let next_im: float = add(add(mul_f(Zw_im, 2.0), U2_im), dc_im);
+      let next_norm: float = s_sqrt(s_mag2(next_re, next_im));
+      if (s_is_zero(next_norm)) {
+        if (st.underflow) {
+          st = init_scale(sigma);
+          w = dc;
           n += 1u;
           m = select(m + 1u, 0u, resume_at_z1);
           continue;
         }
-        zz = max(to_f32(W2), u.square_radius * 4.0);
-        z_esc = vec2f(uu, vv);
+        z_mag2 = max(to_f32(delta_mag2), u.square_radius * 4.0);
+        z_esc = w;
         break;
       }
-      s = smax(nm, sigma);
-      s_f = to_f32(s);
-      soft = soft_underflow(s);
-      ratio_f = to_f32(div(sigma, s));
-      let wu_f = to_f32(div(nx, s));
-      let wv_f = to_f32(div(ny, s));
-      if (wu_f == wu_f && wv_f == wv_f) {
-        uu = wu_f;
-        vv = wv_f;
+      st = make_scale(s_max(next_norm, sigma), sigma);
+      let w_next = vec2f(to_f32(div(next_re, st.s)), to_f32(div(next_im, st.s)));
+      if (w_next.x == w_next.x && w_next.y == w_next.y) {
+        w = w_next;
       }
       __COLOR_ON_STEP__
       n += 1u;
@@ -584,39 +571,36 @@ __WINNER_ON_REBASE__
       continue;
     }
 
-    // Fallback SCALAR step (e.g. s_hi_exp or tiny zz without rebase).
-    let ratio: SCALAR = div(sigma, s);
-    let Wcur = vec2f(uu, vv);
-    let zw = cmul_ds(Zhi, Zlo, Wcur);
-    let ww = cmul(Wcur, Wcur);
-    let sw2x: SCALAR = mul_f(s, ww.x);
-    let sw2y: SCALAR = mul_f(s, ww.y);
-    let cx: SCALAR = mul_f(ratio, pixel_delta.x);
-    let cy: SCALAR = mul_f(ratio, pixel_delta.y);
-    let nux: SCALAR = add(add(from_f32(2.0 * zw.x), sw2x), cx);
-    let nuy: SCALAR = add(add(from_f32(2.0 * zw.y), sw2y), cy);
-    let nuu = to_f32(nux);
-    let nvv = to_f32(nuy);
-    if (nuu != nuu || nvv != nvv) {
-      zz = max(to_f32(W2), u.square_radius * 4.0);
-      z_esc = Wcur;
+    // PT step (high-scale fallback): s > 2^35 without rebase
+    let ratio: float = div(sigma, st.s);
+    let zw = cmul_ds(Z_hi, Z_lo, w);
+    let ww = cmul(w, w);
+    let sw2_re: float = mul_f(st.s, ww.x);
+    let sw2_im: float = mul_f(st.s, ww.y);
+    let dc_re: float = mul_f(ratio, dc.x);
+    let dc_im: float = mul_f(ratio, dc.y);
+    let w_next = vec2f(
+      to_f32(add(add(from_f32(2.0 * zw.x), sw2_re), dc_re)),
+      to_f32(add(add(from_f32(2.0 * zw.y), sw2_im), dc_im)),
+    );
+    if (w_next.x != w_next.x || w_next.y != w_next.y) {
+      z_mag2 = max(to_f32(delta_mag2), u.square_radius * 4.0);
+      z_esc = w;
       break;
     }
-    uu = nuu;
-    vv = nvv;
+    w = w_next;
 
     __COLOR_ON_STEP__
     n += 1u;
     m += 1u;
   }
 
-  // Deep zoom can leave zz=Inf; that makes log/log → NaN and kills smooth bands.
-  // Cap only overflow — keep real |z|² when finite so the fractional iter stays smooth.
-  zz = min(zz, 1e30);
-  zz = select(u.square_radius * 4.0, zz, zz == zz);
-  let nu = f32(n) - log2(log2(max(zz, 1.0001))) + 4.0;
+  // Coloring & smooth escape: nu = n - log2(log2(|z|²)) + 4
+  // Deep zoom can leave z_mag2=Inf; cap only overflow so finite fractional bands stay smooth.
+  z_mag2 = min(z_mag2, 1e30);
+  z_mag2 = select(u.square_radius * 4.0, z_mag2, z_mag2 == z_mag2);
+  let nu = f32(n) - log2(log2(max(z_mag2, 1.0001))) + 4.0;
   let lognu = log(nu + 1.0) * 5.0;
-  // Mode-specific gbuffer write (was: deferred normal from z_esc).
   __COLOR_WRITE__
   } // !did_skip
   } // in canvas
@@ -627,9 +611,34 @@ __WINNER_TAIL__
 }
 `;
 
-function assembleComputeBody(color, { bla = true } = {}) {
+/** Default reference Z: double-single Z_hi + Z_lo, no packed tiny-Z decode. */
+const PLAIN_LOAD = /* wgsl */ `
+    let w_live = w_mag2 > 0.0;
+    var Z = Z_hi + Z_lo;
+`;
+
+const PLAIN_ZFULL = /* wgsl */ `
+    var z = Z_hi + (Z_lo + sw);
+    let z_re: float = add(add(from_f32(Z_hi.x), from_f32(Z_lo.x)), delta_re);
+    let z_im: float = add(add(from_f32(Z_hi.y), from_f32(Z_lo.y)), delta_im);
+`;
+
+const PLAIN_CLEAR_Z = /* wgsl */ `
+      Z = vec2f(0.0);
+`;
+
+const PLAIN_ZW = /* wgsl */ `
+        Zw_re = sub(mul_f(delta_re, Z.x), mul_f(delta_im, Z.y));
+        Zw_im = add(mul_f(delta_re, Z.y), mul_f(delta_im, Z.x));
+`;
+
+function assembleComputeBody(color, { bla = true, tinyz = false } = {}) {
   const stores = formatStoreHelpers(color.format);
   return COMPUTE_BODY
+    .replaceAll('__TINYZ_LOAD__', tinyz ? TINYZ_LOAD : PLAIN_LOAD)
+    .replaceAll('__TINYZ_ZFULL__', tinyz ? TINYZ_ZFULL : PLAIN_ZFULL)
+    .replaceAll('__TINYZ_CLEAR_Z__', tinyz ? TINYZ_CLEAR_Z : PLAIN_CLEAR_Z)
+    .replaceAll('__TINYZ_ZW__', tinyz ? TINYZ_ZW : PLAIN_ZW)
     .replaceAll('__BLA_INIT__', bla ? BLA_INIT : '')
     .replaceAll('__BLA_TRY__', bla ? BLA_TRY : '')
     .replaceAll('__COLOR_STATE__', color.stateInit || '')
@@ -640,13 +649,12 @@ function assembleComputeBody(color, { bla = true } = {}) {
     .replaceAll('__TEX_STORE_COPY__', stores.storeCopy);
 }
 
-function buildComputeShader(arith, color, { ext = false, f16 = false, scout = false, bla = true } = {}) {
-  const scalar = ext ? 'f32e' : 'f32';
+function buildComputeShader(arith, color, { ext = false, f16 = false, scout = false, bla = true, tinyz = false } = {}) {
   const enable = ext && f16 ? 'enable f16;\n' : '';
   const head = COMPUTE_HEAD.replaceAll('__BLA_BIND__', bla ? BLA_BIND : '');
-  const blaFuncs = bla ? BLA_FUNCS.replaceAll('SCALAR', scalar) : '';
-  const body = assembleComputeBody(color, { bla }).replaceAll('SCALAR', scalar);
-  const raw = enable + COMPUTE_PRELUDE + head + arith + blaFuncs + body;
+  const blaFuncs = bla ? BLA_FUNCS : '';
+  const body = assembleComputeBody(color, { bla, tinyz });
+  const raw = enable + COMPUTE_PRELUDE + head + arith + SCALE_HELPERS + blaFuncs + body;
   return applyWinnerSnippets(raw, scout ? SCOUT_SNIPPETS : PROGRESSIVE_SNIPPETS);
 }
 
@@ -715,18 +723,29 @@ fn fs_present(in: VSOut) -> @location(0) vec4f {
 }
 `;
 
+function arithFor(opts) {
+  const base = !opts.ext
+    ? ARITH_F32
+    : (opts.f16 ? buildArithF32eh() : buildArithF32ei());
+  if (!opts.tinyz) return base;
+  if (!opts.ext) return base + MAKE_FLOAT_F32;
+  if (opts.f16) return base + MAKE_FLOAT_F32EH;
+  return base + MAKE_FLOAT_F32EI;
+}
+
 /**
  * Build compute (f32 + f32e) and present WGSL for one coloring mode.
  * Extended always includes f32ei; with f16 also builds f32eh for mid-deep σ.
+ * `tinyz` splices tinyz.wgsl.js (packed |Z| < 2^-124). Off by default.
  * @param {string} [coloringId]
- * @param {{ f16?: boolean }} [opts]
+ * @param {{ f16?: boolean, tinyz?: boolean }} [opts]
  */
-export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false } = {}) {
+export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false, tinyz = false } = {}) {
   const color = resolveColoring(coloringId);
   const mk = (opts) => buildComputeShader(
-    opts.ext ? (opts.f16 ? buildArithF32eh() : buildArithF32ei()) : ARITH_F32,
+    arithFor({ ...opts, tinyz }),
     color,
-    opts,
+    { ...opts, tinyz },
   );
   return {
     id: color.id,
@@ -749,6 +768,26 @@ export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false } = {}
     computeScoutPtExt: mk({ ext: true, f16: false, scout: true, bla: false }),
     computeScoutPtExtF16: f16 ? mk({ ext: true, f16: true, scout: true, bla: false }) : null,
     present: PRESENT_SHELL.replace('__COLORIZE__', presentFor(color)),
+  };
+}
+
+/**
+ * Lazily built f32ei + tiny-Z compute shaders (used automatically at scale ≤ 1e-151
+ * or when ?tinyz forces tiny-Z packing). Only f32ei variants are needed.
+ */
+export function buildTinyZExtShaders(coloringId = DEFAULT_COLORING) {
+  const color = resolveColoring(coloringId);
+  const mk = (opts) => buildComputeShader(
+    arithFor({ ...opts, ext: true, f16: false, tinyz: true }),
+    color,
+    { ...opts, ext: true, f16: false, tinyz: true },
+  );
+  return {
+    id: color.id,
+    computeExt: mk({ bla: true }),
+    computePtExt: mk({ bla: false }),
+    computeScoutExt: mk({ scout: true, bla: true }),
+    computeScoutPtExt: mk({ scout: true, bla: false }),
   };
 }
 

@@ -5,7 +5,7 @@
     negLog10Abs,
     autoIterations, searchOriginNewtonRaphson,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep,
-    shouldAutoBla, preparedCacheKey,
+    shouldAutoBla, shouldAutoTinyZ, preparedCacheKey,
     acquireAutopilotTarget, sampleItersForAutopilot, AUTOPILOT_LOG_STEP,
   } from './deepzoom/index.js';
   import {
@@ -15,7 +15,7 @@
   } from './deepzoom/webgpu.js';
   import {
     readAimFromLocation, writeAimToLocation, parseAim, formatXY, formatScalePhi,
-    hashHasMode, defaultHomeHx, DEFAULT_SCALE_MIN,
+    hashHasMode, hashHasTinyZ, defaultHomeHx, DEFAULT_SCALE_MIN,
   } from './deepzoom/urlAim.js';
 
   const MAX_ITERS = 10000000;
@@ -96,6 +96,17 @@
   } else {
     showMode = shouldAutoBla(aim.hx) ? 'BLA' : 'PT';
   }
+
+  /** ?tinyz or hash tinyz forces the path for this navigation. */
+  function urlRequestsTinyZ() {
+    if (typeof location === 'undefined') return false;
+    if (new URLSearchParams(location.search).has('tinyz')) return true;
+    return hashHasTinyZ(location.hash);
+  }
+  // Pinned when the loaded URL already has tinyz. Auto (past 1e-151) writes
+  // the param while deep and drops it again on zoom-out unless pinned.
+  let tinyzPinned = urlRequestsTinyZ();
+  let useTinyZ = tinyzPinned || shouldAutoTinyZ(aim.hx, aim.hy);
 
   /** Label scale = shorter half-extent: hy on wide screens, hx on tall. */
   function displayScale(a = aim) {
@@ -437,6 +448,21 @@
       prevHx = NaN;
     }
 
+    /** GPU center/size. Sub-f64 views are already in units of σ. */
+    function computeFrameAim(view) {
+      if (view && view.sigma && view.sigma.m) {
+        return {
+          center: view.center,
+          size: view.size,
+          sigma: view.sigma,
+        };
+      }
+      return {
+        center: [view.offsetX, view.offsetY],
+        size: [view.hx, view.hy],
+      };
+    }
+
     function snapshotAim(a) {
       return {
         x: bd(a.x),
@@ -686,15 +712,18 @@
       const t0 = performance.now();
       const seedPrepared = prepareForOrigin(seedOrigin, scoutImax, dig, viewAim);
       const rotor = [Math.sin(viewAim.phi || 0), Math.cos(viewAim.phi || 0)];
-      renderer.scout({
+      const scoutFrame = {
         rotor,
-        center: [seedPrepared.view.offsetX, seedPrepared.view.offsetY],
-        size: [seedPrepared.view.hx, seedPrepared.view.hy],
+        ...computeFrameAim(seedPrepared.view),
         imax: scoutImax,
         orbit: seedPrepared.orbit,
         blaBuffer: seedPrepared.blaBuffer,
         squareRadius: 65536.0,
-      });
+      };
+      if (seedPrepared.orbit && seedPrepared.orbit.hasTinyZ && renderer.ensureTinyZ) {
+        await renderer.ensureTinyZ(scoutFrame);
+      }
+      renderer.scout(scoutFrame);
       await renderer.device.queue.onSubmittedWorkDone();
       if (deviceLostMarked || (renderer && renderer.lost)) {
         markDeviceLost(renderer && renderer.lostReason ? renderer.lostReason : 'GPU device lost');
@@ -856,6 +885,7 @@
         origin,
         cache: preparedCache,
         useBla: showMode === 'BLA',
+        tinyz: useTinyZ,
       });
     }
 
@@ -963,8 +993,7 @@
     async function gpuProgressive(prepared, imax, viewAim, gen, reuseEscaped = false) {
       const frame = {
         rotor: [Math.sin(viewAim.phi || 0), Math.cos(viewAim.phi || 0)],
-        center: [prepared.view.offsetX, prepared.view.offsetY],
-        size: [prepared.view.hx, prepared.view.hy],
+        ...computeFrameAim(prepared.view),
         imax,
         orbit: prepared.orbit,
         blaBuffer: prepared.blaBuffer,
@@ -1151,6 +1180,16 @@
         const nextMode = shouldAutoBla(snap.hx) ? 'BLA' : 'PT';
         if (nextMode !== showMode) {
           showMode = nextMode;
+          preparedCache.key = null;
+          preparedCache.entry = null;
+        }
+      }
+      // Past 1e-151, turn tinyz on (persistUrl adds it). A loaded ?tinyz / #tinyz
+      // stays on at any depth. Zooming out removes an auto-added flag.
+      {
+        const nextTiny = tinyzPinned || shouldAutoTinyZ(snap.hx, snap.hy);
+        if (nextTiny !== useTinyZ) {
+          useTinyZ = nextTiny;
           preparedCache.key = null;
           preparedCache.entry = null;
         }
@@ -2267,6 +2306,7 @@
         digits: currentDigits(),
         iters: prevIters,
         mode: showMode,
+        tinyz: useTinyZ,
         push: !!opts.push,
         aspect: viewAspect(),
       });
@@ -2333,6 +2373,8 @@
       aim = goHomeAim();
       modePinned = false;
       showMode = 'PT';
+      tinyzPinned = false;
+      useTinyZ = false;
       prevIters = MIN_ITERS;
       prevAuto = MIN_ITERS;
       itersMult = ITERS_MULT_DEFAULT;
@@ -2379,6 +2421,8 @@
           aim = goHomeAim();
           modePinned = false;
           showMode = 'PT';
+          tinyzPinned = urlRequestsTinyZ();
+          useTinyZ = tinyzPinned;
           prevIters = MIN_ITERS;
           prevAuto = MIN_ITERS;
           itersMult = ITERS_MULT_DEFAULT;
@@ -2425,6 +2469,8 @@
         modePinned = false;
         showMode = shouldAutoBla(next.hx) ? 'BLA' : 'PT';
       }
+      tinyzPinned = urlRequestsTinyZ();
+      useTinyZ = tinyzPinned || shouldAutoTinyZ(next.hx, next.hy);
       prevPhi = null;
       cachedOrigin = null;
       cachedAimKey = null;

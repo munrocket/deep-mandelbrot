@@ -417,6 +417,31 @@ export function toNumber(a) {
   return compare(x, BD0) < 0 ? -Infinity : Infinity;
 }
 
+/**
+ * x = m · 2^e with m ∈ [0.5, 1) (or negative). Same split as IEEE frexp.
+ * Works below the f64 range, where toNumber flushes to 0. Zero → { m: 0, e: 0 }.
+ */
+export function bdFrexp(v) {
+  const x = isBD(v) ? v : bd(v);
+  if (x.bigint === 0n) return { m: 0, e: 0 };
+  const neg = x.bigint < 0n;
+  const mag = neg ? -x.bigint : x.bigint;
+  const bl = mag.toString(2).length;
+  const keep = Math.min(53, bl);
+  const drop = bl - keep;
+  const sig = drop > 0 ? mag >> BigInt(drop) : mag;
+  let m = Number(sig) * 2 ** -keep;
+  let e = bl - x.divex;
+  if (m >= 1) {
+    m *= 0.5;
+    e += 1;
+  } else if (m !== 0 && m < 0.5) {
+    m *= 2;
+    e -= 1;
+  }
+  return { m: neg ? -m : m, e };
+}
+
 /** Complex number with BigDecimal components. */
 export function C(x, y = BD0) {
   return { x: bd(x), y: bd(y) };

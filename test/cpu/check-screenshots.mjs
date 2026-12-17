@@ -3,8 +3,8 @@
  *
  * For each fixture, loads `<id>-BLA.png`, probes a fixed 10×10 pixel-center
  * grid, runs the BigDecimal lognu oracle (same points for stretch), and
- * compares gray. Absolute gray (±tol) preferred; if it drifts but masks agree,
- * pairwise BD-lognu vs PNG-gray order can still pass.
+ * compares gray within ±tol using the PNG's full-image lognu range.
+ * If that misses but interior/exterior agrees, pairwise lognu order still passes.
  *
  * Usage:
  *   npm run test:cpu
@@ -15,7 +15,6 @@
  *   --grid=10
  *   --max-iters=N
  *   --only=l1-spine,l2-bla
- *   --order-min=0.8
  */
 import fs from 'fs';
 import path from 'path';
@@ -27,8 +26,8 @@ import {
   EXPORT_H,
   aimFromFixture,
   estimateStretchAndPredict,
-  sampleGridPoints,
   pairwiseOrderAgreement,
+  sampleGridPoints,
 } from './oracle.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -39,10 +38,116 @@ const FIXTURES = JSON.parse(
 
 const DIR = path.resolve(ROOT, arg('dir', 'test/e2e/screenshots'));
 const TOL = Number(arg('tol', 16));
+const ORDER_MIN = 0.8;
 const GRID = Math.max(2, Number(arg('grid', 10)) || 10);
 const MAX_ITERS_ARG = arg('max-iters', null);
-const ORDER_MIN = Number(arg('order-min', 0.8));
 const ONLY = onlyIds(arg('only', ''));
+
+function loadTimings() {
+  const p = path.join(DIR, 'timings.json');
+  if (!fs.existsSync(p)) return {};
+  try {
+    const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return data && typeof data === 'object' ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+const TIMINGS = loadTimings();
+
+/** Full-image lognu range the PNG was stretched with. */
+function pngStretch(id) {
+  const row = TIMINGS[id];
+  const e = row && (row.BLA || row.PT);
+  if (!e || !(Number(e.lognuMax) > Number(e.lognuMin))) return null;
+  return { min: Number(e.lognuMin), max: Number(e.lognuMax) };
+}
+
+let liveLen = 0;
+
+function fmtDur(ms) {
+  const s = ms / 1000;
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const m = Math.floor(s / 60);
+  return `${m}m${String(Math.floor(s % 60)).padStart(2, '0')}s`;
+}
+
+function clearLive() {
+  if (!liveLen || !process.stdout.isTTY) {
+    liveLen = 0;
+    return;
+  }
+  process.stdout.write(`\r${' '.repeat(liveLen)}\r`);
+  liveLen = 0;
+}
+
+function live(text) {
+  if (!process.stdout.isTTY) return;
+  const pad = text.length < liveLen ? ' '.repeat(liveLen - text.length) : '';
+  process.stdout.write(`\r${text}${pad}`);
+  liveLen = text.length;
+}
+
+function logLine(text) {
+  clearLive();
+  console.log(text);
+}
+
+let lastLiveAt = 0;
+
+function failureSummary(errors) {
+  let gpuExt = 0;
+  let bdExt = 0;
+  let bdInt = 0;
+  let gray = 0;
+  let grayExample = '';
+  const other = [];
+  for (const e of errors) {
+    if (e.includes('but BD interior')) gpuExt++;
+    else if (e.includes('but GPU interior')) bdExt++;
+    else if (e.includes('BD interior but GPU')) bdInt++;
+    else if (e.includes('±')) {
+      gray++;
+      if (!grayExample) grayExample = e;
+    } else other.push(e);
+  }
+  const parts = [];
+  if (gpuExt) parts.push(`${gpuExt} GPU exterior, BD interior`);
+  if (bdExt) parts.push(`${bdExt} BD exterior, GPU interior`);
+  if (bdInt) parts.push(`${bdInt} BD interior, GPU exterior`);
+  if (gray) parts.push(`${gray} gray mismatch${grayExample ? `: ${grayExample}` : ''}`);
+  parts.push(...other);
+  return parts.join('; ');
+}
+
+/** One live line while a fixture runs. Finished points are not logged. */
+function makeProgress(id, startedAt) {
+  return (ev) => {
+    if (ev.done) return;
+    const gap = process.stdout.isTTY ? 250 : 5000;
+    const elapsed = Date.now() - startedAt;
+    if (elapsed < gap) return;
+    const now = Date.now();
+    if (now - lastLiveAt < gap) return;
+    lastLiveAt = now;
+    const line =
+      `  ${id}  point ${ev.i + 1}/${ev.total}  iter ${ev.n}/${ev.limit}  ${fmtDur(elapsed)}`;
+    if (process.stdout.isTTY) live(line);
+    else logLine(line);
+  };
+}
+
+function printFixture(r) {
+  const head = `${r.ok ? 'ok  ' : 'FAIL'} ${r.id}  ${fmtDur(r.ms)}` +
+    `${r.meta ? `  ${r.meta}` : ''}`;
+  if (r.ok) {
+    logLine(`  ${head}`);
+    return;
+  }
+  const why = failureSummary(r.errors);
+  logLine(`  ${head}${why ? `  — ${why}` : ''}`);
+}
 
 function checkFixture(fixture) {
   const id = fixture.id;
@@ -73,10 +178,22 @@ function checkFixture(fixture) {
     gridW: GRID,
     gridH: GRID,
   });
+  const stretch = pngStretch(id);
+  if (!stretch && !fixture.expectedBlack) {
+    return {
+      id,
+      ok: false,
+      errors: [`no lognu range for ${id} in timings.json`],
+      points: 0,
+    };
+  }
   const oracle = estimateStretchAndPredict(aim, points, {
     width: EXPORT_W,
     height: EXPORT_H,
     maxIters,
+    stretchMin: stretch && stretch.min,
+    stretchMax: stretch && stretch.max,
+    onProgress: makeProgress(id, Date.now()),
   });
 
   if (fixture.expectedBlack) {
@@ -125,29 +242,23 @@ function checkFixture(fixture) {
       maskOk = false;
       continue;
     }
-    if (Math.abs(got - pred.gray) > TOL) {
+    const loG = pred.grayMin != null ? pred.grayMin : pred.gray;
+    const hiG = pred.grayMax != null ? pred.grayMax : pred.gray;
+    if (got < loG - TOL || got > hiG + TOL) {
+      const expStr = loG === hiG ? `${loG}±${TOL}` : `[${loG},${hiG}]±${TOL}`;
       grayErrors.push(
-        `(${pred.x},${pred.y}) GPU ${got}, BD ${pred.gray}±${TOL}` +
+        `(${pred.x},${pred.y}) GPU ${got}, BD ${expStr}` +
           (pred.escaped ? ` (lognu=${pred.lognu.toFixed(4)})` : ' (interior)'),
       );
     }
   }
 
-  let how = 'gray';
   if (grayErrors.length && maskOk) {
     const order = pairwiseOrderAgreement(oracle.predicted, (x, y) =>
       sampleGray(img.gray, img.width, x, y),
     );
-    if (order.total >= 3 && order.ratio + 1e-9 >= ORDER_MIN) {
-      how = `order ${(order.ratio * 100).toFixed(0)}% (gray drift)`;
-    } else {
+    if (!(order.total >= 3 && order.ratio + 1e-9 >= ORDER_MIN)) {
       errors.push(...grayErrors);
-      if (order.total >= 3) {
-        errors.push(
-          `pairwise BD-lognu/PNG-gray order ${order.agree}/${order.total} ` +
-            `(${(order.ratio * 100).toFixed(0)}%) < ${(ORDER_MIN * 100).toFixed(0)}%`,
-        );
-      }
     }
   } else if (grayErrors.length) {
     errors.push(...grayErrors);
@@ -167,7 +278,7 @@ function checkFixture(fixture) {
     meta:
       `iters=${maxIters} dig=${oracle.digits} grid=${GRID}×${GRID}` +
       ` exterior=${oracle.exterior}/${oracle.predicted.length}` +
-      ` lognuSpan=${span} via=${how}`,
+      ` lognuSpan=${span}`,
   };
 }
 
@@ -183,27 +294,19 @@ function main() {
   );
   const cap =
     MAX_ITERS_ARG != null ? `max-iters=${MAX_ITERS_ARG}` : 'max-iters=fixture';
-  console.log(`tol=±${TOL}  grid=${GRID}×${GRID}  ${cap}  order-min=${ORDER_MIN}`);
+  console.log(`tol=±${TOL}  grid=${GRID}×${GRID}  ${cap}`);
 
   const results = [];
+  let failed = 0;
   for (const fixture of fixtures) {
     const t0 = Date.now();
-    process.stdout.write(`  …  ${fixture.id}\r`);
     const r = checkFixture(fixture);
     r.ms = Date.now() - t0;
     results.push(r);
+    if (!r.ok) failed++;
+    printFixture(r);
   }
-
-  let failed = 0;
-  for (const r of results) {
-    if (r.ok) {
-      console.log(`  ok  ${r.id}  (${r.points} pts, ${r.ms}ms${r.meta ? `, ${r.meta}` : ''})`);
-    } else {
-      failed++;
-      console.log(`  FAIL ${r.id}  (${r.ms}ms${r.meta ? `, ${r.meta}` : ''})`);
-      for (const e of r.errors) console.log(`       ${e}`);
-    }
-  }
+  clearLive();
 
   console.log(failed ? `\n${failed}/${results.length} failed` : `\nAll ${results.length} ok`);
   process.exit(failed ? 1 : 0);

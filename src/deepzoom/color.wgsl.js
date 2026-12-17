@@ -12,6 +12,7 @@ export const DEFAULT_COLORING = 'smooth';
 /** @type {readonly string[]} */
 export const COLORING_IDS = Object.freeze([
   'smooth',
+  'chromo',
   'lollipop',
   'grid',
   'stripe',
@@ -74,7 +75,7 @@ export const COLORING = {
     onBla: '',
     onStep: '',
     writeResult: /* wgsl */ `
-  let interior = n >= steps && zz <= u.square_radius;
+  let interior = n >= max_iters && z_mag2 <= u.square_radius;
   let exit = select(1.0, 0.0, interior);
   textureStore(gbuffer, coord, gstore(vec4f(select(lognu, 0.0, interior), exit, 0.0, 0.0)));
 `,
@@ -87,34 +88,80 @@ export const COLORING = {
   `,
   },
 
+  // Chromostereopsis deep-zoom smooth phase: reduces n mod 64 before f32 and
+  // stores (cos, sin) in .ba so rgba16float keeps full smooth resolution at
+  // 10^5–10^7 iters with zero bilinear wrap seams during progressive zoom/pan.
+  chromo: {
+    n: 2,
+    format: 'rgba16float',
+    stateInit: '',
+    onBla: '',
+    onStep: '',
+    writeResult: /* wgsl */ `
+  let interior = n >= max_iters && z_mag2 <= u.square_radius;
+  let exit = select(1.0, 0.0, interior);
+  let nu_mod = f32(n & 63u) - log2(log2(max(z_mag2, 1.0001))) + 4.0;
+  let angle = fract(nu_mod / 64.0) * 6.28318530718;
+  textureStore(gbuffer, coord, gstore(vec4f(
+    select(lognu, 0.0, interior),
+    exit,
+    select(cos(angle), 0.0, interior),
+    select(sin(angle), 0.0, interior),
+  )));
+`,
+    present: COMMON + /* wgsl */ `
+  // Chromostereopsis: pure red, green, blue, pitch black. One cycle per 64 iterations.
+  fn palette_64(t: f32) -> vec3f {
+    let u = fract(t) * 4.0;
+    let i = floor(u);
+    let f = u - i;
+    let c0 = vec3f(1.0, 0.0, 0.0);
+    let c1 = vec3f(0.0, 1.0, 0.0);
+    let c2 = vec3f(0.0, 0.0, 1.0);
+    let c3 = vec3f(0.0, 0.0, 0.0);
+    var c = mix(c0, c1, f);
+    if (i >= 1.0 && i < 2.0) { c = mix(c1, c2, f); }
+    else if (i >= 2.0 && i < 3.0) { c = mix(c2, c3, f); }
+    else if (i >= 3.0) { c = mix(c3, c0, f); }
+    return c;
+  }
+  fn colorize(g: vec4f, _win: vec2f) -> vec4f {
+    let live = g.g >= 0.5;
+    let phase = fract(atan2(g.a, g.b) / TAU);
+    let rgb = palette_64(phase + fmod(u.time, TAU) / TAU);
+    return vec4f(select(vec3f(0.0), rgb, live), 1.0);
+  }
+  `,
+  },
+
   // Prior lolipop albedo + Phong normals (gcollombet/mandelbrot_rust_wgpu).
   lollipop: {
     n: 2,
     format: 'rgba16float',
     stateInit: /* wgsl */ `
-  var der = vec2f(1.0, 0.0);
+  var dz_dc = vec2f(1.0, 0.0);
 `,
     onBla: /* wgsl */ `
           {
             let Ad = vec2f(b.ax, b.ay);
-            der = cmul(Ad, der);
-            let d2 = dot(der, der);
-            der = select(der, der * inverseSqrt(max(d2, 1e-30)) * 1e6, d2 > 1e20);
+            dz_dc = cmul(Ad, dz_dc);
+            let d2 = dot(dz_dc, dz_dc);
+            dz_dc = select(dz_dc, dz_dc * inverseSqrt(max(d2, 1e-30)) * 1e6, d2 > 1e20);
           }
 `,
     onStep: /* wgsl */ `
     {
-      der = 2.0 * cmul(z_full, der);
-      // Keep der finite across deep orbits (direction matters more than scale).
-      let d2 = dot(der, der);
-      der = select(der, der * inverseSqrt(max(d2, 1e-30)) * 1e6, d2 > 1e20);
+      dz_dc = 2.0 * cmul(z, dz_dc);
+      // Keep dz_dc finite across deep orbits (direction matters more than scale).
+      let d2 = dot(dz_dc, dz_dc);
+      dz_dc = select(dz_dc, dz_dc * inverseSqrt(max(d2, 1e-30)) * 1e6, d2 > 1e20);
     }
 `,
     writeResult: /* wgsl */ `
-  let interior = n >= steps && zz <= u.square_radius;
+  let interior = n >= max_iters && z_mag2 <= u.square_radius;
   let exit = select(1.0, 0.0, interior);
   let zden = max(dot(z_esc, z_esc), 1e-30);
-  var nd = vec2f(dot(der, z_esc), der.y * z_esc.x - der.x * z_esc.y) / zden;
+  var nd = vec2f(dot(dz_dc, z_esc), dz_dc.y * z_esc.x - dz_dc.x * z_esc.y) / zden;
   let ndlen = length(nd);
   nd = select(nd, nd * (1e4 / max(ndlen, 1e-30)), ndlen > 1e4);
   nd = select(nd, vec2f(0.0), !(nd.x == nd.x && nd.y == nd.y));
@@ -197,9 +244,9 @@ fn colorize(g: vec4f, win: vec2f) -> vec4f {
     onBla: '',
     onStep: '',
     writeResult: /* wgsl */ `
-  let interior = n >= steps && zz <= u.square_radius;
+  let interior = n >= max_iters && z_mag2 <= u.square_radius;
   let exit = select(1.0, 0.0, interior);
-  let zmod = sqrt(max(zz, 1e-30));
+  let zmod = sqrt(max(z_mag2, 1e-30));
   let er = sqrt(max(u.square_radius, 1e-30));
   let final_z_abs = log(zmod) / log(er) - 1.0;
   let cet = f32(n) - log2(max(final_z_abs + 1.0, 1e-30));
@@ -235,13 +282,13 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
     onBla: '',
     onStep: /* wgsl */ `
     {
-      let ta = atan2(z_full.y, z_full.x);
+      let ta = atan2(z.y, z.x);
       stripe_sum += 0.5 + 0.5 * sin(5.0 * ta);
       stripe_count += 1.0;
     }
 `,
     writeResult: /* wgsl */ `
-  let interior = n >= steps && zz <= u.square_radius;
+  let interior = n >= max_iters && z_mag2 <= u.square_radius;
   let exit = select(1.0, 0.0, interior);
   let stripe = select(0.0, stripe_sum / max(stripe_count, 1.0), stripe_count > 0.5);
   textureStore(gbuffer, coord, gstore(vec4f(select(stripe, 0.0, interior), exit, 0.0, 0.0)));
@@ -259,25 +306,25 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
     n: 1,
     format: 'rgba16float',
     stateInit: /* wgsl */ `
-  var dz = vec2f(0.0, 0.0);
+  var dz_dc = vec2f(0.0, 0.0);
 `,
     onBla: /* wgsl */ `
           {
             let Ad = vec2f(b.ax, b.ay);
             let Bd = vec2f(b.bx, b.by);
-            dz = cmul(Ad, dz) + Bd;
+            dz_dc = cmul(Ad, dz_dc) + Bd;
           }
 `,
     onStep: /* wgsl */ `
     {
-      dz = 2.0 * cmul(z_full, dz) + vec2f(1.0, 0.0);
+      dz_dc = 2.0 * cmul(z, dz_dc) + vec2f(1.0, 0.0);
     }
 `,
     writeResult: /* wgsl */ `
-  let interior = n >= steps && zz <= u.square_radius;
+  let interior = n >= max_iters && z_mag2 <= u.square_radius;
   let exit = select(1.0, 0.0, interior);
-  let zmod = sqrt(max(zz, 1e-30));
-  let dzm = max(length(dz), 1e-30);
+  let zmod = sqrt(max(z_mag2, 1e-30));
+  let dzm = max(length(dz_dc), 1e-30);
   let dist = zmod * log(zmod) / dzm;
   let logd = log(max(dist, 1e-45));
   textureStore(gbuffer, coord, gstore(vec4f(select(logd, 0.0, interior), exit, 0.0, 0.0)));

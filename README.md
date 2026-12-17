@@ -1,6 +1,6 @@
 # DeepMandelbrot [![WebGPU](https://img.shields.io/badge/Rendering-WebGPU-E5A344?style=flat-square)](https://www.w3.org/TR/webgpu/) [![Live demo](https://img.shields.io/badge/Demo-mandelbrot.js.org-249B83?style=flat-square)](https://mandelbrot.js.org/)
 
-**Deep-zoom Mandelbrot explorer that goes past WebGPU float exponent limits (~10⁻³⁸) and uses a fast arbitrary-precision library on the CPU for reference orbits.**
+**Deep-zoom Mandelbrot explorer diving past 10⁻⁵⁰⁰ with WebGPU shaders, fast perturbation acceleration, and arbitrary-precision CPU orbits.**
 
 [Live demo](https://mandelbrot.js.org/) · [Source](https://github.com/munrocket/deep-mandelbrot)
 
@@ -8,10 +8,10 @@
 
 ## Features
 
-- **Deep zoom past WebGPU float exponent limits (~10⁻³⁸)** — fast arbitrary-precision library on the CPU for reference orbits
+- **Ultra-deep zoom to 10⁻⁵⁰⁰ and beyond** — extended-exponent WebGPU shaders paired with fast arbitrary-precision reference orbits on the CPU
 - **WebGPU compute** — WGSL shaders for perturbation rendering (PT) with optional **BLA** skips (auto when half-width ≤ 10⁻²⁰)
 - **Shareable views** — URL hashes encode centre, scale, iterations, and mode
-- **Interactive controls** — pan/zoom, iteration and digit budgets, colouring modes (smooth, distance, grid, stripe)
+- **Interactive controls** — pan/zoom, iteration and digit budgets, colouring modes (smooth, chromo, lollipop, grid, distance, stripe)
 - **Installable PWA** — runs locally in a WebGPU-capable browser
 
 ## How it works
@@ -20,7 +20,7 @@ At shallow scales the explorer behaves like a normal Mandelbrot viewer. At deepe
 
 1. Builds a high-precision **reference orbit** for one centre point (BigDecimal on the CPU)
 2. Renders the rest of the frame as **perturbation deltas** on the GPU
-3. Optionally uses **bivariate linear approximation (BLA)** to skip long stretches of the iteration when the view is deep enough (\(|h_x| \le 10^{-20}\); not merely a high iter budget)
+3. Optionally uses **bivariate linear approximation (BLA)** to skip long stretches of the iteration when the view is deep enough
 
 That is the same family of techniques used by modern deep-zoom fractal software, adapted for the browser and WebGPU.
 

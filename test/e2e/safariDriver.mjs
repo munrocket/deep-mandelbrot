@@ -162,25 +162,33 @@ export async function openSafariSession(driver, opts = {}) {
       return wd(driver.base, 'POST', `${root}/execute/sync`, { script, args: [] });
     },
 
+    async captureStatus() {
+      return this.evaluate(() => {
+        if (window.__gpuDeviceLost) {
+          return {
+            lost: true,
+            reason: (window.__gpuDeviceLost && window.__gpuDeviceLost.reason) || 'GPU device lost',
+            ready: false,
+            hud: '',
+          };
+        }
+        const hudEl = document.querySelector('footer.statusbar .hud');
+        const hud = hudEl ? hudEl.textContent.trim() : '';
+        const hudReady = /^(?:BLA|PT):\s*\d+(?:\.\d+)?(?:ms|s)(?:\s+scout\s*\+\s*\d+(?:\.\d+)?(?:ms|s))?\s+cpu\s*\+\s*\d+(?:\.\d+)?(?:ms|s)\s+gpu$/.test(hud);
+        const cap = window.__gbufferCapture;
+        return {
+          lost: false,
+          ready: !!(hudReady && cap && cap.rgba && cap.width > 0 && cap.height > 0),
+          hud,
+        };
+      });
+    },
+
     /** Poll until footer timing + window.__gbufferCapture are ready. */
     async waitForCapture(timeoutMs) {
       const t0 = Date.now();
       while (Date.now() - t0 < timeoutMs) {
-        const state = await this.evaluate(() => {
-          if (window.__gpuDeviceLost) {
-            return {
-              lost: true,
-              reason: (window.__gpuDeviceLost && window.__gpuDeviceLost.reason) || 'GPU device lost',
-            };
-          }
-          const hud = document.querySelector('footer.statusbar .hud');
-          const hudReady = hud && /^(?:BLA|PT):\s*\d+(?:\.\d+)?(?:ms|s)(?:\s+scout\s*\+\s*\d+(?:\.\d+)?(?:ms|s))?\s+cpu\s*\+\s*\d+(?:\.\d+)?(?:ms|s)\s+gpu$/.test(hud.textContent.trim());
-          const cap = window.__gbufferCapture;
-          return {
-            lost: false,
-            ready: !!(hudReady && cap && cap.rgba && cap.width > 0 && cap.height > 0),
-          };
-        });
+        const state = await this.captureStatus();
         if (state && state.lost) {
           throw new Error(`GPU device lost: ${state.reason || 'GPU device lost'}`);
         }

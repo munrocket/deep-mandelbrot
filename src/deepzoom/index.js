@@ -18,9 +18,10 @@ export {
   AUTOPILOT_LOG_STEP,
 } from './autopilot.js';
 
-import { bd, sub, div, rounding, digitsForScale, toNumber, trimToDigits } from './bd.js';
+import { bd, sub, div, rounding, digitsForScale, toNumber, trimToDigits, bdFrexp, cmp } from './bd.js';
 import { computeReference, extendReference, packOrbitArray, itersForScale } from './reference.js';
 import { buildBLA, packBLABuffer } from './bla.js';
+import { EXTENDED_SCALE_THRESHOLD, F32EI_DEPTH_THRESHOLD } from './shaders.wgsl.js';
 
 /** Cache key for reusable reference orbit + BLA (view offsets recomputed separately). */
 export function preparedCacheKey(origin, digits) {
@@ -50,10 +51,92 @@ export function blaMinLevelForScale(_hx) {
  */
 export const AUTO_BLA_SCALE = 1e-20;
 
+/**
+ * Auto tiny-Z once the larger half-extent hits the f32ei depth gate (1e-151).
+ * Matches f32ei activation so f32eh never needs tiny-Z variants; l8 (1e-180)
+ * and l9 (1e-220) pack |Z| < 2^-124 automatically, while shallower views stay
+ * on lean plain shaders unless the URL has tinyz.
+ */
+export const TINYZ_AUTO_SCALE = F32EI_DEPTH_THRESHOLD;
+
+function halfExtent(v) {
+  const n = Math.abs(typeof v === 'number' ? v : toNumber(bd(v)));
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** Larger of |hx| and |hy| (the scale the extended / tiny-Z gates use). */
+export function viewHalfExtent(hx, hy = hx) {
+  return Math.max(halfExtent(hx), halfExtent(hy), 1e-300);
+}
+
+/** True when zoom alone should turn tiny-Z on and write it into the URL. */
+export function shouldAutoTinyZ(hx, hy = hx) {
+  return viewHalfExtent(hx, hy) <= TINYZ_AUTO_SCALE;
+}
+
+/**
+ * Pack the tiny-Z orbit encoding. Only in extended scale (the plain f32
+ * shader would misread the packed words). `forced` is the URL flag.
+ */
+export function wantTinyZPack(hx, hy = hx, forced = false) {
+  const s = viewHalfExtent(hx, hy);
+  if (!(s > 0) || s >= EXTENDED_SCALE_THRESHOLD) return false;
+  return !!forced || s <= TINYZ_AUTO_SCALE;
+}
+
 /** @param hx view half-width (number or BigDecimal) */
 export function shouldAutoBla(hx) {
   const s = Math.abs(typeof hx === 'number' ? hx : toNumber(bd(hx)));
   return Number.isFinite(s) && s > 0 && s <= AUTO_BLA_SCALE;
+}
+
+/** True when a nonzero half-extent flushed to 0 in f64 (~1e-324). */
+function scaleBelowF64(xBd, n) {
+  return xBd.bigint !== 0n && !(n !== 0 && Number.isFinite(n));
+}
+
+function absBd(x) {
+  if (x.bigint >= 0n) return x;
+  return { bigint: -x.bigint, divex: x.divex, sig: x.sig };
+}
+
+/**
+ * σ = max(|hx|,|hy|) as frexp, size/center already divided by σ (O(1) f64).
+ * Numeric hx/hy stay 0 so viewHalfExtent's 1e-300 floor still selects f32ei + tiny-Z.
+ */
+function viewFromAimSubF64(aim, origin, digits, hxBd, hyBd) {
+  const r = rounding(digits);
+  const axh = absBd(hxBd);
+  const ayh = absBd(hyBd);
+  const sigmaBd = cmp(axh, ayh) >= 0 ? axh : ayh;
+  const size = [
+    toNumber(div(hxBd, sigmaBd, r)),
+    toNumber(div(hyBd, sigmaBd, r)),
+  ];
+  let center = [0, 0];
+  const ax = bd(aim.x);
+  const ay = bd(aim.y);
+  const sameRef = origin && (
+    (origin.x === ax && origin.y === ay)
+    || (ax.toString() === origin.x.toString() && ay.toString() === origin.y.toString())
+  );
+  if (origin && !sameRef) {
+    const dx = sub(ax, origin.x, r);
+    const dy = sub(ay, origin.y, r);
+    center = [
+      toNumber(div(dx, sigmaBd, r)),
+      toNumber(div(dy, sigmaBd, r)),
+    ];
+  }
+  return {
+    offsetX: 0,
+    offsetY: 0,
+    hx: 0,
+    hy: 0,
+    sigma: bdFrexp(sigmaBd),
+    size,
+    center,
+  };
 }
 
 function viewFromAim(aim, origin, digits) {
@@ -61,6 +144,9 @@ function viewFromAim(aim, origin, digits) {
   const hyBd = bd(aim.hy);
   const hx = toNumber(hxBd);
   const hy = toNumber(hyBd);
+  if (scaleBelowF64(hxBd, hx) || scaleBelowF64(hyBd, hy)) {
+    return viewFromAimSubF64(aim, origin, digits, hxBd, hyBd);
+  }
   // Exact view-center origin (export / default): skip BD offset math.
   if (origin && aim && origin.x === bd(aim.x) && origin.y === bd(aim.y)) {
     return { offsetX: 0, offsetY: 0, hx, hy };
@@ -126,7 +212,12 @@ export function prepareView(aim, maxIters, opts = {}) {
     : null;
   // Reuse orbit+BLA only when |c| bound has not grown past the baked cAbs
   // and the cached orbit is already long enough (no extend needed).
-  if (viewEarly && cAbsEarly != null && !needExtend) {
+  const wantTinyZEarly = viewEarly
+    ? wantTinyZPack(viewEarly.hx, viewEarly.hy, opts.tinyz === true)
+    : false;
+  const tinyZModeOk = !(cachedRef && cachedRef.tinyZ && cachedRef.tinyZ.size > 0
+    && wantTinyZEarly !== !!(cache.entry.orbit && cache.entry.orbit.hasTinyZ));
+  if (viewEarly && cAbsEarly != null && !needExtend && tinyZModeOk) {
     const baked = cache.entry.blaCAbs ?? 0;
     const cAbsOk = !(cAbsEarly > baked * 1.25);
     const wantBla = opts.useBla === true && maxIters >= 4096;
@@ -202,8 +293,12 @@ export function prepareView(aim, maxIters, opts = {}) {
   const blaBuffer = bla ? packBLABuffer(bla) : null;
   const t2 = performance.now();
 
-  if (!cacheHitRef) {
-    orbit = packOrbitArray(ref);
+  const wantTinyZ = wantTinyZPack(view.hx, view.hy, opts.tinyz === true);
+  const needRepack = cacheHitRef
+    && !!(ref.tinyZ && ref.tinyZ.size > 0)
+    && (wantTinyZ !== !!(orbit && orbit.hasTinyZ));
+  if (!cacheHitRef || needRepack) {
+    orbit = packOrbitArray(ref, { tinyz: wantTinyZ });
   }
 
   const entry = {

@@ -1,6 +1,6 @@
 # Glitch ladder fixtures
 
-Progressive Mandelbrot deep-zoom POIs (L1 easy → L9 ~1e-250).
+Progressive Mandelbrot deep-zoom POIs (L1 ~1e-15 → L11 ~1e-1000).
 
 ## Files
 
@@ -81,10 +81,10 @@ npm run test:cpu
 
 Loads each `<id>-BLA.png` golden and compares a fixed **10×10** pixel-center
 grid to a CPU BigDecimal `lognu` oracle. Default `--tol=16`, `--grid=10`.
-Absolute gray preferred; pairwise BD-lognu vs PNG-gray order (≥`--order-min=0.8`)
-can still pass on gray drift when masks agree. `expectedBlack` fixtures assert
-PNG zeros + BD interior. Options: `--only=`, `--dir=`, `--tol=`, `--grid=`,
-`--max-iters=`, `--order-min=`.
+Gray is compared within ±tol using the PNG's full-image lognu range. If gray
+misses but interior/exterior agrees, pairwise lognu order ≥ 0.8 still passes.
+`expectedBlack` fixtures assert PNG zeros + BD interior. Options: `--only=`,
+`--dir=`, `--tol=`, `--grid=`, `--max-iters=`.
 
 ## Install browsers
 

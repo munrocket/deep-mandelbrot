@@ -75,6 +75,31 @@ function listen(server, port) {
   });
 }
 
+/**
+ * localhost:1234//https://mandelbrot.js.org/#x… → /#x…
+ * The hash is not on the request; browsers keep it across this redirect.
+ */
+function cleanRequestPath(reqUrl) {
+  const raw = String(reqUrl || '/');
+  const q = raw.indexOf('?');
+  const pathPart = q >= 0 ? raw.slice(0, q) : raw;
+  const search = q >= 0 ? raw.slice(q) : '';
+  let decoded = pathPart;
+  try { decoded = decodeURIComponent(pathPart); } catch { /* keep pathPart */ }
+  const re = /\/+https?:\/\/(?:www\.)?mandelbrot\.js\.org\/?(.*)$/i;
+  const m = decoded.match(re);
+  let next = null;
+  if (m) {
+    let rest = (m[1] || '').replace(/^\/{2,}/, '/');
+    if (!rest || rest[0] !== '/') rest = `/${rest}`;
+    next = rest + search;
+  } else if (/^\/{2,}/.test(decoded)) {
+    next = `/${decoded.replace(/^\/+/, '')}${search}`;
+  }
+  if (!next || next === raw || !next.startsWith('/') || next.startsWith('//')) return null;
+  return next;
+}
+
 function safePublicPath(urlPath) {
   const decoded = decodeURIComponent(urlPath.split('?')[0]);
   const rel = decoded === '/' ? '/index.html' : decoded;
@@ -147,7 +172,17 @@ const server = https.createServer(
     cert: fs.readFileSync(CERT_PATH),
   },
   (req, res) => {
-    const urlPath = (req.url || '/').split('?')[0];
+    const reqUrl = req.url || '/';
+    const cleaned = cleanRequestPath(reqUrl);
+    if (cleaned) {
+      res.statusCode = 302;
+      res.setHeader('Location', cleaned);
+      res.setHeader('Cache-Control', 'no-store');
+      res.end();
+      return;
+    }
+
+    const urlPath = reqUrl.split('?')[0];
 
     if (urlPath === '/sw.js') {
       send(
