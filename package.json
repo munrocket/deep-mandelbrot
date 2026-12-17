@@ -7,7 +7,7 @@
     "dev": "npm run css && rollup -cw",
     "start": "node scripts/serve.js",
     "kill": "kill $(lsof -t -i:8443 -i:35729) 2>/dev/null; true",
-    "deploy": "npm run build && gh-pages -d public && git checkout -- public/sw.js public/index.html",
+    "deploy": "GPU_TIMERS=0 npm run build && gh-pages -d public && git checkout -- public/sw.js public/index.html",
     "deploy:commit": "node scripts/deploy-commit.js",
     "make-screenshots": "node test/e2e/make-screenshots.mjs",
     "test:e2e": "node --experimental-detect-module test/e2e/e2e.mjs",

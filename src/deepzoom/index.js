@@ -37,9 +37,9 @@ export function blaEpsForScale(_hx) {
   return Math.pow(2, -24);
 }
 
-/** BLA minLevel: pack from level 0 (1-step) table construction. */
+/** BLA minLevel: skip level 0 (1-step skips); verified 0% mask / 0 MAE via test:bla-eps. */
 export function blaMinLevelForScale(_hx) {
-  return 0;
+  return 1;
 }
 
 /**

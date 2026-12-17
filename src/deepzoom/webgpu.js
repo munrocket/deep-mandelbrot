@@ -28,6 +28,11 @@ import {
 import { DEFAULT_COLORING, resolveColoring } from './color.wgsl.js';
 import { bd, sub, toNumber, digitsForScale, rounding } from './bd.js';
 
+// Rollup replaces __ENABLE_GPU_TIMESTAMPS__ with true locally, false when GPU_TIMERS=0.
+// Requesting timestamp-query changes backend scheduling, so deploys leave it off.
+const ENABLE_GPU_TIMESTAMPS =
+  typeof __ENABLE_GPU_TIMESTAMPS__ !== 'undefined' && __ENABLE_GPU_TIMESTAMPS__;
+
 // rotor+center+size(24)+imax/orbit/radius/flags(16)+w/h/scale/exp(16)
 // +stride/canvas/origin/pad(24)=80; flags: reuse_prev|skip_interior|reuse_escaped
 const COMPUTE_UNIFORM_SIZE = 80;
@@ -78,7 +83,7 @@ function useF32ehExp(scale, canF16) {
   return canF16 && useExtendedScale(scale) && scale > F32EI_DEPTH_THRESHOLD;
 }
 
-export async function createRenderer(canvas) {
+export async function createRenderer(canvas, opts = {}) {
   if (!navigator.gpu) {
     throw new Error('WebGPU is not available in this browser');
   }
@@ -89,19 +94,23 @@ export async function createRenderer(canvas) {
     throw new Error('No WebGPU adapter');
   }
 
-  // Timestamp-query feature is available on the adapter but not requested by default:
-  // enabling it can change backend scheduling; turn on later via a dedicated profiler path.
   // Prefer f32eh mid-deep when shader-f16 exists; f32ei at/below 1e-151 (and
   // whenever f16 is unavailable). See F32EI_DEPTH_THRESHOLD.
+  // Timestamp queries are screenshot-only (opts.gpuTimestamps) and compiled out
+  // of deploy builds. Requesting the feature changes backend scheduling.
+  const wantTimestamps = ENABLE_GPU_TIMESTAMPS && !!opts.gpuTimestamps;
   const requiredFeatures = [];
   if (adapter.features.has('shader-f16')) {
     requiredFeatures.push('shader-f16');
+  }
+  if (wantTimestamps && adapter.features.has('timestamp-query')) {
+    requiredFeatures.push('timestamp-query');
   }
   const device = await adapter.requestDevice(
     requiredFeatures.length ? { requiredFeatures } : undefined,
   );
   const hasF16 = device.features.has('shader-f16');
-  const hasTimestamps = false;
+  const hasTimestamps = wantTimestamps && device.features.has('timestamp-query');
   let gpuTimestampsEnabled = false;
   let lost = false;
   let lostReason = '';
@@ -117,9 +126,10 @@ export async function createRenderer(canvas) {
     console.error('WebGPU error:', err && err.message ? err.message : err);
   });
 
-  // Optional GPU pass timing (ns). Two stamps per compute pass; up to 4 passes/submit.
-  // resolveQuerySet destination offset must be a multiple of 256.
-  const TS_MAX_PASSES = 4;
+  // Optional GPU pass timing (ns). Two stamps per compute pass.
+  // 32 covers a 160×120 export even when the last step is split into 8-row strips
+  // (ceil(120/8) = 15). resolveQuerySet destination offset must be a multiple of 256.
+  const TS_MAX_PASSES = 32;
   const TS_STAMPS_PER_PASS = 2;
   const TS_STAMP_BYTES = 8; // u64 ns
   const TS_PASS_PAYLOAD = TS_STAMPS_PER_PASS * TS_STAMP_BYTES; // 16
@@ -194,16 +204,28 @@ export async function createRenderer(canvas) {
   let computeModule;
   let computeModuleExt;
   let computeModuleExtF16;
+  let computeModulePt;
+  let computeModulePtExt;
+  let computeModulePtExtF16;
   let computeModuleScout;
   let computeModuleScoutExt;
   let computeModuleScoutExtF16;
+  let computeModuleScoutPt;
+  let computeModuleScoutPtExt;
+  let computeModuleScoutPtExtF16;
   let presentModule;
   let computePipeline;
   let computePipelineExt;
   let computePipelineExtF16;
+  let computePipelinePt;
+  let computePipelinePtExt;
+  let computePipelinePtExtF16;
   let computePipelineScout;
   let computePipelineScoutExt;
   let computePipelineScoutExtF16;
+  let computePipelineScoutPt;
+  let computePipelineScoutPtExt;
+  let computePipelineScoutPtExtF16;
   let presentPipeline;
 
   async function rebuildPipelines(nextBuilt) {
@@ -213,59 +235,81 @@ export async function createRenderer(canvas) {
     computeModuleExtF16 = nextBuilt.computeExtF16
       ? device.createShaderModule({ code: nextBuilt.computeExtF16 })
       : null;
+    computeModulePt = device.createShaderModule({ code: nextBuilt.computePt });
+    computeModulePtExt = device.createShaderModule({ code: nextBuilt.computePtExt });
+    computeModulePtExtF16 = nextBuilt.computePtExtF16
+      ? device.createShaderModule({ code: nextBuilt.computePtExtF16 })
+      : null;
     computeModuleScout = device.createShaderModule({ code: nextBuilt.computeScout });
     computeModuleScoutExt = device.createShaderModule({ code: nextBuilt.computeScoutExt });
     computeModuleScoutExtF16 = nextBuilt.computeScoutExtF16
       ? device.createShaderModule({ code: nextBuilt.computeScoutExtF16 })
       : null;
+    computeModuleScoutPt = device.createShaderModule({ code: nextBuilt.computeScoutPt });
+    computeModuleScoutPtExt = device.createShaderModule({ code: nextBuilt.computeScoutPtExt });
+    computeModuleScoutPtExtF16 = nextBuilt.computeScoutPtExtF16
+      ? device.createShaderModule({ code: nextBuilt.computeScoutPtExtF16 })
+      : null;
     presentModule = device.createShaderModule({ code: nextBuilt.present });
 
-    computePipeline = await device.createComputePipelineAsync({
-      layout: 'auto',
-      compute: { module: computeModule, entryPoint: 'cs_main' },
-    });
-    computePipelineExt = await device.createComputePipelineAsync({
-      layout: 'auto',
-      compute: { module: computeModuleExt, entryPoint: 'cs_main' },
-    });
-    computePipelineExtF16 = computeModuleExtF16
-      ? await device.createComputePipelineAsync({
+    const mkCompute = (mod) => (mod
+      ? device.createComputePipelineAsync({
         layout: 'auto',
-        compute: { module: computeModuleExtF16, entryPoint: 'cs_main' },
+        compute: { module: mod, entryPoint: 'cs_main' },
       })
-      : null;
-    computePipelineScout = await device.createComputePipelineAsync({
-      layout: 'auto',
-      compute: { module: computeModuleScout, entryPoint: 'cs_main' },
-    });
-    computePipelineScoutExt = await device.createComputePipelineAsync({
-      layout: 'auto',
-      compute: { module: computeModuleScoutExt, entryPoint: 'cs_main' },
-    });
-    computePipelineScoutExtF16 = computeModuleScoutExtF16
-      ? await device.createComputePipelineAsync({
-        layout: 'auto',
-        compute: { module: computeModuleScoutExtF16, entryPoint: 'cs_main' },
-      })
-      : null;
+      : Promise.resolve(null));
 
-    presentPipeline = await device.createRenderPipelineAsync({
-      layout: 'auto',
-      vertex: { module: presentModule, entryPoint: 'vs_quad' },
-      fragment: {
-        module: presentModule,
-        entryPoint: 'fs_present',
-        targets: [{ format }],
-      },
-      primitive: { topology: 'triangle-list' },
-    });
+    [
+      computePipeline,
+      computePipelineExt,
+      computePipelineExtF16,
+      computePipelinePt,
+      computePipelinePtExt,
+      computePipelinePtExtF16,
+      computePipelineScout,
+      computePipelineScoutExt,
+      computePipelineScoutExtF16,
+      computePipelineScoutPt,
+      computePipelineScoutPtExt,
+      computePipelineScoutPtExtF16,
+      presentPipeline,
+    ] = await Promise.all([
+      mkCompute(computeModule),
+      mkCompute(computeModuleExt),
+      mkCompute(computeModuleExtF16),
+      mkCompute(computeModulePt),
+      mkCompute(computeModulePtExt),
+      mkCompute(computeModulePtExtF16),
+      mkCompute(computeModuleScout),
+      mkCompute(computeModuleScoutExt),
+      mkCompute(computeModuleScoutExtF16),
+      mkCompute(computeModuleScoutPt),
+      mkCompute(computeModuleScoutPtExt),
+      mkCompute(computeModuleScoutPtExtF16),
+      device.createRenderPipelineAsync({
+        layout: 'auto',
+        vertex: { module: presentModule, entryPoint: 'vs_quad' },
+        fragment: {
+          module: presentModule,
+          entryPoint: 'fs_present',
+          targets: [{ format }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }),
+    ]);
 
     const pipelineErr = await device.popErrorScope();
     const modules = [
-      computeModule, computeModuleExt, computeModuleScout, computeModuleScoutExt, presentModule,
+      computeModule, computeModuleExt,
+      computeModulePt, computeModulePtExt,
+      computeModuleScout, computeModuleScoutExt,
+      computeModuleScoutPt, computeModuleScoutPtExt,
+      presentModule,
     ];
     if (computeModuleExtF16) modules.push(computeModuleExtF16);
+    if (computeModulePtExtF16) modules.push(computeModulePtExtF16);
     if (computeModuleScoutExtF16) modules.push(computeModuleScoutExtF16);
+    if (computeModuleScoutPtExtF16) modules.push(computeModuleScoutPtExtF16);
     const infos = await Promise.all(modules.map((m) => m.getCompilationInfo()));
     const shaderMsgs = infos
       .flatMap((info) => info.messages)
@@ -283,20 +327,9 @@ export async function createRenderer(canvas) {
     }
   }
 
-  function extPipelineForScale(scale, scout = false) {
-    if (scout) {
-      return useF32ehExp(scale, hasF16) && computePipelineScoutExtF16
-        ? computePipelineScoutExtF16
-        : computePipelineScoutExt;
-    }
-    return useF32ehExp(scale, hasF16) && computePipelineExtF16
-      ? computePipelineExtF16
-      : computePipelineExt;
-  }
-
-  function pipelineForPass(extended, scale, scout) {
-    if (!extended) return scout ? computePipelineScout : computePipeline;
-    return extPipelineForScale(scale, scout);
+  function pipelineForPass(extended, scale, scout, useBla) {
+    const extF16 = extended && useF32ehExp(scale, hasF16);
+    return computePipelineFor(extended, extF16, scout, useBla);
   }
 
   await rebuildPipelines(built);
@@ -733,13 +766,18 @@ export async function createRenderer(canvas) {
       uploadedOrbit = orbit;
     }
 
-    const bla = frame.blaBuffer instanceof Float32Array && frame.blaBuffer.byteLength > 0
-      ? frame.blaBuffer
-      : emptyBla;
-    ensureBlaBuffer(bla.byteLength);
-    if (uploadedBla !== bla) {
-      device.queue.writeBuffer(blaBuffer, 0, bla.buffer, bla.byteOffset, bla.byteLength);
-      uploadedBla = bla;
+    const hasBla = !!(
+      frame.blaBuffer instanceof Float32Array
+      && frame.blaBuffer.byteLength >= 16
+      && new Uint32Array(frame.blaBuffer.buffer, frame.blaBuffer.byteOffset, 2)[1] > 0
+    );
+    if (hasBla) {
+      const bla = frame.blaBuffer;
+      ensureBlaBuffer(bla.byteLength);
+      if (uploadedBla !== bla) {
+        device.queue.writeBuffer(blaBuffer, 0, bla.buffer, bla.byteOffset, bla.byteLength);
+        uploadedBla = bla;
+      }
     }
 
     const hx = frame.size[0];
@@ -753,6 +791,7 @@ export async function createRenderer(canvas) {
       orbitLen,
       scale,
       extended,
+      hasBla,
       /** Mid-deep f16 exp; false → f32ei (no f16 or σ ≤ 1e-151). */
       extF16: useF32ehExp(scale, hasF16),
       center: [frame.center[0] * inv, frame.center[1] * inv],
@@ -932,21 +971,30 @@ export async function createRenderer(canvas) {
     pendingScreenClear = false;
   }
 
-  function computePipelineFor(extended, extF16, scout) {
-    if (!extended) return scout ? computePipelineScout : computePipeline;
-    if (scout) {
-      return extF16 && computePipelineScoutExtF16
-        ? computePipelineScoutExtF16
-        : computePipelineScoutExt;
+  function computePipelineFor(extended, extF16, scout, useBla) {
+    if (useBla) {
+      if (!extended) return scout ? computePipelineScout : computePipeline;
+      if (scout) {
+        return extF16 && computePipelineScoutExtF16
+          ? computePipelineScoutExtF16
+          : computePipelineScoutExt;
+      }
+      return extF16 && computePipelineExtF16 ? computePipelineExtF16 : computePipelineExt;
     }
-    return extF16 && computePipelineExtF16 ? computePipelineExtF16 : computePipelineExt;
+    if (!extended) return scout ? computePipelineScoutPt : computePipelinePt;
+    if (scout) {
+      return extF16 && computePipelineScoutPtExtF16
+        ? computePipelineScoutPtExtF16
+        : computePipelineScoutPtExt;
+    }
+    return extF16 && computePipelinePtExtF16 ? computePipelinePtExtF16 : computePipelinePtExt;
   }
 
   /** @returns {[GPUBindGroup, GPUBindGroup, GPUBindGroup]} */
-  function getComputeBindGroups(extended, extF16, storeView, prevView, lastFrameView, uboSlot, scout = false) {
+  function getComputeBindGroups(extended, extF16, storeView, prevView, lastFrameView, uboSlot, scout = false, useBla = true) {
     const slot = uboSlot % COMPUTE_UNIFORM_SLOTS;
-    const pipeKey = `${scout ? 's' : 'p'}|${extended ? (extF16 ? 'h' : 'i') : '0'}`;
-    const pipeline = computePipelineFor(extended, extF16, scout);
+    const pipeKey = `${scout ? 's' : 'p'}|${useBla ? 'b' : 't'}|${extended ? (extF16 ? 'h' : 'i') : '0'}`;
+    const pipeline = computePipelineFor(extended, extF16, scout, useBla);
 
     const key0 = `${pipeKey}|${viewCacheId(storeView)}|${slot}`;
     let bg0 = computeBgCache0.get(key0);
@@ -982,12 +1030,15 @@ export async function createRenderer(canvas) {
     // Orbit/BLA buffer objects are stable until ensure* realloc; one entry per pipe.
     let bg2 = computeBgCache2.get(pipeKey);
     if (!bg2) {
+      const entries2 = [
+        { binding: 0, resource: { buffer: orbitBuffer } },
+      ];
+      if (useBla) {
+        entries2.push({ binding: 1, resource: { buffer: blaBuffer } });
+      }
       bg2 = device.createBindGroup({
         layout: pipeline.getBindGroupLayout(2),
-        entries: [
-          { binding: 0, resource: { buffer: orbitBuffer } },
-          { binding: 1, resource: { buffer: blaBuffer } },
-        ],
+        entries: entries2,
       });
       computeBgCache2.set(pipeKey, bg2);
     }
@@ -1139,7 +1190,7 @@ export async function createRenderer(canvas) {
 
     const useScoutPipe = trackWinner; // winner atomics live only in scout WGSL
     const [bg0, bg1, bg2] = getComputeBindGroups(
-      prep.extended, prep.extF16, storeView, prevView, lastFrameView, slot, useScoutPipe,
+      prep.extended, prep.extF16, storeView, prevView, lastFrameView, slot, useScoutPipe, prep.hasBla,
     );
 
     let passDesc;
@@ -1163,7 +1214,7 @@ export async function createRenderer(canvas) {
     const pass = passDesc
       ? encoder.beginComputePass(passDesc)
       : encoder.beginComputePass();
-    pass.setPipeline(pipelineForPass(prep.extended, prep.scale, useScoutPipe));
+    pass.setPipeline(pipelineForPass(prep.extended, prep.scale, useScoutPipe, prep.hasBla));
     pass.setBindGroup(0, bg0);
     pass.setBindGroup(1, bg1);
     pass.setBindGroup(2, bg2);
@@ -1213,13 +1264,16 @@ export async function createRenderer(canvas) {
   }
 
   /**
-   * Initial strip height. High imax / mobile → thinner so Metal/Android
-   * watchdogs can fence between tiles; adaptive loop may shrink further.
+   * Initial strip height sized by pixel×iter work so GPUs stay saturated.
+   * Mobile stays conservative so Metal/Android watchdogs fence frequently;
+   * desktop uses larger tiles and multiplicative growth.
    */
   function tileRowsForPass(width, height, imax, stride) {
-    const pixels = Math.max(1, width) * Math.max(1, height);
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    const pixels = w * h;
     // Small passes (scout / stride 16) fit in one CB.
-    if (pixels <= 96 * 96) return height;
+    if (pixels <= 96 * 96) return h;
     const iter = Math.max(1, imax | 0);
     const mobile = isCoarsePointer();
     let rows;
@@ -1228,19 +1282,22 @@ export async function createRenderer(canvas) {
       else if (iter >= 10000) rows = 8;
       else if (iter >= 4000) rows = 16;
       else rows = 24;
+      if (stride >= 4) rows *= 2;
+      if (stride >= 16) rows *= 2;
     } else {
-      if (iter >= 200000) rows = 8;
-      else if (iter >= 50000) rows = 16;
-      else if (iter >= 10000) rows = 32;
-      else if (iter >= 4000) rows = 48;
-      else rows = 64;
+      // Desktop: keep small passes (e.g. 160x120 or coarse) in 1-2 submits so
+      // GPU shader cores reach full occupancy instead of stalling on 8-row strips.
+      const totalWork = pixels * iter;
+      if (pixels <= 65536 && totalWork <= 1.6e10) return h;
+      const targetWork = stride >= 4 ? 6e9 : 3e9;
+      rows = Math.floor(targetWork / Math.max(1, w * iter));
+      // Guarantee >= ~128 workgroups (8192 px) per tile where height allows.
+      const minRowsForOcc = Math.ceil(8192 / w);
+      rows = Math.max(rows, Math.min(h, Math.max(WORKGROUP_Y * 4, minRowsForOcc)));
     }
-    // Coarser strides do less work per texel — allow taller strips.
-    if (stride >= 4) rows *= 2;
-    if (stride >= 16) rows *= 2;
     // Align to workgroup Y.
     rows = Math.max(WORKGROUP_Y, Math.ceil(rows / WORKGROUP_Y) * WORKGROUP_Y);
-    return Math.min(height, rows);
+    return Math.min(h, rows);
   }
 
   /** Tile width: full width unless strip is still huge at mobile full-DPR. */
@@ -1331,8 +1388,11 @@ export async function createRenderer(canvas) {
     const strideHint = scout ? 16 : (opts.stride | 0 || 1);
     let tileH = tileRowsForPass(width, height, imax, strideHint);
     let tileW = tileColsForPass(width, tileH, imax);
-    // Soft CB budget (~1 frame). Exceed → shrink; under half → grow.
-    const TILE_BUDGET_MS = isCoarsePointer() ? 64 : 120;
+    const mobile = isCoarsePointer();
+    // Soft CB budget. Exceed → shrink; under 40% → grow multiplicatively.
+    const TILE_BUDGET_MS = mobile ? 64 : 120;
+    // Desktop pipelines 2 tiles in flight (distinct UBO slots) to hide fence bubbles.
+    const pipelineTiles = !mobile && COMPUTE_UNIFORM_SLOTS >= 2;
 
     let result = {
       width,
@@ -1343,6 +1403,8 @@ export async function createRenderer(canvas) {
       scout,
     };
     let first = true;
+    let tileIdx = 0;
+    let prevFence = null;
     for (let y0 = 0; y0 < height; ) {
       const rows = Math.min(tileH, height - y0);
       for (let x0 = 0; x0 < width; ) {
@@ -1351,10 +1413,20 @@ export async function createRenderer(canvas) {
           return { ...result, cancelled: true };
         }
         assertDeviceAlive();
+        // Query slots are reused only after the in-flight tile has landed.
+        if (gpuTimestampsEnabled && hasTimestamps && tsPassCount >= TS_MAX_PASSES) {
+          if (prevFence) {
+            await prevFence.promise;
+            assertDeviceAlive();
+            prevFence = null;
+          }
+          await readGpuTimingMs();
+        }
         const cols = Math.min(tileW, width - x0);
+        const slot = pipelineTiles ? (tileIdx % COMPUTE_UNIFORM_SLOTS) : 0;
         const t0 = performance.now();
         const encoder = device.createCommandEncoder();
-        result = encodeComputePass(encoder, frame, opts, 0, {
+        result = encodeComputePass(encoder, frame, opts, slot, {
           originX: x0,
           originY: y0,
           dispatchW: cols,
@@ -1363,20 +1435,43 @@ export async function createRenderer(canvas) {
           clearScreen: first,
         });
         first = false;
+        tileIdx += 1;
         submitEncoder(encoder);
-        await device.queue.onSubmittedWorkDone();
-        assertDeviceAlive();
-        const dt = performance.now() - t0;
-        if (dt > TILE_BUDGET_MS) {
-          tileH = alignTileDim(Math.max(WORKGROUP_Y, Math.floor(tileH / 2)), WORKGROUP_Y);
-          tileW = tileColsForPass(width, tileH, imax);
-        } else if (dt < TILE_BUDGET_MS * 0.35 && tileH < height) {
-          tileH = alignTileDim(Math.min(height, tileH + WORKGROUP_Y), WORKGROUP_Y);
-          tileW = tileColsForPass(width, tileH, imax);
+        const donePromise = device.queue.onSubmittedWorkDone();
+
+        if (pipelineTiles) {
+          if (prevFence) {
+            await prevFence.promise;
+            assertDeviceAlive();
+            const dt = performance.now() - prevFence.t0;
+            if (dt > TILE_BUDGET_MS) {
+              tileH = alignTileDim(Math.max(WORKGROUP_Y, Math.floor(tileH / 2)), WORKGROUP_Y);
+              tileW = tileColsForPass(width, tileH, imax);
+            } else if (dt < TILE_BUDGET_MS * 0.4 && tileH < height) {
+              tileH = alignTileDim(Math.min(height, tileH * 2), WORKGROUP_Y);
+              tileW = tileColsForPass(width, tileH, imax);
+            }
+          }
+          prevFence = { promise: donePromise, t0 };
+        } else {
+          await donePromise;
+          assertDeviceAlive();
+          const dt = performance.now() - t0;
+          if (dt > TILE_BUDGET_MS) {
+            tileH = alignTileDim(Math.max(WORKGROUP_Y, Math.floor(tileH / 2)), WORKGROUP_Y);
+            tileW = tileColsForPass(width, tileH, imax);
+          } else if (dt < TILE_BUDGET_MS * 0.35 && tileH < height) {
+            tileH = alignTileDim(Math.min(height, tileH + WORKGROUP_Y), WORKGROUP_Y);
+            tileW = tileColsForPass(width, tileH, imax);
+          }
         }
         x0 += cols;
       }
       y0 += rows;
+    }
+    if (prevFence) {
+      await prevFence.promise;
+      assertDeviceAlive();
     }
     return { ...result, cancelled: false };
   }

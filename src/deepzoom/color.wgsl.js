@@ -74,7 +74,7 @@ export const COLORING = {
     onBla: '',
     onStep: '',
     writeResult: /* wgsl */ `
-  let interior = n >= f32(steps) - 0.5 && zz <= u.square_radius;
+  let interior = n >= steps && zz <= u.square_radius;
   let exit = select(1.0, 0.0, interior);
   textureStore(gbuffer, coord, gstore(vec4f(select(lognu, 0.0, interior), exit, 0.0, 0.0)));
 `,
@@ -111,7 +111,7 @@ export const COLORING = {
     }
 `,
     writeResult: /* wgsl */ `
-  let interior = n >= f32(steps) - 0.5 && zz <= u.square_radius;
+  let interior = n >= steps && zz <= u.square_radius;
   let exit = select(1.0, 0.0, interior);
   let zden = max(dot(z_esc, z_esc), 1e-30);
   var nd = vec2f(dot(der, z_esc), der.y * z_esc.x - der.x * z_esc.y) / zden;
@@ -197,12 +197,12 @@ fn colorize(g: vec4f, win: vec2f) -> vec4f {
     onBla: '',
     onStep: '',
     writeResult: /* wgsl */ `
-  let interior = n >= f32(steps) - 0.5 && zz <= u.square_radius;
+  let interior = n >= steps && zz <= u.square_radius;
   let exit = select(1.0, 0.0, interior);
   let zmod = sqrt(max(zz, 1e-30));
   let er = sqrt(max(u.square_radius, 1e-30));
   let final_z_abs = log(zmod) / log(er) - 1.0;
-  let cet = n - log2(max(final_z_abs + 1.0, 1e-30));
+  let cet = f32(n) - log2(max(final_z_abs + 1.0, 1e-30));
   let final_z_arg = fract(atan2(z_esc.y, z_esc.x) / 6.28318530718);
   let in_grid = final_z_abs > 0.05 && final_z_abs < 0.95
     && final_z_arg > 0.05 && final_z_arg < 0.95;
@@ -241,7 +241,7 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
     }
 `,
     writeResult: /* wgsl */ `
-  let interior = n >= f32(steps) - 0.5 && zz <= u.square_radius;
+  let interior = n >= steps && zz <= u.square_radius;
   let exit = select(1.0, 0.0, interior);
   let stripe = select(0.0, stripe_sum / max(stripe_count, 1.0), stripe_count > 0.5);
   textureStore(gbuffer, coord, gstore(vec4f(select(stripe, 0.0, interior), exit, 0.0, 0.0)));
@@ -274,7 +274,7 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
     }
 `,
     writeResult: /* wgsl */ `
-  let interior = n >= f32(steps) - 0.5 && zz <= u.square_radius;
+  let interior = n >= steps && zz <= u.square_radius;
   let exit = select(1.0, 0.0, interior);
   let zmod = sqrt(max(zz, 1e-30));
   let dzm = max(length(dz), 1e-30);

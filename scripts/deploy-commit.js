@@ -169,7 +169,10 @@ function main() {
 		}
 
 		console.log('Building…');
-		run('npm', ['run', 'build'], { cwd: worktree });
+		run('npm', ['run', 'build'], {
+			cwd: worktree,
+			env: { ...process.env, GPU_TIMERS: '0' },
+		});
 
 		const publicDir = path.join(worktree, 'public');
 		if (!fs.existsSync(path.join(publicDir, 'index.html'))) {

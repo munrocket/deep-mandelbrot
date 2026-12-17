@@ -23,6 +23,15 @@
 let _slab = null;
 let _slabM = 0;
 
+/** Scratch f64 view for exact zero-alloc frexp(r) -> normalized (r2_m, r2_e). */
+const _f64Buf = new ArrayBuffer(8);
+const _f64View = new Float64Array(_f64Buf);
+const _u32View = new Uint32Array(_f64Buf);
+const _hiIdx = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1 ? 1 : 0;
+
+/** Guard f32 A/B range so A*w + B*ratio*c stays well below f32 overflow (|w| <= 2^20). */
+const BLA_MAX_AB = 1e18;
+
 export function buildBLA(ref, opts = {}) {
   const eps = opts.eps ?? Math.pow(2, -24);
   const cAbs = opts.cAbs ?? 0;
@@ -30,7 +39,8 @@ export function buildBLA(ref, opts = {}) {
   if (M < 1) {
     return {
       M: 0, L: 0, minLevel: 0, offsets: new Uint32Array(0),
-      entries: new Float32Array(0), entryCount: 0, entriesU32: new Uint32Array(0),
+      entries: new Float32Array(0), entryCount: 0,
+      entriesU32: new Uint32Array(0), entriesI32: new Int32Array(0),
     };
   }
 
@@ -50,6 +60,7 @@ export function buildBLA(ref, opts = {}) {
   }
   const entries = new Float32Array(entryCount * 8);
   const entriesU32 = new Uint32Array(entries.buffer);
+  const entriesI32 = new Int32Array(entries.buffer);
 
   // 14×f64 channels: p/c × (Ax,Ay,Bx,By,R,Aabs,Babs) + 2×u32 L-skip
   const channels = 14;
@@ -87,13 +98,39 @@ export function buildBLA(ref, opts = {}) {
   const base0 = pack0 ? offsets[0] : 0;
   const useCAbs = cAbs > 0;
 
+  // Entry layout (8 words): [Ax, Ay, Bx, By, r2_f32, l_u32, r2_m_f32, r2_e_i32]
   function packEntry(o, ax, ay, bx, by, r, l) {
+    if (!(r > 0) || !Number.isFinite(r)) return;
     entries[o] = ax;
     entries[o + 1] = ay;
     entries[o + 2] = bx;
     entries[o + 3] = by;
     entries[o + 4] = r * r;
     entriesU32[o + 5] = l;
+    // Exact normalized (r2_m, r2_e) with r2_m in [0.5, 1) — survives f32 & f64 r^2 underflow.
+    _f64View[0] = r;
+    let hi = _u32View[_hiIdx];
+    let exp = ((hi >>> 20) & 0x7ff) - 1022;
+    if (exp === -1022) {
+      _f64View[0] = r * 18014398509481984; // 2^54 for subnormal f64
+      hi = _u32View[_hiIdx];
+      exp = (((hi >>> 20) & 0x7ff) - 1022) - 54;
+    }
+    _u32View[_hiIdx] = (hi & 0x800fffff) | 0x3fe00000;
+    const rm = _f64View[0];
+    let m2 = rm * rm;
+    let e2 = exp * 2;
+    if (m2 < 0.5) {
+      m2 *= 2;
+      e2 -= 1;
+    }
+    let m2f = Math.fround(m2);
+    if (m2f >= 1.0) {
+      m2f *= 0.5;
+      e2 += 1;
+    }
+    entries[o + 6] = m2f;
+    entriesI32[o + 7] = e2;
   }
 
   for (let i = 0; i < M; i++) {
@@ -123,6 +160,7 @@ export function buildBLA(ref, opts = {}) {
     cL.fill(0, 0, dstW);
 
     const shift = level - 1;
+    const span = 1 << shift;
     const doPack = level >= minLevel;
     const baseIdx = doPack ? offsets[level] : 0;
 
@@ -132,7 +170,8 @@ export function buildBLA(ref, opts = {}) {
       if (!lx) continue;
 
       const my = mx + 1;
-      if (my < w && pL[my] !== 0 && (my << shift) + 1 < M) {
+      // Only compose y ∘ x when x spans the full left half (reaches y's start index).
+      if (lx === span && my < w && pL[my] !== 0 && (my << shift) + 1 < M) {
         const xAx = pAx[mx], xAy = pAy[mx], xBx = pBx[mx], xBy = pBy[mx], Rx = pR[mx];
         const yAx = pAx[my], yAy = pAy[my], yBx = pBx[my], yBy = pBy[my], Ry = pR[my];
         const xA = pAabs[mx];
@@ -141,9 +180,8 @@ export function buildBLA(ref, opts = {}) {
         const Ay = yAx * xAy + yAy * xAx;
         const Bx = yAx * xBx - yAy * xBy + yBx;
         const By = yAx * xBy + yAy * xBx + yBy;
-        if (!(Ax === Ax && Ay === Ay && Bx === Bx && By === By)) continue;
-        if (Ax === Infinity || Ax === -Infinity || Ay === Infinity || Ay === -Infinity
-          || Bx === Infinity || Bx === -Infinity || By === Infinity || By === -Infinity) {
+        if (!(Math.abs(Ax) <= BLA_MAX_AB && Math.abs(Ay) <= BLA_MAX_AB
+          && Math.abs(Bx) <= BLA_MAX_AB && Math.abs(By) <= BLA_MAX_AB)) {
           continue;
         }
 
@@ -197,7 +235,7 @@ export function buildBLA(ref, opts = {}) {
   }
 
   return {
-    M, L, minLevel, offsets, entries, entryCount, entriesU32,
+    M, L, minLevel, offsets, entries, entryCount, entriesU32, entriesI32,
   };
 }
 
@@ -225,7 +263,8 @@ export function packBLABuffer(bla) {
   for (let i = 0; i <= L; i++) {
     u32[4 + i] = offsets[i];
   }
-  f32.set(entries, headerU32);
+  const srcU32 = bla.entriesU32 || new Uint32Array(entries.buffer, entries.byteOffset, entries.length);
+  u32.set(srcU32, headerU32);
   return f32;
 }
 
@@ -247,19 +286,26 @@ export function lookupBLA(bla, m, z2) {
   const entries = bla.entries;
   if (!entries || !bla.offsets) return null;
   const u32 = bla.entriesU32 || new Uint32Array(entries.buffer, entries.byteOffset, entries.length);
+  const i32 = bla.entriesI32 || new Int32Array(entries.buffer, entries.byteOffset, entries.length);
   const offsets = bla.offsets;
   let level = Math.min(bla.L, ctz32(m));
   for (; level >= minLevel; level--) {
     const idx = m >> level;
     const o = (offsets[level] + idx) * 8;
-    if (o + 5 >= entries.length) continue;
+    if (o + 7 >= entries.length) continue;
     const l = u32[o + 5];
-    if (l > 0 && z2 < entries[o + 4]) {
-      return {
-        Ax: entries[o], Ay: entries[o + 1],
-        Bx: entries[o + 2], By: entries[o + 3],
-        r2: entries[o + 4], l,
-      };
+    if (l > 0) {
+      let r2 = entries[o + 4];
+      if (!(r2 > 0) && entries[o + 6] > 0) {
+        r2 = entries[o + 6] * Math.pow(2, i32[o + 7]);
+      }
+      if (z2 < r2) {
+        return {
+          Ax: entries[o], Ay: entries[o + 1],
+          Bx: entries[o + 2], By: entries[o + 3],
+          r2, l,
+        };
+      }
     }
   }
   return null;

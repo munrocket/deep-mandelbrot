@@ -209,6 +209,10 @@ export async function openSafariSession(driver, opts = {}) {
           mode: c.mode,
           cpuMs: c.cpuMs,
           gpuMs: c.gpuMs,
+          gpuTimerMs: c.gpuTimer,
+          refMs: c.refMs | 0,
+          blaMs: c.blaMs | 0,
+          cacheHit: !!c.cacheHit,
         };
       });
     },

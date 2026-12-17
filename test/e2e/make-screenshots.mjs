@@ -221,6 +221,7 @@ function chromeSession(page, state = {}) {
           mode: c.mode,
           cpuMs: c.cpuMs,
           gpuMs: c.gpuMs,
+          gpuTimerMs: c.gpuTimer,
           refMs: c.refMs | 0,
           blaMs: c.blaMs | 0,
           cacheHit: !!c.cacheHit,
@@ -262,7 +263,11 @@ async function captureOne(session, fixture, mode) {
   const gpuMs = raw.gpuMs | 0;
   const refMs = raw.refMs | 0;
   const blaMs = raw.blaMs | 0;
+  const gpuTimerMs = Number.isFinite(Number(raw.gpuTimerMs))
+    ? Math.round(Number(raw.gpuTimerMs) * 1000) / 1000
+    : null;
   const timing = `${cpuMs}ms + ${gpuMs}ms`;
+  const timerStr = gpuTimerMs == null ? 'gpuTimer n/a' : `gpuTimer ${gpuTimerMs}ms`;
   const breakdown = `ref ${refMs}ms bla ${blaMs}ms`;
   const wall = ((Date.now() - t0) / 1000).toFixed(1);
   const spanStr = exterior > 0 ? lognuSpan.toExponential(3) : 'n/a';
@@ -270,7 +275,7 @@ async function captureOne(session, fixture, mode) {
     `${raw.width}×${raw.height}  unique=${stats.unique} exterior=${exterior} ` +
     `lognu=[${Number(lognuMin).toExponential(3)},${Number(lognuMax).toExponential(3)}] ` +
     `span=${spanStr}  zeroFrac=${Number(stats.zeroFrac).toFixed(3)}  ` +
-    `${timing}  (${breakdown})  (${wall}s wall)`;
+    `${timing}  ${timerStr}  (${breakdown})  (${wall}s wall)`;
 
   // Never overwrite goldens with an unexpected black dump (device-loss / soft-fail).
   if (black && !expectedBlack) {
@@ -294,6 +299,7 @@ async function captureOne(session, fixture, mode) {
       expectedBlack,
       cpuMs,
       gpuMs,
+      gpuTimerMs,
       error: 'unexpected black screen (not written)',
     };
   }
@@ -320,6 +326,7 @@ async function captureOne(session, fixture, mode) {
       expectedBlack,
       cpuMs,
       gpuMs,
+      gpuTimerMs,
       refMs,
       blaMs,
       error: flatSpan
@@ -354,6 +361,7 @@ async function captureOne(session, fixture, mode) {
     expectedBlack,
     cpuMs,
     gpuMs,
+    gpuTimerMs,
     refMs,
     blaMs,
   };
@@ -378,6 +386,11 @@ function writeTimings(results) {
     const entry = {
       cpu: r.cpuMs | 0,
       gpu: r.gpuMs | 0,
+      // Wall-clock of every progressive pass is `gpu`. `gpuTimer` is the
+      // timestamp-query duration of the last (stride-1) pass; null when off.
+      gpuTimer: Number.isFinite(r.gpuTimerMs)
+        ? Math.round(r.gpuTimerMs * 1000) / 1000
+        : null,
       ref: r.refMs | 0,
       bla: r.blaMs | 0,
       lognuMin: r.lognuMin,

@@ -36,6 +36,22 @@ function resolveNaviaryBigdecimal() {
 	};
 }
 
+/** `__ENABLE_GPU_TIMESTAMPS__` → false when GPU_TIMERS=0 (npm run deploy). */
+function defineGpuTimestamps() {
+	const enabled = process.env.GPU_TIMERS !== '0';
+	return {
+		name: 'define-gpu-timestamps',
+		transform(code) {
+			if (!code.includes('__ENABLE_GPU_TIMESTAMPS__')) return null;
+			console.log(`gpu timestamps: ${enabled ? 'on' : 'off'}`);
+			return {
+				code: code.replace(/\b__ENABLE_GPU_TIMESTAMPS__\b/g, enabled ? 'true' : 'false'),
+				map: { mappings: '' }
+			};
+		}
+	};
+}
+
 /** Stamp public/sw.js CACHE so each deploy installs a new SW and drops old caches. */
 function stampServiceWorker() {
 	return {
@@ -72,6 +88,7 @@ export default {
 		file: 'public/build/bundle.js'
 	},
 	plugins: [
+		defineGpuTimestamps(),
 		resolveNaviaryBigdecimal(),
 
 		// Allow `import data from './file.json'`.

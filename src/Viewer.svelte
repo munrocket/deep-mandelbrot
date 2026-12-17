@@ -129,8 +129,8 @@
     let prevIters = loadedIters != null ? loadedIters : MIN_ITERS;
     /** Last unscaled autoIterations result (before itersMult). */
     let prevAuto = loadedIters != null ? loadedIters : MIN_ITERS;
-    /** User magnification of the auto heuristic: imax ≈ round(auto · itersMult). Default 0.5. */
-    const ITERS_MULT_DEFAULT = 0.7;
+    /** User magnification of the auto heuristic: imax ≈ round(auto · itersMult). Default 1. */
+    const ITERS_MULT_DEFAULT = 1;
     let itersMult = ITERS_MULT_DEFAULT;
     /** Hash `iters=` restore: use exact count once; set itersMult = exact/auto. */
     let pendingHashIters = exportLognu ? null : loadedIters;
@@ -804,7 +804,7 @@
         screenAim = null;
         preferProgressive = true;
 
-        renderer = await createRenderer(gpuCanvas);
+        renderer = await createRenderer(gpuCanvas, { gpuTimestamps: exportLognu });
         if (dead) {
           renderer.destroy();
           renderer = null;
@@ -952,12 +952,14 @@
     }
 
     /**
-     * Progressive 16→4→1. Returns summed GPU ms for all passes.
+     * Progressive 16→4→1. Returns summed wall-clock ms for all passes.
      * Three submits/fences — cancel can land after 16 or after 4 before full-res.
      * Each finer step reuses 1/16 exact ancestors (4× scale) from the coarser pass.
      * Interior skip uses eroded coarse mask; off for export goldens.
      * reuseEscaped: copy exterior from prev_screen when only imax grew.
+     * Export captures store the stride-1 timestamp-query duration on lastStepGpuTimerMs.
      */
+    let lastStepGpuTimerMs = null;
     async function gpuProgressive(prepared, imax, viewAim, gen, reuseEscaped = false) {
       const frame = {
         rotor: [Math.sin(viewAim.phi || 0), Math.cos(viewAim.phi || 0)],
@@ -977,6 +979,7 @@
       screenReady = false;
       screenAim = null; // overlay falls back to transitionTo until new 1×1 lands
       let totalPassMs = 0;
+      lastStepGpuTimerMs = null;
       if (renderer.resetGpuTiming) renderer.resetGpuTiming();
       // Fixture capture must match full PT (no solid-guess fill).
       const skipInterior = !exportLognu;
@@ -986,6 +989,11 @@
       // mobile watchdogs no longer see one multi-second deep-zoom CB.
       async function runStride(stride, opts) {
         if (!stillCurrent()) return -1;
+        const timeLast = stride === 1 && !!(renderer && renderer.hasTimestamps);
+        if (timeLast) {
+          if (renderer.resetGpuTiming) renderer.resetGpuTiming();
+          if (renderer.setGpuTimestamps) renderer.setGpuTimestamps(true);
+        }
         const tPass0 = performance.now();
         let result;
         computeTileInFlight = true;
@@ -1002,14 +1010,32 @@
         }
         if (!stillCurrent() || (result && result.cancelled)) {
           if (renderer && !renderer.lost) renderer.finishPass(0);
+          if (timeLast && renderer && renderer.setGpuTimestamps) renderer.setGpuTimestamps(false);
           return -1;
         }
         renderer.finishPass(stride);
-        if (renderer.readGpuTimingMs) await renderer.readGpuTimingMs();
-        totalPassMs += performance.now() - tPass0;
+        const passMs = performance.now() - tPass0;
+        totalPassMs += passMs;
+        if (timeLast && renderer.readGpuTimingMs) {
+          try {
+            const tail = await renderer.readGpuTimingMs();
+            const total = renderer.getGpuTimingTotalMs
+              ? renderer.getGpuTimingTotalMs()
+              : tail;
+            lastStepGpuTimerMs = tail >= 0 || total > 0
+              ? Math.round(total * 1000) / 1000
+              : null;
+          } finally {
+            if (renderer.setGpuTimestamps) renderer.setGpuTimestamps(false);
+          }
+        }
         if (stride === 1) screenReady = true;
         presentOnce();
-        await yieldFrame();
+        // Only yield an animation frame after slower coarse passes so fast
+        // frames don't stall 16ms per stride between 16 → 4 → 1.
+        if (stride > 1 && passMs >= 8) {
+          await yieldFrame();
+        }
         return 0;
       }
 
@@ -1158,9 +1184,11 @@
       let cpuMs = 0;
       let gpuMs = 0;
       try {
-        // Let transition/time-color paint a couple frames before heavy CPU prepare.
-        presentOnce();
-        await yieldFrame();
+        // Let active transition paint before heavy CPU prepare; skip rAF stall when idle.
+        if (transitionActive) {
+          presentOnce();
+          await yieldFrame();
+        }
         // Warm cache from scout seed orbit so prepareView can extendReference
         // instead of computeReference when origin/digits match.
         if (originInfo.seedPrepared) {
@@ -1175,8 +1203,10 @@
         cpuMs = sameView ? 0 : (performance.now() - tCpu0);
         // Scout/CPU done — show cpu only until the last progressive lands.
         showTiming = formatTiming(cpuMs, null);
-        presentOnce();
-        await yieldFrame();
+        if (cpuMs >= 8 || transitionActive) {
+          presentOnce();
+          await yieldFrame();
+        }
 
         gpuMs = await gpuProgressive(preparedSnap, imax, snap, gen, refineEscaped);
         // Cancelled by a newer gesture/draw — do not reschedule (that raced pan and
@@ -1238,6 +1268,7 @@
               mode: showMode,
               cpuMs: cpuMs | 0,
               gpuMs: gpuMs | 0,
+              gpuTimer: lastStepGpuTimerMs,
               refMs: preparedSnap.refMs | 0,
               blaMs: preparedSnap.blaMs | 0,
               cacheHit: !!preparedSnap.cacheHit,
@@ -2455,7 +2486,7 @@
 
     (async () => {
       try {
-        renderer = await createRenderer(gpuCanvas);
+        renderer = await createRenderer(gpuCanvas, { gpuTimestamps: exportLognu });
         if (dead) {
           renderer.destroy();
           return;

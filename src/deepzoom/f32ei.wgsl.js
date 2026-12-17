@@ -66,15 +66,32 @@ fn sub(a: f32e, b: f32e) -> f32e {
 }
 
 fn mul(a: f32e, b: f32e) -> f32e {
-  return fnorm(f32e(a.m * b.m, a.e + b.e));
+  let m = a.m * b.m;
+  if (m == 0.0) {
+    return f32e(0.0, 0);
+  }
+  let small = abs(m) < 0.5;
+  return f32e(select(m, m * 2.0, small), a.e + b.e - select(0, 1, small));
 }
 
 fn div(a: f32e, b: f32e) -> f32e {
-  return fnorm(f32e(a.m / b.m, a.e - b.e));
+  if (a.m == 0.0 || b.m == 0.0) {
+    return f32e(0.0, 0);
+  }
+  let m = a.m / b.m;
+  let big = abs(m) >= 1.0;
+  return f32e(select(m, m * 0.5, big), a.e - b.e + select(0, 1, big));
 }
 
 fn mul_f(a: f32e, b: f32) -> f32e {
   return fnorm(f32e(a.m * b, a.e));
+}
+
+fn scale_pow2(a: f32e, k: i32) -> f32e {
+  if (a.m == 0.0) {
+    return a;
+  }
+  return f32e(a.m, a.e + k);
 }
 
 fn from_f32(x: f32) -> f32e {
@@ -96,7 +113,7 @@ fn mag2_e(x: f32e, y: f32e) -> f32e {
 
 /** sqrt(m·2^e) with e made even so the mantissa sqrt stays finite. */
 fn sqrt_e(a: f32e) -> f32e {
-  if (a.m == 0.0) {
+  if (a.m <= 0.0) {
     return f32e(0.0, 0);
   }
   var e = a.e;
@@ -104,12 +121,24 @@ fn sqrt_e(a: f32e) -> f32e {
   let odd = (e & 1) != 0;
   m = select(m, m * 0.5, odd);
   e = select(e, e + 1, odd);
-  return fnorm(f32e(sqrt(m), e / 2));
+  let sm = sqrt(m);
+  let ov = sm >= 1.0;
+  return f32e(select(sm, sm * 0.5, ov), (e / 2) + select(0, 1, ov));
 }
 
 /** True when to_f32 would flush (e < -126). */
 fn soft_underflow(s: f32e) -> bool {
   return s.m != 0.0 && s.e < -126;
+}
+
+/** True when s * |w| (|w| ≤ 2^20) could risk f32 zz overflow. */
+fn s_hi_exp(s: f32e) -> bool {
+  return s.m != 0.0 && s.e > 35;
+}
+
+/** True when s^2 could underflow f32 normal floor (e < -50). */
+fn s_sq_tiny(s: f32e) -> bool {
+  return s.m == 0.0 || s.e < -50;
 }
 
 fn s_is_zero(a: f32e) -> bool {
@@ -122,6 +151,17 @@ fn soft_lt_s(a: f32e, b: f32e) -> bool {
   let bz = b.m == 0.0;
   let cmp = select(a.m < b.m, a.e < b.e, a.e != b.e);
   return select(select(false, cmp, !bz), !bz, az);
+}
+
+/** Compare normalized non-negative W2 against pre-split (r2_m, r2_e). */
+fn bla_lt_r2(w2_s: f32e, _r2: f32, r2_m: f32, r2_e: i32) -> bool {
+  if (!(r2_m > 0.0)) {
+    return false;
+  }
+  if (w2_s.m == 0.0) {
+    return true;
+  }
+  return select(w2_s.m < r2_m, w2_s.e < r2_e, w2_s.e != r2_e);
 }
 
 fn load_sigma() -> f32e {
