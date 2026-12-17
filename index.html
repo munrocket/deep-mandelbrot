@@ -3,6 +3,36 @@
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <script>
+      // localhost:1234//https://mandelbrot.js.org/#x… → /#x…
+      (function () {
+        var path = location.pathname;
+        if (/^\/{2,}$/.test(path)) {
+          location.replace(location.origin + '/' + location.search + location.hash);
+          return;
+        }
+        var raw = path + location.search;
+        var decoded = raw;
+        try { decoded = decodeURIComponent(raw); } catch (e) {}
+        var re = /\/+https?:\/\/(?:www\.)?mandelbrot\.js\.org\/?(.*)$/i;
+        var m = decoded.match(re) || raw.match(re);
+        if (!m) return;
+        var rest = m[1] || '';
+        var hash = location.hash || '';
+        if (!hash) {
+          var hi = rest.indexOf('#');
+          if (hi >= 0) {
+            hash = rest.slice(hi);
+            rest = rest.slice(0, hi);
+          }
+        }
+        var qi = rest.indexOf('?');
+        if (qi >= 0) rest = rest.slice(0, qi);
+        rest = rest.replace(/^\/{2,}/, '/');
+        if (!rest || rest.charAt(0) !== '/') rest = '/' + rest;
+        location.replace(location.origin + rest + location.search + hash);
+      })();
+    </script>
     <meta http-equiv="X-UA-Compatible" content="ie=edge">
     <meta name="robots" content="index, follow">
 
