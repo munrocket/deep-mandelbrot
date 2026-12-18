@@ -11,14 +11,14 @@ Progressive Mandelbrot deep-zoom POIs (L1 ~1e-15 → L11 ~1e-1000).
 - `e2e/e2e.mjs` — snapshot old goldens → recapture → regression (`npm run test:e2e`; BLA↔PT via `test:bla`)
 - `e2e/make-screenshots.mjs` — Playwright capture → goldens
 - `e2e/screenshots/<id>-BLA.png` / `<id>-PT.png` — regenerated goldens (160×120)
-- `e2e/screenshots/timings.json` — cpu/gpu ms per fixture/mode from capture
+- `e2e/timings.json` — cpu/gpu ms per fixture/mode from capture
 
 ## Capture G-buffer `lognu` (console)
 
 ```bash
 npm run build && npm start   # terminal 1 — https://localhost:8443
-npm run test:e2e -- --only=l4-spine  # recapture + compare to previous
-npm run make-screenshots -- --only=l4-spine
+npm run test:e2e -- --only=l4-spine-interior  # recapture + compare to previous
+npm run make-screenshots -- --only=l4-spine-interior
 npm run make-screenshots -- --only=l1   # all L1 fixtures (band shorthand)
 ```
 
@@ -42,7 +42,7 @@ npm run test:bla -- --only=l2-spine
 
 # Secondary: BigDecimal oracle vs BLA goldens
 npm run test:cpu -- --only=l2-spine
-npm run test:cpu -- --only=l3-spine --max-iters=8000
+npm run test:cpu -- --only=l4-spine-interior --max-iters=8000
 ```
 
 Decision tree:
@@ -64,7 +64,7 @@ Pass criteria:
 ## BLA ε sweep (prove before tighten)
 
 ```bash
-npm run test:bla-eps -- --only=l2-spine,l3-spine
+npm run test:bla-eps -- --only=l2-spine,l3-bla
 ```
 
 Builds one BD reference per fixture, then for each `(eps, minLevel)` candidate
@@ -113,7 +113,7 @@ npm run make-screenshots -- --browser=safari
 Options:
 
 ```bash
-npm run make-screenshots -- --only=l1-spine,l4-spine
+npm run make-screenshots -- --only=l1-spine,l4-spine-interior
 npm run make-screenshots -- --only=l1          # band shorthand (all L1)
 npm run make-screenshots -- --modes=BLA
 npm run make-screenshots -- --browser=safari

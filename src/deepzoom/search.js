@@ -14,81 +14,41 @@ import { itersForScale } from './reference.js';
 /** Neighbors (4-connected) for local DE filament checks. */
 const DE_NEIGHBORS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 
-/**
- * Sample a probe grid with exterior distance estimates.
- * @param {{ x, y, hx, hy, phi?: number }} aim
- * @param {number} maxIters
- * @returns {{
- *   size: number,
- *   escaped: Uint8Array,
- *   iters: Int32Array,
- *   dist: Float64Array,
- *   nMin: number,
- *   nMax: number,
- *   nMaxExceptCenter: number,
- *   pixelSpacing: number,
- *   useFloat: boolean,
- * }}
- */
-function probeDEGrid(aim, maxIters, opts = {}) {
-  const n = opts.grid != null ? opts.grid : 8;
+/** One float grid per autoIterations call. Deep views bypass probing entirely. */
+function createDEGrid(aim, n) {
   const phi = aim.phi || 0;
   const cos = Math.cos(phi);
   const sin = Math.sin(phi);
-  const win = {
-    x: bd(aim.x),
-    y: bd(aim.y),
-    hx: bd(aim.hx),
-    hy: bd(aim.hy),
-  };
-  const dig = digitsForScale(win.hx);
-  const r = rounding(dig);
-  const hxN = Math.abs(toNumber(win.hx));
-  const useFloat = Number.isFinite(hxN) && hxN > 1e-12;
-  const cx0 = toNumber(win.x);
-  const cy0 = toNumber(win.y);
-  const hx = toNumber(win.hx);
-  const hy = toNumber(win.hy);
+  const cx0 = toNumber(aim.x);
+  const cy0 = toNumber(aim.y);
+  const hx = toNumber(aim.hx);
+  const hy = toNumber(aim.hy);
   const size = n + 1;
-  const mid = (size / 2) | 0;
-  const count = size * size;
-  const escaped = new Uint8Array(count);
-  const iters = new Int32Array(count);
-  const dist = new Float64Array(count);
-  // Probe spacing ≈ half-width / (grid/2) = 2 hx / n
-  const pixelSpacing = (Number.isFinite(hx) && n > 0) ? (2 * Math.abs(hx) / n) : 0;
-
-  let nMin = -1;
-  let nMax = -1;
-  let nMaxExceptCenter = -1;
-
+  const probes = [];
   for (let j = 0; j < size; j++) {
-    const fy = 1 - 2 * j / n;
+    const sy = hy * (1 - 2 * j / n);
     for (let i = 0; i < size; i++) {
-      const fx = 2 * i / n - 1;
-      const sample = samplePoint(win, fx, fy, cos, sin, r, useFloat, cx0, cy0, hx, hy);
-      const p = useFloat
-        ? probeDE_F(sample.cx, sample.cy, maxIters)
-        : probeDE_BD(sample.Cx, sample.Cy, maxIters, r);
-      const idx = j * size + i;
-      escaped[idx] = p.escaped ? 1 : 0;
-      iters[idx] = p.n;
-      dist[idx] = p.dist;
-      if (nMin < 0 || p.n < nMin) nMin = p.n;
-      if (nMax < 0 || p.n > nMax) nMax = p.n;
-      const nearCenter = Math.abs(i - mid) <= 1 && Math.abs(j - mid) <= 1;
-      if (!nearCenter && (nMaxExceptCenter < 0 || p.n > nMaxExceptCenter)) {
-        nMaxExceptCenter = p.n;
-      }
+      const sx = hx * (2 * i / n - 1);
+      const cx = cx0 + sx * cos - sy * sin;
+      const cy = cy0 + sx * sin + sy * cos;
+      probes.push({
+        cx, cy, zx: 0, zy: 0, dx: 0, dy: 0,
+        escaped: false, dist: 0,
+      });
     }
   }
+  return { size, probes, pixelSpacing: 2 * Math.abs(hx) / n, budget: 0, peak: 0 };
+}
 
-  if (nMin < 0) nMin = 0;
-  if (nMax < 0) nMax = 0;
-  if (nMaxExceptCenter < 0) nMaxExceptCenter = nMax;
-  return {
-    size, escaped, iters, dist, nMin, nMax, nMaxExceptCenter, pixelSpacing, useFloat,
-  };
+// Unfinished probes all stop at the same iteration. Keep both z and dz/dc
+// so increasing the budget never replays an orbit or changes its DE.
+function advanceDEGrid(grid, maxIters) {
+  for (const probe of grid.probes) {
+    if (probe.escaped) continue;
+    const escapedAt = advanceProbe(probe, grid.budget, maxIters);
+    if (escapedAt > grid.peak) grid.peak = escapedAt;
+  }
+  grid.budget = maxIters;
 }
 
 /**
@@ -97,19 +57,19 @@ function probeDEGrid(aim, maxIters, opts = {}) {
  * keep doubling when a higher budget makes such a candidate escape.
  */
 function filamentCandidates(grid, distThresh) {
-  const { size, escaped, dist } = grid;
+  const { size, probes } = grid;
   /** @type {number[]} */
   const out = [];
   for (let j = 0; j < size; j++) {
     for (let i = 0; i < size; i++) {
       const idx = j * size + i;
-      if (escaped[idx]) continue;
+      if (probes[idx].escaped) continue;
       for (const [di, dj] of DE_NEIGHBORS) {
         const ni = i + di;
         const nj = j + dj;
         if (ni < 0 || nj < 0 || ni >= size || nj >= size) continue;
-        const nidx = nj * size + ni;
-        if (escaped[nidx] && dist[nidx] < distThresh) {
+        const neighbor = probes[nj * size + ni];
+        if (neighbor.escaped && neighbor.dist < distThresh) {
           out.push(idx);
           break;
         }
@@ -165,38 +125,34 @@ export function autoIterations(aim, _prevIters = 2048, opts = {}) {
   const deFrac = opts.deFrac != null ? opts.deFrac : 0.5;
 
   let budget = Math.min(cap, n | 0);
-  let grid = probeDEGrid(aim, budget, opts);
-  if (!grid.useFloat || !(grid.pixelSpacing > 0)) {
+  const divisions = opts.grid ?? 8;
+  if (!Number.isFinite(hxN) || !Number.isInteger(divisions) || divisions <= 0) {
     return Math.max(minIters, Math.min(cap, budget));
   }
+  const grid = createDEGrid(aim, divisions);
+  advanceDEGrid(grid, budget);
 
   // All probes "interior": may be under-iterated detail. Probe-double until
   // something escapes; if nothing ever does, keep the scale-floor budget.
-  if (grid.nMax >= budget && grid.escaped.every((e) => !e)) {
+  if (!grid.peak) {
     const floor = budget;
     for (let pass = 0; pass < maxDoubles; pass++) {
       const next = Math.min(cap, budget * 2);
       if (next <= budget) break;
-      const grid2 = probeDEGrid(aim, next, opts);
+      advanceDEGrid(grid, next);
       budget = next;
-      grid = grid2;
-      n = next;
-      if (grid2.escaped.some((e) => e)) break;
+      if (grid.peak) break;
     }
-    if (!grid.escaped.some((e) => e)) {
+    if (!grid.peak) {
       return Math.max(minIters, Math.min(cap, floor));
     }
   }
 
   // Honor escaped-probe peak (with light headroom).
-  const escapedMax = escapedPeak(grid);
-  if (escapedMax > 0) {
-    const withHeadroom = Math.min(cap, (escapedMax * 1.25) | 0);
-    if (withHeadroom > budget) {
-      n = Math.max(n, withHeadroom);
-      budget = Math.min(cap, n | 0);
-      grid = probeDEGrid(aim, budget, opts);
-    }
+  const withHeadroom = Math.min(cap, (grid.peak * 1.25) | 0);
+  if (withHeadroom > budget) {
+    budget = withHeadroom;
+    advanceDEGrid(grid, budget);
   }
 
   for (let pass = 0; pass < maxDoubles; pass++) {
@@ -207,32 +163,14 @@ export function autoIterations(aim, _prevIters = 2048, opts = {}) {
     const next = Math.min(cap, budget * 2);
     if (next <= budget) break;
 
-    const grid2 = probeDEGrid(aim, next, opts);
-    let progressed = false;
-    for (const idx of cands) {
-      if (grid2.escaped[idx]) {
-        progressed = true;
-        break;
-      }
-    }
-    // Higher budget did not liberate any filament candidate → true interior.
-    if (!progressed) break;
+    advanceDEGrid(grid, next);
+    // Only commit the higher budget if a filament candidate escaped.
+    if (!cands.some((idx) => grid.probes[idx].escaped)) break;
 
     budget = next;
-    grid = grid2;
-    n = next;
   }
 
-  return Math.max(minIters, Math.min(cap, n | 0));
-}
-
-/** Max iteration among escaped probes (0 if none escaped). */
-function escapedPeak(grid) {
-  let peak = 0;
-  for (let i = 0; i < grid.iters.length; i++) {
-    if (grid.escaped[i] && grid.iters[i] > peak) peak = grid.iters[i];
-  }
-  return peak;
+  return Math.max(minIters, budget);
 }
 
 /** Same clip↔complex map as the compute shader / overlay. */
@@ -245,40 +183,24 @@ function viewToComplex(win, fx, fy, cos, sin, r) {
   };
 }
 
-function samplePoint(win, fx, fy, cos, sin, r, useFloat, cx0, cy0, hx, hy) {
-  if (useFloat) {
-    const zx = hx * fx;
-    const zy = hy * fy;
-    return {
-      cx: cx0 + zx * cos - zy * sin,
-      cy: cy0 + zx * sin + zy * cos,
-      Cx: null,
-      Cy: null,
-    };
-  }
-  const p = viewToComplex(win, fx, fy, cos, sin, r);
-  return { cx: 0, cy: 0, Cx: p.x, Cy: p.y };
-}
-
 /**
  * Float Mandelbrot probe with running derivative for exterior DE:
  *   z ← z²+c,  dz ← 2 z dz + 1  (dz₀ = 0)
  *   d ≈ |z| ln|z| / |dz|  when escaped
  */
-function probeDE_F(cx, cy, maxIters) {
-  let zx = 0;
-  let zy = 0;
-  let dx = 0;
-  let dy = 0;
-  for (let i = 0; i < maxIters; i++) {
+function advanceProbe(probe, start, maxIters) {
+  const { cx, cy } = probe;
+  let { zx, zy, dx, dy } = probe;
+  for (let i = start; i < maxIters; i++) {
     const xx = zx * zx;
     const yy = zy * zy;
     const r2 = xx + yy;
     if (r2 > 256) {
       const absZ = Math.sqrt(r2);
       const absDz = Math.hypot(dx, dy);
-      const dist = absDz > 0 ? (absZ * Math.log(absZ)) / absDz : Infinity;
-      return { n: i, escaped: true, dist };
+      probe.dist = absDz > 0 ? (absZ * Math.log(absZ)) / absDz : Infinity;
+      probe.escaped = true;
+      return i;
     }
     // dz ← 2 z dz + 1
     const ndx = 2 * (zx * dx - zy * dy) + 1;
@@ -288,38 +210,11 @@ function probeDE_F(cx, cy, maxIters) {
     dx = ndx;
     dy = ndy;
   }
-  return { n: maxIters, escaped: false, dist: 0 };
-}
-
-/** BigDecimal probe with DE (used only if float probes are unavailable). */
-function probeDE_BD(Cx, Cy, maxIters, r) {
-  let zx = BD0;
-  let zy = BD0;
-  let dx = BD0;
-  let dy = BD0;
-  const er2 = bd(256);
-  const two = bd(2);
-  const one = bd(1);
-  for (let i = 0; i < maxIters; i++) {
-    const xx = mul(zx, zx, r);
-    const yy = mul(zy, zy, r);
-    const r2 = add(xx, yy, r);
-    if (cmp(r2, er2) >= 0) {
-      const absZ = Math.sqrt(Math.max(toNumber(r2), 0));
-      const absDz = Math.hypot(toNumber(dx), toNumber(dy));
-      const dist = absDz > 0 && absZ > 0 ? (absZ * Math.log(absZ)) / absDz : Infinity;
-      return { n: i, escaped: true, dist };
-    }
-    // dz ← 2 z dz + 1
-    const ndx = add(mul(two, sub(mul(zx, dx, r), mul(zy, dy, r), r), r), one, r);
-    const ndy = mul(two, add(mul(zx, dy, r), mul(zy, dx, r), r), r);
-    const xy2 = mul(mul(zx, zy, r), two, r);
-    zx = add(sub(xx, yy, r), Cx, r);
-    zy = add(xy2, Cy, r);
-    dx = ndx;
-    dy = ndy;
-  }
-  return { n: maxIters, escaped: false, dist: 0 };
+  probe.zx = zx;
+  probe.zy = zy;
+  probe.dx = dx;
+  probe.dy = dy;
+  return 0;
 }
 
 /**

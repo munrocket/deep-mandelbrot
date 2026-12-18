@@ -101,11 +101,6 @@ __WINNER_BIND__
 @group(2) @binding(0) var<storage, read> orbit: array<vec4f>;
 __BLA_BIND__
 
-fn orbit_ds(i: u32) -> vec4f {
-  let j = min(i, u.orbit_len - 1u);
-  return orbit[j];
-}
-
 fn cmul(a: vec2f, b: vec2f) -> vec2f {
   return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
@@ -114,18 +109,44 @@ fn cmul(a: vec2f, b: vec2f) -> vec2f {
 fn cmul_ds(hi: vec2f, lo: vec2f, w: vec2f) -> vec2f {
   return cmul(hi, w) + cmul(lo, w);
 }
+
+// Eight coarse neighbors around (px, py). Center is not sampled.
+const COARSE_PERIMETER: array<vec2i, 8> = array<vec2i, 8>(
+  vec2i(-1, -1), vec2i(0, -1), vec2i(1, -1),
+  vec2i(-1,  0),               vec2i(1,  0),
+  vec2i(-1,  1), vec2i(0,  1), vec2i(1,  1),
+);
+
+// True when all 8 perimeter taps are in-bounds, on-canvas, and interior (g < 0.5).
+fn coarse_perimeter_interior(px: i32, py: i32, prev_stride: u32, cw: u32, ch: u32) -> bool {
+  let dims = vec2i(textureDimensions(prev_tex, 0));
+  for (var i = 0u; i < 8u; i++) {
+    let nx = px + COARSE_PERIMETER[i].x;
+    let ny = py + COARSE_PERIMETER[i].y;
+    if (nx < 0 || ny < 0 || nx >= dims.x || ny >= dims.y) {
+      return false;
+    }
+    let nsx = f32(u32(nx) * prev_stride) + 0.5;
+    let nsy = f32(u32(ny) * prev_stride) + 0.5;
+    if (nsx > f32(cw) || nsy > f32(ch)) {
+      return false;
+    }
+    let t = textureLoad(prev_tex, vec2i(nx, ny), 0);
+    if (!(t.g < 0.5)) {
+      return false;
+    }
+  }
+  return true;
+}
 `;
 
 const BLA_BIND = /* wgsl */ `
-// BLA buffer: u32 L, M, minLevel, entryCount; u32 offsets[64]; f32 entries[N*8]
-// Entry layout (8 words): Ax, Ay, Bx, By, r2_f32, l_u32, r2_m_f32, r2_e_i32
+// Packed-AoS BLA buffer (24 B/entry, single cache line per hit):
+//   Header (68 u32): [L, M, minLevel, entryCount, offsets[0..63]]
+//   Entry  (6 u32):  [Ax_f32, Ay_f32, Bx_f32, By_f32, l_u32, r2_key_u32]
 @group(2) @binding(1) var<storage, read> bla_raw: array<u32>;
 
 const BLA_HEADER_U32: u32 = 68u; // 4 + 64
-
-fn bla_f32(word: u32) -> f32 {
-  return bitcast<f32>(bla_raw[word]);
-}
 
 struct BlaHit {
   ax: f32,
@@ -137,9 +158,9 @@ struct BlaHit {
 };
 `;
 
-/** BLA lookup (placed after ARITH so |δ|² uses `float`). */
+/** BLA lookup (monotonic u32 delta_key < r2_key across f32/f32eh/f32ei). */
 const BLA_FUNCS = /* wgsl */ `
-fn lookup_bla(m: u32, w2_s: float, rem: u32, L: u32, M: u32, min_l: i32) -> BlaHit {
+fn lookup_bla(m: u32, delta_key: u32, rem: u32, L: u32, M: u32, min_l: i32) -> BlaHit {
   var hit: BlaHit;
   hit.ok = 0u;
   hit.l = 0u;
@@ -153,23 +174,17 @@ fn lookup_bla(m: u32, w2_s: float, rem: u32, L: u32, M: u32, min_l: i32) -> BlaH
       break;
     }
     let lv = u32(level);
-    let idx = m >> lv;
-    let off = bla_raw[4u + lv];
-    let base = BLA_HEADER_U32 + (off + idx) * 8u;
-    let l = bla_raw[base + 5u];
-    if (l > 0u && l <= rem) {
-      let r2 = bla_f32(base + 4u);
-      let r2_m = bla_f32(base + 6u);
-      let r2_e = bitcast<i32>(bla_raw[base + 7u]);
-      if (bla_lt_r2(w2_s, r2, r2_m, r2_e)) {
-        hit.ax = bla_f32(base);
-        hit.ay = bla_f32(base + 1u);
-        hit.bx = bla_f32(base + 2u);
-        hit.by = bla_f32(base + 3u);
-        hit.l = l;
-        hit.ok = 1u;
-        return hit;
-      }
+    let idx = bla_raw[4u + lv] + (m >> lv);
+    let base = BLA_HEADER_U32 + idx * 6u;
+    let l = bla_raw[base + 4u];
+    if (l > 0u && l <= rem && delta_key < bla_raw[base + 5u]) {
+      hit.ax = bitcast<f32>(bla_raw[base]);
+      hit.ay = bitcast<f32>(bla_raw[base + 1u]);
+      hit.bx = bitcast<f32>(bla_raw[base + 2u]);
+      hit.by = bitcast<f32>(bla_raw[base + 3u]);
+      hit.l = l;
+      hit.ok = 1u;
+      return hit;
     }
     level = level - 1;
   }
@@ -181,23 +196,23 @@ const BLA_INIT = /* wgsl */ `
   let bla_L = bla_raw[0];
   let bla_M = bla_raw[1];
   let bla_min_l = i32(bla_raw[2]);
+  let bla_align_mask = (1u << u32(bla_min_l)) - 1u;
 `;
 
 const BLA_TRY = /* wgsl */ `
-        // BLA: skip l steps via δ <- A·δ + B·Δc when |δ|² < R²
-        if (bla_M > 0u && m > 0u) {
-          let s2: float = mul(st.s, st.s);
-          let delta_mag2: float = mul_f(s2, w_mag2);
-          let b = lookup_bla(m, delta_mag2, max_iters - n, bla_L, bla_M, bla_min_l);
+        // BLA: skip l steps via δ <- A·δ + B·Δc when |δ|² < R² (alignment-gated)
+        if (bla_M > 0u && m > 0u && (m & bla_align_mask) == 0u) {
+          let dkey = delta_r2_key(st.s, w_mag2);
+          let b = lookup_bla(m, dkey, max_iters - n, bla_L, bla_M, bla_min_l);
           if (b.ok != 0u) {
             let A = vec2f(b.ax, b.ay);
             let B = vec2f(b.bx, b.by);
             let aw = cmul(A, w);
             var w_next: vec2f;
-            if (!st.underflow) {
+            if (st.sigma_over_s != 0.0) {
               w_next = aw + cmul(B, dc) * st.sigma_over_s;
             } else {
-              // When s underflows f32, compute (σ/s)·B·dc in float before narrowing.
+              // Rare: σ/s underflowed f32 (s > 2^126 * σ); compute in extended float.
               let ratio_s: float = div(sigma, st.s);
               let dcr: float = mul_f(ratio_s, dc.x);
               let dci: float = mul_f(ratio_s, dc.y);
@@ -240,8 +255,36 @@ fn s_underflows_f32(s: float) -> bool { return s == 0.0; }
 fn s_near_f32_max(s: float) -> bool { return s > 3.4e10; }
 fn s_sq_below_fast_gate(s: float) -> bool { return s < 8.881784e-16; }
 fn s_is_zero(a: float) -> bool { return a == 0.0; }
-fn bla_lt_r2(w2_s: float, r2: f32, _r2_m: f32, _r2_e: i32) -> bool {
-  return r2 > 0.0 && w2_s < r2;
+
+fn delta_r2_key(s: float, w_mag2: f32) -> u32 {
+  if (!(w_mag2 > 0.0) || !(s > 0.0)) {
+    return 0u;
+  }
+  let p = (s * s) * w_mag2;
+  if (p >= 1.1754944e-38 && p < 1e38) {
+    let bits = bitcast<u32>(p) + 2u;
+    return (bits >> 7u) + 0x7f810000u; // (32768 - 127) << 16
+  }
+  if (w_mag2 > 1e35) {
+    return 0xffffffffu;
+  }
+  let r = frexp(s);
+  var wm = w_mag2;
+  var e_adj = r.exp * 2 + 32641;
+  if (wm < 1e-34) {
+    wm *= 1.8446744e19;
+    e_adj -= 64;
+  }
+  let q = (r.fract * r.fract) * wm;
+  let bits = bitcast<u32>(q) + 2u;
+  let eb = i32(bits >> 23u) + e_adj;
+  if (eb <= 0) {
+    return 0u;
+  }
+  if (eb >= 65535) {
+    return 0xffffffffu;
+  }
+  return (u32(eb) << 16u) | ((bits >> 7u) & 0xffffu);
 }
 
 fn load_sigma() -> float {
@@ -254,7 +297,7 @@ export const MAKE_FLOAT_F32 = /* wgsl */ `
 fn make_float(m: f32, e: i32) -> float { return ldexp(m, e); }
 `;
 
-/** Cached scale-dependent f32 values — recomputed only when running scale s changes. */
+/** Compact ScaleState (minimal register footprint for high GPU occupancy). */
 const SCALE_HELPERS = /* wgsl */ `
 struct ScaleState {
   s: float,
@@ -300,7 +343,7 @@ __WINNER_STATE__
   let cw = max(u.canvas_w, 1u);
   let ch = max(u.canvas_h, 1u);
 
-  // Progressive reuse: 1/16 coarser copy, iters-refine copy, 3x3 solid-guess
+  // Progressive reuse: 1/16 coarser copy, iters-refine copy, 8-tap solid-guess
   if ((u.flags & 1u) != 0u && (gx & 3u) == 0u && (gy & 3u) == 0u) {
     let prev = textureLoad(prev_tex, vec2i(i32(gx >> 2u), i32(gy >> 2u)), 0);
     __TEX_STORE_COPY__
@@ -328,34 +371,12 @@ __WINNER_STATE__
   if (sx > f32(cw) || sy > f32(ch)) {
     __TEX_STORE_EMPTY__
   } else {
-  // Solid-guess: if 3×3 coarse neighborhood is interior, skip PT/BLA.
+  // Solid-guess: if the 8 coarse perimeter taps are interior, skip PT/BLA.
   // OOB / past-canvas neighbors count as not-interior (padding exit=0).
   var did_skip = false;
   if ((u.flags & 3u) == 3u) { // reuse_prev | skip_interior
-    let px = i32(gx >> 2u);
-    let py = i32(gy >> 2u);
-    let dims = vec2i(textureDimensions(prev_tex, 0));
     let prev_stride = stride * 4u;
-    var all_in = true;
-    for (var dy = -1; dy <= 1; dy++) {
-      for (var dx = -1; dx <= 1; dx++) {
-        let nx = px + dx;
-        let ny = py + dy;
-        if (nx < 0 || ny < 0 || nx >= dims.x || ny >= dims.y) {
-          all_in = false;
-        } else {
-          let nsx = f32(u32(nx) * prev_stride) + 0.5;
-          let nsy = f32(u32(ny) * prev_stride) + 0.5;
-          if (nsx > f32(cw) || nsy > f32(ch)) {
-            all_in = false;
-          } else {
-            let t = textureLoad(prev_tex, vec2i(nx, ny), 0);
-            all_in = all_in && (t.g < 0.5);
-          }
-        }
-      }
-    }
-    if (all_in) {
+    if (coarse_perimeter_interior(i32(gx >> 2u), i32(gy >> 2u), prev_stride, cw, ch)) {
       __TEX_STORE_EMPTY__
       did_skip = true;
       did_reuse = true;
@@ -391,66 +412,69 @@ __BLA_INIT__
       break;
     }
 
-    // Renormalize: absorb |w| > 2^20 or |w| < 2^-20 into scale s
+    // Renormalize: absorb |w| > 2^20 or |w| < 2^-20 into scale s (single fast-path guard)
     var w_mag2 = dot(w, w);
-    // Runs before overflow break so large finite |w| (e.g. after a big BLA jump
-    // where w² overflows f32 while s·|w| is tiny) is absorbed into s.
-    if (w_mag2 > 1.0995116e12) {
-      let wm = max(abs(w.x), abs(w.y));
-      if (!(wm == wm) || wm > 1e38) {
-        z_mag2 = max(to_f32(mul_f(mul(st.s, st.s), w_mag2)), u.square_radius * 4.0);
+    if (!(w_mag2 <= 1.0995116e12 && w_mag2 >= 9.094947e-13)) {
+      if (w_mag2 > 1.0995116e12) {
+        let wm = max(abs(w.x), abs(w.y));
+        if (!(wm == wm) || wm > 1e38) {
+          z_mag2 = max(to_f32(mul_f(mul(st.s, st.s), w_mag2)), u.square_radius * 4.0);
+          z_esc = w;
+          break;
+        }
+        let k = frexp(wm).exp;
+        w = w * ldexp(1.0, -k);
+        st = make_scale(scale_pow2(st.s, k), sigma);
+        w_mag2 = dot(w, w);
+      } else if (!(w_mag2 == w_mag2)) {
+        z_mag2 = u.square_radius * 4.0;
         z_esc = w;
         break;
-      }
-      let k = frexp(wm).exp;
-      w = w * ldexp(1.0, -k);
-      st = make_scale(scale_pow2(st.s, k), sigma);
-      w_mag2 = dot(w, w);
-    } else if (!(w_mag2 == w_mag2)) {
-      z_mag2 = u.square_radius * 4.0;
-      z_esc = w;
-      break;
-    } else if (w_mag2 < 9.094947e-13 && (w.x != 0.0 || w.y != 0.0)) {
-      let wm = max(abs(w.x), abs(w.y));
-      let k = frexp(wm).exp;
-      let s_try: float = scale_pow2(st.s, k);
-      if (!s_lt(s_try, sigma)) {
-        w = w * ldexp(1.0, -k);
-        st = make_scale(s_try, sigma);
-        w_mag2 = dot(w, w);
+      } else if (w.x != 0.0 || w.y != 0.0) {
+        let wm = max(abs(w.x), abs(w.y));
+        let k = frexp(wm).exp;
+        let s_try: float = scale_pow2(st.s, k);
+        if (!s_lt(s_try, sigma)) {
+          w = w * ldexp(1.0, -k);
+          st = make_scale(s_try, sigma);
+          w_mag2 = dot(w, w);
+        }
       }
     }
 
     // Reference orbit: Z_m = Z_hi + Z_lo
-    let ref_ds = orbit_ds(m);
+    let ref_ds = orbit[min(m, orbit_last)];
     var Z_hi = ref_ds.xy;
     var Z_lo = ref_ds.zw;
     let Z_mag2 = dot(Z_hi, Z_hi);
 
     // Fast path (f32): bailout check, no-rebase guard, BLA skip, PT step
     // Covers ~99.9% of iterations in both normal and deep extended modes.
-    // When s underflows f32, st.f32_val == 0 so sw == 0 and z == Z_hi + Z_lo.
     if (Z_mag2 > 1.0e-16 && m < orbit_last && !s_near_f32_max(st.s)) {
-      let sw = st.f32_val * w;
-      let z = Z_hi + (Z_lo + sw);
+      var z = Z_hi + Z_lo;
+      if (!st.underflow) {
+        z = Z_hi + (Z_lo + st.f32_val * w);
+      }
       z_mag2 = dot(z, z);
       if (z_mag2 > u.square_radius) {
         z_esc = z;
         break;
       }
-      let s_tiny = s_sq_below_fast_gate(st.s);
-      let delta_mag2_f = (st.f32_val * st.f32_val) * w_mag2;
-      let fast_no_rebase = select(
-        z_mag2 > 1.0e-20 && z_mag2 < 1.0e30 && z_mag2 >= delta_mag2_f,
-        z_mag2 > 1.0e-16 && z_mag2 < 1.0e30,
-        s_tiny,
-      );
+      var fast_no_rebase = z_mag2 > 1.0e-16 && z_mag2 < 1.0e30;
+      var delta_mag2_f = 0.0;
+      if (!st.underflow && !s_sq_below_fast_gate(st.s)) {
+        delta_mag2_f = (st.f32_val * st.f32_val) * w_mag2;
+        fast_no_rebase = z_mag2 > 1.0e-20 && z_mag2 < 1.0e30 && z_mag2 >= delta_mag2_f;
+      }
       if (fast_no_rebase) {
 __BLA_TRY__
-        // PT step (f32): w <- 2·Z·w + s·w² + (σ/s)·dc
+        // PT step (f32): w <- 2·Z·w + s·w² + (σ/s)·dc (skip s·w² when s underflows f32)
         let zw = cmul_ds(Z_hi, Z_lo, w);
-        let ww = cmul(w, w);
-        let w_next = 2.0 * zw + st.f32_val * ww + st.sigma_over_s * dc;
+        var w_next = 2.0 * zw + st.sigma_over_s * dc;
+        if (!st.underflow) {
+          let ww = vec2f(w.x * w.x - w.y * w.y, 2.0 * w.x * w.y);
+          w_next += st.f32_val * ww;
+        }
         if (w_next.x != w_next.x || w_next.y != w_next.y) {
           z_mag2 = max(delta_mag2_f, u.square_radius * 4.0);
           z_esc = w;
@@ -734,6 +758,35 @@ function arithFor(opts) {
 }
 
 /**
+ * Build only the present shader for one coloring mode (used for lazy pipeline init).
+ * @param {string} [coloringId]
+ */
+export function buildPresentShader(coloringId = DEFAULT_COLORING) {
+  const color = resolveColoring(coloringId);
+  return {
+    id: color.id,
+    format: color.format,
+    n: color.n,
+    bytesPerPixel: 8,
+    present: PRESENT_SHELL.replace('__COLORIZE__', presentFor(color)),
+  };
+}
+
+/**
+ * Build a single compute WGSL variant on demand (avoids assembling unused variants).
+ * @param {string} [coloringId]
+ * @param {{ ext?: boolean, f16?: boolean, scout?: boolean, bla?: boolean, tinyz?: boolean }} [opts]
+ */
+export function buildComputeVariant(
+  coloringId = DEFAULT_COLORING,
+  { ext = false, f16 = false, scout = false, bla = true, tinyz = false } = {},
+) {
+  const color = resolveColoring(coloringId);
+  const opts = { ext: !!ext, f16: !!(ext && f16), scout: !!scout, bla: !!bla, tinyz: !!(ext && tinyz) };
+  return buildComputeShader(arithFor(opts), color, opts);
+}
+
+/**
  * Build compute (f32 + f32e) and present WGSL for one coloring mode.
  * Extended always includes f32ei; with f16 also builds f32eh for mid-deep σ.
  * `tinyz` splices tinyz.wgsl.js (packed |Z| < 2^-124). Off by default.
@@ -741,16 +794,12 @@ function arithFor(opts) {
  * @param {{ f16?: boolean, tinyz?: boolean }} [opts]
  */
 export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false, tinyz = false } = {}) {
-  const color = resolveColoring(coloringId);
-  const mk = (opts) => buildComputeShader(
-    arithFor({ ...opts, tinyz }),
-    color,
-    { ...opts, tinyz },
-  );
+  const pres = buildPresentShader(coloringId);
+  const mk = (opts) => buildComputeVariant(coloringId, { ...opts, tinyz });
   return {
-    id: color.id,
-    format: color.format,
-    n: color.n,
+    id: pres.id,
+    format: pres.format,
+    n: pres.n,
     bytesPerPixel: 8,
     f16: !!f16,
     compute: mk({ ext: false, bla: true }),
@@ -767,7 +816,7 @@ export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false, tinyz
     computeScoutPt: mk({ ext: false, scout: true, bla: false }),
     computeScoutPtExt: mk({ ext: true, f16: false, scout: true, bla: false }),
     computeScoutPtExtF16: f16 ? mk({ ext: true, f16: true, scout: true, bla: false }) : null,
-    present: PRESENT_SHELL.replace('__COLORIZE__', presentFor(color)),
+    present: pres.present,
   };
 }
 
@@ -777,11 +826,7 @@ export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false, tinyz
  */
 export function buildTinyZExtShaders(coloringId = DEFAULT_COLORING) {
   const color = resolveColoring(coloringId);
-  const mk = (opts) => buildComputeShader(
-    arithFor({ ...opts, ext: true, f16: false, tinyz: true }),
-    color,
-    { ...opts, ext: true, f16: false, tinyz: true },
-  );
+  const mk = (opts) => buildComputeVariant(coloringId, { ...opts, ext: true, f16: false, tinyz: true });
   return {
     id: color.id,
     computeExt: mk({ bla: true }),
@@ -790,8 +835,3 @@ export function buildTinyZExtShaders(coloringId = DEFAULT_COLORING) {
     computeScoutPtExt: mk({ scout: true, bla: false }),
   };
 }
-
-const _default = buildShaders(DEFAULT_COLORING, { f16: true });
-export const COMPUTE_SHADER = _default.compute;
-export const COMPUTE_SHADER_EXT = _default.computeExt;
-export const PRESENT_SHADER = _default.present;

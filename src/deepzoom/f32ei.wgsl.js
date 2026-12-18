@@ -119,7 +119,19 @@ fn s_sqrt(a: float) -> float {
   e = select(e, e + 1, odd);
   let sm = sqrt(m);
   let ov = sm >= 1.0;
-  return float(select(sm, sm * 0.5, ov), (e / 2) + select(0, 1, ov));
+  return float(select(sm, sm * 0.5, ov), (e >> 1u) + select(0, 1, ov));
+}
+
+/** Monotonic u32 key for |δ|² = s²·w_mag2 (branchless, conservatively rounded up by +2 ulp). */
+fn delta_r2_key(s: float, w_mag2: f32) -> u32 {
+  let tiny = w_mag2 < 1e-34;
+  let wm = select(w_mag2, w_mag2 * 1.8446744e19, tiny);
+  let p = (s.m * s.m) * wm;
+  let bits = bitcast<u32>(p) + 2u;
+  let eb = i32(bits >> 23u) + s.e * 2 + select(32641, 32577, tiny);
+  let normal = (u32(eb) << 16u) | ((bits >> 7u) & 0xffffu);
+  let clamped = select(select(normal, 0xffffffffu, eb >= 65535), 0u, eb <= 0);
+  return select(clamped, 0u, !(w_mag2 > 0.0) || s.m == 0.0);
 }
 
 /** True when to_f32 would flush (e < -126). */
@@ -147,17 +159,6 @@ fn s_lt(a: float, b: float) -> bool {
   let bz = b.m == 0.0;
   let cmp = select(a.m < b.m, a.e < b.e, a.e != b.e);
   return select(select(false, cmp, !bz), !bz, az);
-}
-
-/** Compare normalized non-negative |δ|² against pre-split BLA radius (r2_m, r2_e). */
-fn bla_lt_r2(w2_s: float, _r2: f32, r2_m: f32, r2_e: i32) -> bool {
-  if (!(r2_m > 0.0)) {
-    return false;
-  }
-  if (w2_s.m == 0.0) {
-    return true;
-  }
-  return select(w2_s.m < r2_m, w2_s.e < r2_e, w2_s.e != r2_e);
 }
 
 fn load_sigma() -> float {

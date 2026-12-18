@@ -12,11 +12,6 @@ export {
   shouldUpgradeOrigin,
   pendingWinnerStillDeep,
 } from './scout.js';
-export {
-  acquireAutopilotTarget,
-  sampleItersForAutopilot,
-  AUTOPILOT_LOG_STEP,
-} from './autopilot.js';
 
 import { bd, sub, div, rounding, digitsForScale, toNumber, trimToDigits, bdFrexp, cmp } from './bd.js';
 import { computeReference, extendReference, packOrbitArray, itersForScale } from './reference.js';

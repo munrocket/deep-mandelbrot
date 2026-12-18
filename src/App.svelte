@@ -2,7 +2,6 @@
 	import Header from './Header.svelte';
 	import Viewer from './Viewer.svelte';
 	import Footer from './Footer.svelte';
-	import Guide from './Guide.svelte';
 
 	import { onMount } from 'svelte';
 
@@ -15,12 +14,19 @@
 	let onBumpIters = (_dir) => {};
 	let onColoringChange = () => {};
 	let guideOpen = false;
+	let GuideComponent = null;
+	let guidePromise = null;
 	let autopilotActive = false;
 	let onToggleAutopilot = () => {};
 
 	function openGuide() {
 		if (autopilotActive) onToggleAutopilot();
 		guideOpen = true;
+		if (!GuideComponent && !guidePromise) {
+			guidePromise = import('./Guide.svelte').then((m) => {
+				GuideComponent = m.default;
+			});
+		}
 	}
 
 	function closeGuide() {
@@ -72,7 +78,9 @@
 		{onBumpIters}
 		{onColoringChange}
 	/>
-	<Guide open={guideOpen} onClose={closeGuide} />
+	{#if GuideComponent}
+		<svelte:component this={GuideComponent} open={guideOpen} onClose={closeGuide} />
+	{/if}
 </main>
 
 <style>

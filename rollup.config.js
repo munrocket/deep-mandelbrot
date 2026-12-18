@@ -52,6 +52,43 @@ function defineGpuTimestamps() {
 	};
 }
 
+/** Strip WGSL comments & redundant whitespace inside /* wgsl *\/ template literals. */
+function minifyWgsl() {
+	return {
+		name: 'minify-wgsl',
+		transform(code, id) {
+			if (!id.endsWith('.wgsl.js')) return null;
+			const out = code.replace(/\/\*\s*wgsl\s*\*\/\s*`([^`]*)`/g, (_m, body) => {
+				const min = body
+					.replace(/\/\*[\s\S]*?\*\//g, '')
+					.replace(/\/\/[^\n]*/g, '')
+					.split('\n')
+					.map((line) => line.trim().replace(/[ \t]+/g, ' '))
+					.filter(Boolean)
+					.join('\n');
+				return '`\n' + min + '\n`';
+			});
+			return { code: out, map: { mappings: '' } };
+		}
+	};
+}
+
+/** Remove stale JS/sourcemap files in public/build before writing fresh ES chunks (keep bulma.css). */
+function cleanBuildDir() {
+	return {
+		name: 'clean-build-dir',
+		buildStart() {
+			const dir = path.resolve(__dirname, 'public/build');
+			if (!fs.existsSync(dir)) return;
+			for (const name of fs.readdirSync(dir)) {
+				if (name.endsWith('.js') || name.endsWith('.map')) {
+					fs.unlinkSync(path.join(dir, name));
+				}
+			}
+		}
+	};
+}
+
 /** Stamp public/sw.js CACHE so each deploy installs a new SW and drops old caches. */
 function stampServiceWorker() {
 	return {
@@ -83,13 +120,16 @@ export default {
 	input: 'src/app.js',
 	output: {
 		sourcemap: !production,
-		format: 'iife',
-		name: 'app',
-		file: 'public/build/bundle.js'
+		format: 'es',
+		dir: 'public/build',
+		entryFileNames: 'bundle.js',
+		chunkFileNames: '[name]-[hash].js',
 	},
 	plugins: [
+		production && cleanBuildDir(),
 		defineGpuTimestamps(),
 		resolveNaviaryBigdecimal(),
+		production && minifyWgsl(),
 
 		// Allow `import data from './file.json'`.
 		{
@@ -130,7 +170,7 @@ export default {
 
 		!production && serve(),
 		enableLiveReload && livereload(livereloadOptions()),
-		production && terser(),
+		production && terser({ module: true }),
 		production && stampServiceWorker()
 	],
 	watch: {

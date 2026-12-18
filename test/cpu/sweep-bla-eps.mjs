@@ -6,10 +6,10 @@
  *   - small-grid CPU PT↔BLA mask disagree + exterior gray MAE
  *
  * Usage:
- *   npm run test:bla-eps -- --only=l2-spine,l3-spine
+ *   npm run test:bla-eps -- --only=l2-spine,l3-bla
  *
  * Options:
- *   --only=l2-spine,l3-spine
+ *   --only=l2-spine,l3-bla
  *   --eps=1e-5,1e-6,5.96e-8,2.33e-10
  *   --grid=4
  *   --max-iters=N
@@ -20,7 +20,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { computeReference } from '../../src/deepzoom/reference.js';
-import { buildBLA } from '../../src/deepzoom/bla.js';
+import { buildBLA, decodeRFromKey } from '../../src/deepzoom/bla.js';
 import { perturbPixel } from '../../src/deepzoom/perturbation.js';
 import {
   blaEpsForScale,
@@ -84,16 +84,15 @@ function percentile(sorted, p) {
 
 function packedRadii(bla) {
   const Rs = [];
-  if (!bla || !bla.entries || !bla.entryCount) return Rs;
-  const entries = bla.entries;
-  const u32 = bla.entriesU32 || new Uint32Array(entries.buffer, entries.byteOffset, entries.length);
+  if (!bla || !bla.entriesU32 || !bla.entryCount) return Rs;
+  const u32 = bla.entriesU32;
   for (let i = 0; i < bla.entryCount; i++) {
-    const o = i * 8;
-    const l = u32[o + 5];
+    const o = i * 6;
+    const l = u32[o + 4];
     if (!(l > 0)) continue;
-    const r2 = entries[o + 4];
-    if (!(r2 > 0) || !Number.isFinite(r2)) continue;
-    Rs.push(Math.sqrt(r2));
+    const r = decodeRFromKey(u32[o + 5]);
+    if (!(r > 0) || !Number.isFinite(r)) continue;
+    Rs.push(r);
   }
   Rs.sort((a, b) => a - b);
   return Rs;

@@ -6,7 +6,6 @@
     autoIterations, searchOriginNewtonRaphson,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep,
     shouldAutoBla, shouldAutoTinyZ, preparedCacheKey,
-    acquireAutopilotTarget, sampleItersForAutopilot, AUTOPILOT_LOG_STEP,
   } from './deepzoom/index.js';
   import {
     createRenderer,
@@ -305,9 +304,9 @@
     }
 
     const WHEEL_DEBOUNCE_MS = 120;
-    /** Left/right click (and mobile tap / − button) zoom step. */
-    const CLICK_ZOOM_IN = 1 / 5;
-    const CLICK_ZOOM_OUT = 5;
+    /** Left/right click (and mobile tap / − button) zoom step: 4× in, ¼× out. */
+    const CLICK_ZOOM_IN = 1 / 4;
+    const CLICK_ZOOM_OUT = 4;
     /** Pinch zoom gain: PC trackpad + mobile two-finger (rotation stays 1:1). */
     const PINCH_ZOOM_GAIN = 1;
 
@@ -325,6 +324,19 @@
     let autopilotDiveStarted = 0;
     let autopilotSettling = false;
     let autopilotAcquireBusy = false;
+    let autopilotMod = null;
+    let autopilotModPromise = null;
+
+    function loadAutopilot() {
+      if (autopilotMod) return Promise.resolve(autopilotMod);
+      if (!autopilotModPromise) {
+        autopilotModPromise = import('./deepzoom/autopilot.js').then((m) => {
+          autopilotMod = m;
+          return m;
+        });
+      }
+      return autopilotModPromise;
+    }
 
     function stopAutopilot() {
       const wasOn = autopilotOn;
@@ -347,20 +359,21 @@
     }
 
     function maybeAcquireAutopilotTarget(force = false) {
-      if (!autopilotOn || autopilotAcquireBusy) return;
+      if (!autopilotOn || autopilotAcquireBusy || !autopilotMod) return;
       const logZ = negLog10Abs(aim.hx);
       if (logZ == null || !Number.isFinite(logZ)) return;
-      if (!force && logZ - lastAutopilotLogZoom < AUTOPILOT_LOG_STEP) return;
+      const step = autopilotMod.AUTOPILOT_LOG_STEP;
+      if (!force && logZ - lastAutopilotLogZoom < step) return;
       autopilotAcquireBusy = true;
       lastAutopilotLogZoom = logZ;
       try {
-        const found = acquireAutopilotTarget(aim, {
-          maxIter: sampleItersForAutopilot(prevIters || showIters || 1000, aim.hx),
+        const found = autopilotMod.acquireAutopilotTarget(aim, {
+          maxIter: autopilotMod.sampleItersForAutopilot(prevIters || showIters || 1000, aim.hx),
         });
         if (found) {
           autopilotTarget = { x: found.x, y: found.y };
         } else {
-          lastAutopilotLogZoom -= AUTOPILOT_LOG_STEP * 0.65;
+          lastAutopilotLogZoom -= step * 0.65;
         }
       } finally {
         autopilotAcquireBusy = false;
@@ -376,7 +389,15 @@
       autopilotSettling = false;
       autopilotLast = performance.now();
       autopilotDiveStarted = autopilotLast;
-      maybeAcquireAutopilotTarget(true);
+      if (autopilotMod) {
+        maybeAcquireAutopilotTarget(true);
+      } else {
+        loadAutopilot().then(() => {
+          if (autopilotOn && !dead && !deviceLostMarked) {
+            maybeAcquireAutopilotTarget(true);
+          }
+        });
+      }
       if (!autopilotRaf) autopilotRaf = requestAnimationFrame(autopilotTick);
     }
 
@@ -720,8 +741,8 @@
         blaBuffer: seedPrepared.blaBuffer,
         squareRadius: 65536.0,
       };
-      if (seedPrepared.orbit && seedPrepared.orbit.hasTinyZ && renderer.ensureTinyZ) {
-        await renderer.ensureTinyZ(scoutFrame);
+      if (renderer.ensurePipelineForFrame) {
+        await renderer.ensurePipelineForFrame(scoutFrame, { scout: true, trackWinner: true });
       }
       renderer.scout(scoutFrame);
       await renderer.device.queue.onSubmittedWorkDone();
@@ -833,7 +854,7 @@
         screenAim = null;
         preferProgressive = true;
 
-        renderer = await createRenderer(gpuCanvas, { gpuTimestamps: exportLognu });
+        renderer = await createRenderer(gpuCanvas, { gpuTimestamps: exportLognu, coloring });
         if (dead) {
           renderer.destroy();
           renderer = null;
@@ -1013,6 +1034,12 @@
       // Fixture capture must match full PT (no solid-guess fill).
       const skipInterior = !exportLognu;
       const stillCurrent = () => !dead && gen === drawGen && renderer && !renderer.lost;
+
+      // Pre-compile the exact single compute pipeline needed outside GPU pass timing.
+      if (renderer.ensurePipelineForFrame) {
+        await renderer.ensurePipelineForFrame(frame, { stride: 16 });
+        if (!stillCurrent()) return -1;
+      }
 
       // Tiled submits (computePassAsync): cancel can land between strips, and
       // mobile watchdogs no longer see one multi-second deep-zoom CB.
@@ -2532,7 +2559,36 @@
 
     (async () => {
       try {
-        renderer = await createRenderer(gpuCanvas, { gpuTimestamps: exportLognu });
+        const rendererPromise = createRenderer(gpuCanvas, {
+          gpuTimestamps: exportLognu,
+          coloring,
+        });
+        // Overlap WebGPU adapter/device/present init with deep-URL CPU prep (interactive only).
+        if (!exportLognu && loadedAim && shouldAutoBla(aim.hx)) {
+          try {
+            const { aspect } = viewPixelSize();
+            const dig = currentDigits(aim.hx);
+            const rDig = rounding(dig);
+            const snapBoot = snapshotAim(aim);
+            snapBoot.hy = div(snapBoot.hx, bd(aspect), rDig);
+            const bootImax = Math.min(
+              65535,
+              Math.max(
+                MIN_ITERS,
+                pendingHashIters != null
+                  ? (pendingHashIters | 0)
+                  : autoIterations(snapBoot, prevAuto, {
+                    maxIters: MAX_ITERS,
+                    minIters: MIN_ITERS,
+                    grid: 8,
+                    pixels: digitPixels(),
+                  }),
+              ),
+            );
+            prepareForOrigin({ x: bd(snapBoot.x), y: bd(snapBoot.y) }, bootImax, dig, snapBoot);
+          } catch { /* fall back to normal draw() prep */ }
+        }
+        renderer = await rendererPromise;
         if (dead) {
           renderer.destroy();
           return;

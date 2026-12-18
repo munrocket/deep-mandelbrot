@@ -13,26 +13,42 @@ const BUNDLE = path.join(ROOT, 'public/build/bundle.css');
 
 const LINK_RE =
   /<link rel="stylesheet" href="\/build\/bulma\.css">\s*<link rel="stylesheet" href="\/build\/bundle\.css">/;
+const INLINE_RE = /<style id="dm-critical">[\s\S]*?<\/style>/;
+const PRELOAD_RE = /\s*<link id="dm-preload" rel="modulepreload" href="[^"]+">/;
+const ENTRY_RE = /<script type="module" src="\/build\/bundle\.js"><\/script>/;
+
+function findAppChunk() {
+  const dir = path.join(ROOT, 'public/build');
+  const files = fs.readdirSync(dir);
+  return files.find((f) => /^app-[a-zA-Z0-9_-]+\.js$/.test(f)) || null;
+}
 
 function main() {
   if (!fs.existsSync(BULMA) || !fs.existsSync(BUNDLE)) {
     throw new Error('inline-css: run npm run css && rollup first');
   }
   const html = fs.readFileSync(INDEX, 'utf8');
-  if (!LINK_RE.test(html)) {
-    if (html.includes('<style id="dm-critical">')) {
-      console.log('inline-css: already inlined');
-      return;
-    }
-    throw new Error('inline-css: stylesheet links not found in public/index.html');
-  }
   const css = fs.readFileSync(BULMA, 'utf8') + fs.readFileSync(BUNDLE, 'utf8');
-  const next = html.replace(
-    LINK_RE,
-    `<style id="dm-critical">${css}</style>`
-  );
+  const tag = `<style id="dm-critical">${css}</style>`;
+  let next;
+  if (LINK_RE.test(html)) {
+    next = html.replace(LINK_RE, tag);
+  } else if (INLINE_RE.test(html)) {
+    next = html.replace(INLINE_RE, tag);
+  } else {
+    throw new Error('inline-css: stylesheet links or dm-critical style not found in public/index.html');
+  }
+  // Preload Rollup's hashed shared app chunk so ES-module cold start has zero waterfall.
+  next = next.replace(PRELOAD_RE, '');
+  const appChunk = findAppChunk();
+  if (appChunk && ENTRY_RE.test(next)) {
+    next = next.replace(
+      ENTRY_RE,
+      `<link id="dm-preload" rel="modulepreload" href="/build/${appChunk}">\n    <script type="module" src="/build/bundle.js"></script>`
+    );
+  }
   fs.writeFileSync(INDEX, next);
-  console.log(`inline-css: inlined ${(Buffer.byteLength(css) / 1024).toFixed(1)} KiB into index.html`);
+  console.log(`inline-css: inlined ${(Buffer.byteLength(css) / 1024).toFixed(1)} KiB into index.html` + (appChunk ? ` (+ modulepreload ${appChunk})` : ''));
 }
 
 main();

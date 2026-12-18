@@ -1,10 +1,73 @@
 <script>
+  import { onMount } from 'svelte';
+
   export let showIters = 2048;
   export let showMode = 'PT';
   export let showTiming = '…';
   export let coloring = 'smooth';
   export let onBumpIters = (_dir) => {};
   export let onColoringChange = () => {};
+
+  let hudEl;
+  let hudText = '';
+  let measureCtx;
+
+  $: hudLabel = `${showMode}:${showTiming}`;
+
+  /** ` 12ms cpu + 34ms gpu` → `12ms+34ms` (already-compact strings stay put). */
+  function compactTiming(timing) {
+    return String(timing)
+      .replace(/\s*cpu\s*\+\s*/i, '+')
+      .replace(/\s*cpu\s*$/i, '')
+      .replace(/\s*gpu\s*$/i, '')
+      .replace(/\s+/g, '')
+      .trim();
+  }
+
+  function textWidth(text, font) {
+    if (typeof document === 'undefined') return 0;
+    if (!measureCtx) measureCtx = document.createElement('canvas').getContext('2d');
+    measureCtx.font = font;
+    return measureCtx.measureText(text).width;
+  }
+
+  /**
+   * When the status line is narrower than the label, keep the tail:
+   * `BLA:12ms+34ms` → `…A:12ms+34ms`.
+   */
+  function fitHudLabel(full) {
+    if (!hudEl || typeof getComputedStyle !== 'function') return full;
+    const max = hudEl.clientWidth;
+    if (max <= 0) return full;
+    const cs = getComputedStyle(hudEl);
+    const font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+    if (textWidth(full, font) <= max) return full;
+    const compact = `${showMode}:${compactTiming(showTiming)}`;
+    if (textWidth(compact, font) <= max) return compact;
+    const ell = '…';
+    let lo = 0;
+    let hi = compact.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (textWidth(ell + compact.slice(mid), font) <= max) hi = mid;
+      else lo = mid + 1;
+    }
+    return lo >= compact.length ? ell : ell + compact.slice(lo);
+  }
+
+  function updateHudText() {
+    hudText = fitHudLabel(hudLabel);
+  }
+
+  $: hudLabel, hudEl, updateHudText();
+
+  onMount(() => {
+    updateHudText();
+    if (typeof ResizeObserver !== 'function' || !hudEl) return undefined;
+    const ro = new ResizeObserver(() => updateHudText());
+    ro.observe(hudEl);
+    return () => ro.disconnect();
+  });
 
   /** Phones/tablets: round (21k). Desktop: one decimal (21.4k). */
   function isCompactItersUi() {
@@ -56,7 +119,7 @@
     </select>
   </div>
 
-  <div class="hud" title="Algorithm mode and last frame timing">{showMode}:{showTiming}</div>
+  <div class="hud" title={hudLabel} bind:this={hudEl}>{hudText}</div>
   <a
     class="github"
     rel="noopener"
@@ -163,10 +226,9 @@
     min-width: 0;
     overflow: hidden;
     white-space: nowrap;
-    text-overflow: ellipsis;
+    text-align: right;
     font: 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
     pointer-events: none;
-    text-align: right;
   }
 
   a.github {

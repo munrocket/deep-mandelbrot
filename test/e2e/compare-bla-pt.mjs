@@ -29,7 +29,7 @@ const ONLY = onlyIds(arg('only', ''));
 let timingsCache = null;
 function readTiming(id, mode) {
   if (!timingsCache) {
-    const p = path.join(DIR, 'timings.json');
+    const p = path.join(__dirname, 'timings.json');
     if (!fs.existsSync(p)) {
       timingsCache = {};
     } else {

@@ -44,7 +44,7 @@ const MAX_ITERS_ARG = arg('max-iters', null);
 const ONLY = onlyIds(arg('only', ''));
 
 function loadTimings() {
-  const p = path.join(DIR, 'timings.json');
+  const p = path.join(ROOT, 'test/e2e/timings.json');
   if (!fs.existsSync(p)) return {};
   try {
     const data = JSON.parse(fs.readFileSync(p, 'utf8'));

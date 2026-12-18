@@ -12,15 +12,15 @@
  * Progressive 16→4→1: tiled strip submits (computePassAsync) so mobile
  * watchdogs can fence between strips and cancel mid-pass on rapid taps.
  * reusePrev copies every 4th texel from the coarser pass (1/16).
- * skipInterior: 3×3 eroded coarse mask fills safe interiors without PT.
+ * skipInterior: 8 coarse perimeter taps fill safe interiors without PT.
  * reuseEscaped: copy exterior from prev_screen when only imax grew.
  *
  * Transition: VS forward_clip places quads. Zoom-in: prev under, new over.
  * Zoom-out: new under, prev over (old view shrinks as inset).
  */
 import {
-  buildShaders,
-  buildTinyZExtShaders,
+  buildComputeVariant,
+  buildPresentShader,
   EXTENDED_SCALE_THRESHOLD,
   F32EI_DEPTH_THRESHOLD,
   WORKGROUP_X,
@@ -199,224 +199,155 @@ export async function createRenderer(canvas, opts = {}) {
     colorSpace = 'srgb';
   }
 
-  let coloringId = DEFAULT_COLORING;
-  let built = buildShaders(coloringId, { f16: hasF16 });
+  let coloringId = resolveColoring(opts.coloring || DEFAULT_COLORING).id;
+  let presentPipeline = null;
+  const computePipelines = new Map();
+  const computePipelinePromises = new Map();
 
-  let computeModule;
-  let computeModuleExt;
-  let computeModuleExtF16;
-  let computeModulePt;
-  let computeModulePtExt;
-  let computeModulePtExtF16;
-  let computeModuleScout;
-  let computeModuleScoutExt;
-  let computeModuleScoutExtF16;
-  let computeModuleScoutPt;
-  let computeModuleScoutPtExt;
-  let computeModuleScoutPtExtF16;
-  let presentModule;
-  let computePipeline;
-  let computePipelineExt;
-  let computePipelineExtF16;
-  let computePipelinePt;
-  let computePipelinePtExt;
-  let computePipelinePtExtF16;
-  let computePipelineScout;
-  let computePipelineScoutExt;
-  let computePipelineScoutExtF16;
-  let computePipelineScoutPt;
-  let computePipelineScoutPtExt;
-  let computePipelineScoutPtExtF16;
-  let presentPipeline;
-
-  // Lazily compiled extended f32ei tiny-Z pipelines: only built when an orbit
-  // actually contains tiny samples (0 < |Z_m| < 2^-124, auto past 1e-151 or ?tinyz).
-  let tinyZColoringId = null;
-  let tinyZPipelines = null;
-  let tinyZPromise = null;
-
-  function buildTinyZModules(id) {
-    const sh = buildTinyZExtShaders(id);
-    return {
-      ext: device.createShaderModule({ code: sh.computeExt }),
-      ptExt: device.createShaderModule({ code: sh.computePtExt }),
-      scoutExt: device.createShaderModule({ code: sh.computeScoutExt }),
-      scoutPtExt: device.createShaderModule({ code: sh.computeScoutPtExt }),
-    };
+  function computePipeKey(id, extended, extF16, scout, useBla, tinyz) {
+    return `${id}|${scout ? 's' : 'p'}|${useBla ? 'b' : 't'}|${extended ? (extF16 ? 'h' : 'i') : '0'}|${extended && tinyz ? 'z' : '0'}`;
   }
 
-  async function ensureTinyZPipelines() {
-    if (tinyZPipelines && tinyZColoringId === coloringId) return tinyZPipelines;
-    if (tinyZPromise && tinyZColoringId === coloringId) return tinyZPromise;
-    const targetId = coloringId;
-    tinyZColoringId = targetId;
-    tinyZPromise = (async () => {
+  async function formatCompilationMsgs(mod) {
+    try {
+      const info = await mod.getCompilationInfo();
+      return info.messages
+        .filter((m) => m.type !== 'info')
+        .map((m) => `${m.type}: ${m.message} @${m.lineNum}:${m.linePos}`)
+        .join('\n');
+    } catch {
+      return '';
+    }
+  }
+
+  async function compilePresentPipeline(id) {
+    const pres = buildPresentShader(id);
+    device.pushErrorScope('validation');
+    const mod = device.createShaderModule({ code: pres.present });
+    const pipe = await device.createRenderPipelineAsync({
+      layout: 'auto',
+      vertex: { module: mod, entryPoint: 'vs_quad' },
+      fragment: {
+        module: mod,
+        entryPoint: 'fs_present',
+        targets: [{ format }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
+    const err = await device.popErrorScope();
+    if (err) {
+      const msgs = await formatCompilationMsgs(mod);
+      throw new Error(
+        `Invalid present ShaderModule / pipeline: ${err.message}`
+        + (msgs ? `\n${msgs}` : ''),
+      );
+    }
+    return pipe;
+  }
+
+  async function ensureComputePipeline(extended, extF16, scout, useBla, tinyz = false) {
+    const id = coloringId;
+    const useF16 = !!(extended && !tinyz && extF16 && hasF16);
+    const useTz = !!(extended && tinyz);
+    const key = computePipeKey(id, extended, useF16, scout, useBla, useTz);
+    const existing = computePipelines.get(key);
+    if (existing) return existing;
+    const inflight = computePipelinePromises.get(key);
+    if (inflight) return inflight;
+
+    const promise = (async () => {
       device.pushErrorScope('validation');
-      const m = buildTinyZModules(targetId);
-      const mk = (mod) => device.createComputePipelineAsync({
+      const code = buildComputeVariant(id, {
+        ext: extended,
+        f16: useF16,
+        scout,
+        bla: useBla,
+        tinyz: useTz,
+      });
+      const mod = device.createShaderModule({ code });
+      const pipe = await device.createComputePipelineAsync({
         layout: 'auto',
         compute: { module: mod, entryPoint: 'cs_main' },
       });
-      const [ext, ptExt, scoutExt, scoutPtExt] = await Promise.all([
-        mk(m.ext), mk(m.ptExt), mk(m.scoutExt), mk(m.scoutPtExt),
-      ]);
       const err = await device.popErrorScope();
       if (err) {
-        if (tinyZColoringId === targetId) {
-          tinyZPromise = null;
-          tinyZColoringId = null;
-        }
-        throw new Error(`Invalid tiny-Z ShaderModule / pipeline: ${err.message}`);
+        computePipelinePromises.delete(key);
+        const msgs = await formatCompilationMsgs(mod);
+        throw new Error(
+          `Invalid compute ShaderModule / pipeline (${key}): ${err.message}`
+          + (msgs ? `\n${msgs}` : ''),
+        );
       }
-      const pipes = { ext, ptExt, scoutExt, scoutPtExt };
-      if (coloringId === targetId) {
-        tinyZPipelines = pipes;
+      if (coloringId === id) {
+        computePipelines.set(key, pipe);
       }
-      return pipes;
+      return pipe;
     })();
-    return tinyZPromise;
+    computePipelinePromises.set(key, promise);
+    return promise;
   }
 
-  function ensureTinyZPipelinesSync() {
-    if (tinyZPipelines && tinyZColoringId === coloringId) return tinyZPipelines;
-    const m = buildTinyZModules(coloringId);
-    const mk = (mod) => device.createComputePipeline({
+  function getComputePipelineSync(extended, extF16, scout, useBla, tinyz = false) {
+    const id = coloringId;
+    const useF16 = !!(extended && !tinyz && extF16 && hasF16);
+    const useTz = !!(extended && tinyz);
+    const key = computePipeKey(id, extended, useF16, scout, useBla, useTz);
+    let pipe = computePipelines.get(key);
+    if (pipe) return pipe;
+    const code = buildComputeVariant(id, {
+      ext: extended,
+      f16: useF16,
+      scout,
+      bla: useBla,
+      tinyz: useTz,
+    });
+    const mod = device.createShaderModule({ code });
+    pipe = device.createComputePipeline({
       layout: 'auto',
       compute: { module: mod, entryPoint: 'cs_main' },
     });
-    tinyZColoringId = coloringId;
-    tinyZPipelines = {
-      ext: mk(m.ext),
-      ptExt: mk(m.ptExt),
-      scoutExt: mk(m.scoutExt),
-      scoutPtExt: mk(m.scoutPtExt),
-    };
-    tinyZPromise = Promise.resolve(tinyZPipelines);
-    return tinyZPipelines;
+    computePipelines.set(key, pipe);
+    computePipelinePromises.set(key, Promise.resolve(pipe));
+    return pipe;
   }
 
-  function frameNeedsTinyZ(frame) {
-    if (!frame || !frame.orbit || !frame.orbit.hasTinyZ) return false;
-    // Sub-f64 σ is already past the f32ei gate; normalized size is O(1).
-    if (frame.sigma && frame.sigma.m) return true;
-    const hx = frame.size ? frame.size[0] : 1;
-    const hy = frame.size ? frame.size[1] : 1;
-    const scale = frame.pixelScale != null
-      ? frame.pixelScale
-      : Math.max(Math.abs(hx), Math.abs(hy), 1e-300);
-    return useExtendedScale(scale);
+  function classifyFramePipeline(frame, opts = {}) {
+    const subF64 = !!(frame && frame.sigma && frame.sigma.m);
+    const hx = frame && frame.size ? frame.size[0] : 1;
+    const hy = frame && frame.size ? frame.size[1] : 1;
+    const scale = subF64
+      ? 0
+      : (frame && frame.pixelScale != null
+        ? frame.pixelScale
+        : Math.max(Math.abs(hx), Math.abs(hy), 1e-300));
+    const extended = subF64 || useExtendedScale(scale);
+    const hasTinyZ = extended && !!(frame && frame.orbit && frame.orbit.hasTinyZ);
+    const extF16 = !hasTinyZ && !subF64 && useF32ehExp(scale, hasF16);
+    const hasBla = !!(
+      frame
+      && frame.blaBuffer instanceof Float32Array
+      && frame.blaBuffer.byteLength >= 16
+      && new Uint32Array(frame.blaBuffer.buffer, frame.blaBuffer.byteOffset, 2)[1] > 0
+    );
+    const scout = !!(opts && (opts.scout || opts.trackWinner));
+    return { extended, extF16, scout, hasBla, hasTinyZ };
+  }
+
+  /** Pre-compile the exact single compute pipeline needed for a pass (keeps compile out of gpuMs). */
+  async function ensurePipelineForFrame(frame, opts = {}) {
+    const c = classifyFramePipeline(frame, opts);
+    await ensureComputePipeline(c.extended, c.extF16, c.scout, c.hasBla, c.hasTinyZ);
   }
 
   async function ensureTinyZ(frame) {
-    if (!frameNeedsTinyZ(frame)) return;
-    await ensureTinyZPipelines();
+    await ensurePipelineForFrame(frame, { scout: true, trackWinner: true });
   }
 
-  async function rebuildPipelines(nextBuilt) {
-    device.pushErrorScope('validation');
-    computeModule = device.createShaderModule({ code: nextBuilt.compute });
-    computeModuleExt = device.createShaderModule({ code: nextBuilt.computeExt });
-    computeModuleExtF16 = nextBuilt.computeExtF16
-      ? device.createShaderModule({ code: nextBuilt.computeExtF16 })
-      : null;
-    computeModulePt = device.createShaderModule({ code: nextBuilt.computePt });
-    computeModulePtExt = device.createShaderModule({ code: nextBuilt.computePtExt });
-    computeModulePtExtF16 = nextBuilt.computePtExtF16
-      ? device.createShaderModule({ code: nextBuilt.computePtExtF16 })
-      : null;
-    computeModuleScout = device.createShaderModule({ code: nextBuilt.computeScout });
-    computeModuleScoutExt = device.createShaderModule({ code: nextBuilt.computeScoutExt });
-    computeModuleScoutExtF16 = nextBuilt.computeScoutExtF16
-      ? device.createShaderModule({ code: nextBuilt.computeScoutExtF16 })
-      : null;
-    computeModuleScoutPt = device.createShaderModule({ code: nextBuilt.computeScoutPt });
-    computeModuleScoutPtExt = device.createShaderModule({ code: nextBuilt.computeScoutPtExt });
-    computeModuleScoutPtExtF16 = nextBuilt.computeScoutPtExtF16
-      ? device.createShaderModule({ code: nextBuilt.computeScoutPtExtF16 })
-      : null;
-    presentModule = device.createShaderModule({ code: nextBuilt.present });
-
-    const mkCompute = (mod) => (mod
-      ? device.createComputePipelineAsync({
-        layout: 'auto',
-        compute: { module: mod, entryPoint: 'cs_main' },
-      })
-      : Promise.resolve(null));
-
-    [
-      computePipeline,
-      computePipelineExt,
-      computePipelineExtF16,
-      computePipelinePt,
-      computePipelinePtExt,
-      computePipelinePtExtF16,
-      computePipelineScout,
-      computePipelineScoutExt,
-      computePipelineScoutExtF16,
-      computePipelineScoutPt,
-      computePipelineScoutPtExt,
-      computePipelineScoutPtExtF16,
-      presentPipeline,
-    ] = await Promise.all([
-      mkCompute(computeModule),
-      mkCompute(computeModuleExt),
-      mkCompute(computeModuleExtF16),
-      mkCompute(computeModulePt),
-      mkCompute(computeModulePtExt),
-      mkCompute(computeModulePtExtF16),
-      mkCompute(computeModuleScout),
-      mkCompute(computeModuleScoutExt),
-      mkCompute(computeModuleScoutExtF16),
-      mkCompute(computeModuleScoutPt),
-      mkCompute(computeModuleScoutPtExt),
-      mkCompute(computeModuleScoutPtExtF16),
-      device.createRenderPipelineAsync({
-        layout: 'auto',
-        vertex: { module: presentModule, entryPoint: 'vs_quad' },
-        fragment: {
-          module: presentModule,
-          entryPoint: 'fs_present',
-          targets: [{ format }],
-        },
-        primitive: { topology: 'triangle-list' },
-      }),
-    ]);
-
-    const pipelineErr = await device.popErrorScope();
-    const modules = [
-      computeModule, computeModuleExt,
-      computeModulePt, computeModulePtExt,
-      computeModuleScout, computeModuleScoutExt,
-      computeModuleScoutPt, computeModuleScoutPtExt,
-      presentModule,
-    ];
-    if (computeModuleExtF16) modules.push(computeModuleExtF16);
-    if (computeModulePtExtF16) modules.push(computeModulePtExtF16);
-    if (computeModuleScoutExtF16) modules.push(computeModuleScoutExtF16);
-    if (computeModuleScoutPtExtF16) modules.push(computeModuleScoutPtExtF16);
-    const infos = await Promise.all(modules.map((m) => m.getCompilationInfo()));
-    const shaderMsgs = infos
-      .flatMap((info) => info.messages)
-      .filter((m) => m.type !== 'info')
-      .map((m) => `${m.type}: ${m.message} @${m.lineNum}:${m.linePos}`)
-      .join('\n');
-    if (pipelineErr) {
-      throw new Error(
-        `Invalid ShaderModule / pipeline: ${pipelineErr.message}`
-        + (shaderMsgs ? `\n${shaderMsgs}` : ''),
-      );
-    }
-    if (shaderMsgs) {
-      console.warn('WGSL compilation messages:\n' + shaderMsgs);
-    }
+  function pipelineForPass(extended, extF16, scout, useBla, tinyz = false) {
+    return getComputePipelineSync(extended, extF16, scout, useBla, tinyz);
   }
 
-  function pipelineForPass(extended, scale, scout, useBla, tinyz = false) {
-    const extF16 = extended && !tinyz && useF32ehExp(scale, hasF16);
-    return computePipelineFor(extended, extF16, scout, useBla, tinyz);
-  }
-
-  await rebuildPipelines(built);
+  presentPipeline = await compilePresentPipeline(coloringId);
 
   // Two compute UBO slots so batched 4+1 can share one submit with distinct uniforms.
   const computeUniformBuffers = Array.from({ length: COMPUTE_UNIFORM_SLOTS }, () =>
@@ -538,13 +469,10 @@ export async function createRenderer(canvas, opts = {}) {
     if (next.id === coloringId) {
       return { id: coloringId, format: GBUFFER_FORMAT, changed: false };
     }
-    const nextBuilt = buildShaders(next.id, { f16: hasF16 });
-    await rebuildPipelines(nextBuilt);
-    built = nextBuilt;
-    coloringId = nextBuilt.id;
-    tinyZPipelines = null;
-    tinyZColoringId = null;
-    tinyZPromise = null;
+    presentPipeline = await compilePresentPipeline(next.id);
+    coloringId = next.id;
+    computePipelines.clear();
+    computePipelinePromises.clear();
     clearBindGroupCaches();
     const keepW = canvasW || configuredW;
     const keepH = canvasH || configuredH;
@@ -960,6 +888,10 @@ export async function createRenderer(canvas, opts = {}) {
    * Returns f64; may be ~1e-38 — only used before dividing by disp hx.
    */
   function centerDelta(baked, disp) {
+    if (baked === disp) return [0, 0];
+    if (baked.xBd != null && baked.xBd === disp.xBd && baked.yBd != null && baked.yBd === disp.yBd) {
+      return [0, 0];
+    }
     const hx = Math.min(
       Math.abs(disp.hx != null ? disp.hx : 1),
       Math.abs(baked.hx != null ? baked.hx : 1),
@@ -973,11 +905,17 @@ export async function createRenderer(canvas, opts = {}) {
     return [toNumber(sub(bx, dx, r)), toNumber(sub(by, dy, r))];
   }
 
+  const IDENTITY_FORWARD_MAP = { mapMat: [1, 0, 0, 1], mapOff: [0, 0] };
+  const forwardMapCache = [null, null];
+
   /**
    * Forward map as O(1) clip affine in f64: clip = M·a + off.
    * Absolute hx ~1e-38 must not enter f32 uniforms (underflow → wrong verts).
    */
   function buildForwardMap(baked, disp, aspect) {
+    if (baked === disp && (disp.hx == null || disp.hx > 0) && (disp.hy == null || disp.hy > 0)) {
+      return IDENTITY_FORWARD_MAP;
+    }
     const asp = Math.max(aspect > 0 ? aspect : 1, 1e-6);
     const dHx = disp.hx != null && Number.isFinite(disp.hx) && disp.hx !== 0 ? disp.hx : 1;
     const bHx = baked.hx != null && Number.isFinite(baked.hx) && baked.hx !== 0 ? baked.hx : dHx;
@@ -1026,7 +964,31 @@ export async function createRenderer(canvas, opts = {}) {
   }) {
     const disp = displayAim || { x: 0, y: 0, hx: 1, phi: 0 };
     const baked = bakedAim || disp;
-    const { mapMat, mapOff } = buildForwardMap(baked, disp, aspect);
+    const slot = buffer === presentUniformBuffer1 ? 1 : 0;
+    const cached = forwardMapCache[slot];
+    let fm;
+    if (
+      cached
+      && cached.baked === baked
+      && cached.disp === disp
+      && cached.aspect === aspect
+      && cached.bHx === baked.hx && cached.bHy === baked.hy && cached.bPhi === baked.phi
+      && cached.dHx === disp.hx && cached.dHy === disp.hy && cached.dPhi === disp.phi
+      && cached.bx === baked.xBd && cached.by === baked.yBd
+      && cached.dx === disp.xBd && cached.dy === disp.yBd
+    ) {
+      fm = cached.fm;
+    } else {
+      fm = buildForwardMap(baked, disp, aspect);
+      forwardMapCache[slot] = {
+        baked, disp, aspect,
+        bHx: baked.hx, bHy: baked.hy, bPhi: baked.phi,
+        dHx: disp.hx, dHy: disp.hy, dPhi: disp.phi,
+        bx: baked.xBd, by: baked.yBd, dx: disp.xBd, dy: disp.yBd,
+        fm,
+      };
+    }
+    const { mapMat, mapOff } = fm;
     presentUniformF32[0] = time || 0;
     presentUniformU32[1] = discardEmpty ? 1 : 0;
     presentUniformF32[2] = contentScale ? contentScale[0] : 1;
@@ -1067,37 +1029,10 @@ export async function createRenderer(canvas, opts = {}) {
     pendingScreenClear = false;
   }
 
-  function computePipelineFor(extended, extF16, scout, useBla, tinyz = false) {
-    if (extended && tinyz) {
-      const tz = (tinyZPipelines && tinyZColoringId === coloringId)
-        ? tinyZPipelines
-        : ensureTinyZPipelinesSync();
-      if (useBla) return scout ? tz.scoutExt : tz.ext;
-      return scout ? tz.scoutPtExt : tz.ptExt;
-    }
-    if (useBla) {
-      if (!extended) return scout ? computePipelineScout : computePipeline;
-      if (scout) {
-        return extF16 && computePipelineScoutExtF16
-          ? computePipelineScoutExtF16
-          : computePipelineScoutExt;
-      }
-      return extF16 && computePipelineExtF16 ? computePipelineExtF16 : computePipelineExt;
-    }
-    if (!extended) return scout ? computePipelineScoutPt : computePipelinePt;
-    if (scout) {
-      return extF16 && computePipelineScoutPtExtF16
-        ? computePipelineScoutPtExtF16
-        : computePipelineScoutPtExt;
-    }
-    return extF16 && computePipelinePtExtF16 ? computePipelinePtExtF16 : computePipelinePtExt;
-  }
-
-  /** @returns {[GPUBindGroup, GPUBindGroup, GPUBindGroup]} */
   function getComputeBindGroups(extended, extF16, storeView, prevView, lastFrameView, uboSlot, scout = false, useBla = true, tinyz = false) {
     const slot = uboSlot % COMPUTE_UNIFORM_SLOTS;
-    const pipeKey = `${scout ? 's' : 'p'}|${useBla ? 'b' : 't'}|${extended ? (extF16 ? 'h' : 'i') : '0'}|${extended && tinyz ? 'z' : '0'}`;
-    const pipeline = computePipelineFor(extended, extF16, scout, useBla, tinyz);
+    const pipeKey = computePipeKey(coloringId, extended, extF16, scout, useBla, tinyz);
+    const pipeline = getComputePipelineSync(extended, extF16, scout, useBla, tinyz);
 
     const key0 = `${pipeKey}|${viewCacheId(storeView)}|${slot}`;
     let bg0 = computeBgCache0.get(key0);
@@ -1318,7 +1253,7 @@ export async function createRenderer(canvas, opts = {}) {
     const pass = passDesc
       ? encoder.beginComputePass(passDesc)
       : encoder.beginComputePass();
-    pass.setPipeline(pipelineForPass(prep.extended, prep.scale, useScoutPipe, prep.hasBla, prep.hasTinyZ));
+    pass.setPipeline(pipelineForPass(prep.extended, prep.extF16, useScoutPipe, prep.hasBla, prep.hasTinyZ));
     pass.setBindGroup(0, bg0);
     pass.setBindGroup(1, bg1);
     pass.setBindGroup(2, bg2);
@@ -1370,9 +1305,9 @@ export async function createRenderer(canvas, opts = {}) {
   /**
    * Initial strip height sized by pixel×iter work so GPUs stay saturated.
    * Mobile stays conservative so Metal/Android watchdogs fence frequently;
-   * desktop uses larger tiles and multiplicative growth.
+   * desktop uses larger tiles and scales up when BLA skips most iterations.
    */
-  function tileRowsForPass(width, height, imax, stride) {
+  function tileRowsForPass(width, height, imax, stride, hasBla = false) {
     const w = Math.max(1, width);
     const h = Math.max(1, height);
     const pixels = w * h;
@@ -1391,9 +1326,11 @@ export async function createRenderer(canvas, opts = {}) {
     } else {
       // Desktop: keep small passes (e.g. 160x120 or coarse) in 1-2 submits so
       // GPU shader cores reach full occupancy instead of stalling on 8-row strips.
+      // BLA skips ~95%+ of iterations, so allow larger tiles before splitting.
+      const blaFactor = hasBla ? 16 : 1;
       const totalWork = pixels * iter;
-      if (pixels <= 65536 && totalWork <= 1.6e10) return h;
-      const targetWork = stride >= 4 ? 6e9 : 3e9;
+      if (pixels <= 65536 && totalWork <= 1.6e10 * blaFactor) return h;
+      const targetWork = (stride >= 4 ? 6e9 : 3e9) * blaFactor;
       rows = Math.floor(targetWork / Math.max(1, w * iter));
       // Guarantee >= ~128 workgroups (8192 px) per tile where height allows.
       const minRowsForOcc = Math.ceil(8192 / w);
@@ -1444,7 +1381,7 @@ export async function createRenderer(canvas, opts = {}) {
    * Dispatch one progressive (or scout) compute pass (single submit, no tiling).
    * Prefer computePassAsync for interactive progressive frames on mobile.
    * Progressive: with reusePrev, every 4th texel copies from coarser (1/16).
-   * skipInterior (default on with reusePrev): 3×3 eroded coarse mask skips PT.
+   * skipInterior (default on with reusePrev): 8 coarse perimeter taps skip PT.
    * reuseEscaped: copy exterior from prev_screen (iters-only refine).
    * Scout writes the same coarse_16 texture (winner atomics only need the pass).
    */
@@ -1471,10 +1408,8 @@ export async function createRenderer(canvas, opts = {}) {
    */
   async function computePassAsync(frame, opts = {}, shouldContinue = null) {
     assertDeviceAlive();
-    if (frameNeedsTinyZ(frame)) {
-      await ensureTinyZPipelines();
-      assertDeviceAlive();
-    }
+    await ensurePipelineForFrame(frame, opts);
+    assertDeviceAlive();
     const display = configureDisplay();
     if (display.width < 1 || display.height < 1) {
       return {
@@ -1494,7 +1429,12 @@ export async function createRenderer(canvas, opts = {}) {
       ? Math.max(1, Math.min(SCOUT_IMAX_CAP, frame.imax | 0))
       : Math.max(1, frame.imax | 0);
     const strideHint = scout ? 16 : (opts.stride | 0 || 1);
-    let tileH = tileRowsForPass(width, height, imax, strideHint);
+    const hasBla = !!(
+      frame.blaBuffer instanceof Float32Array
+      && frame.blaBuffer.byteLength >= 16
+      && new Uint32Array(frame.blaBuffer.buffer, frame.blaBuffer.byteOffset, 2)[1] > 0
+    );
+    let tileH = tileRowsForPass(width, height, imax, strideHint, hasBla);
     let tileW = tileColsForPass(width, tileH, imax);
     const mobile = isCoarsePointer();
     // Soft CB budget. Exceed → shrink; under 40% → grow multiplicatively.
@@ -1932,6 +1872,7 @@ export async function createRenderer(canvas, opts = {}) {
     finishPass,
     beginProgressive,
     commitPrevScreen,
+    ensurePipelineForFrame,
     ensureTinyZ,
     scout,
     present,

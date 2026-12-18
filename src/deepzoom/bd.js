@@ -3,8 +3,7 @@
  * Floating-point style: round to significant digits with half-even.
  */
 import {
-  add as bdAdd,
-  subtract as bdSub,
+  subtract,
   multiplyFloating,
   divideFloating,
   compare,
@@ -39,6 +38,51 @@ function withDivex(x, divex) {
 
 function mantissaBits(digits) {
   return Math.ceil(Math.max(2, digits | 0) * LOG2_10) + 16;
+}
+
+const HEX_LEAD_BITS = {
+  '0': 0, '1': 1, '2': 2, '3': 2, '4': 3, '5': 3, '6': 3, '7': 3,
+  '8': 4, '9': 4, a: 4, b: 4, c: 4, d: 4, e: 4, f: 4,
+};
+
+function bitLengthBigInt(mag) {
+  if (mag === 0n) return 0;
+  const hex = mag.toString(16);
+  return ((hex.length - 1) << 2) + HEX_LEAD_BITS[hex[0]];
+}
+
+function shiftRightRoundHalfEven(k, shift) {
+  if (shift <= 0) return k;
+  const neg = k < 0n;
+  const mag = neg ? -k : k;
+  const s = BigInt(shift);
+  let q = mag >> s;
+  const halfBit = 1n << (s - 1n);
+  const rem = mag & ((1n << s) - 1n);
+  if (rem > halfBit || (rem === halfBit && (q & 1n) === 1n)) {
+    q += 1n;
+  }
+  return neg ? -q : q;
+}
+
+/**
+ * Round a binary fixed-point BigDecimal (k * 2^-divex) to `digits` significant
+ * decimal digits in binary (~mantissaBits(digits) bits) without decimal string
+ * round-trips. Keeps exact binary precision for arithmetic while formatBD()
+ * still formats to `sig` decimal digits on demand.
+ */
+function roundBinary(k, divex, digits) {
+  const sig = Math.max(2, digits | 0);
+  const keepBits = mantissaBits(sig);
+  if (k === 0n) return wrap({ bigint: 0n, divex: Math.min(divex, keepBits) }, sig);
+  const mag = k < 0n ? -k : k;
+  const bl = bitLengthBigInt(mag);
+  if (bl > keepBits && divex > 0) {
+    const shift = Math.min(bl - keepBits, divex);
+    k = shiftRightRoundHalfEven(k, shift);
+    divex -= shift;
+  }
+  return wrap({ bigint: k, divex }, sig);
 }
 
 function pow10(n) {
@@ -353,18 +397,30 @@ export function bd(v) {
 
 export function add(a, b, r) {
   const d = digitsOf(r);
-  const bits = Math.max(a.divex, b.divex, mantissaBits(d) + 8);
-  const aa = withDivex(a, bits);
-  const bb = withDivex(b, bits);
-  return roundSignificant(bdAdd(aa, bb), d);
+  let ai = a.bigint;
+  let bi = b.bigint;
+  let divex = a.divex;
+  if (b.divex > divex) {
+    ai <<= BigInt(b.divex - divex);
+    divex = b.divex;
+  } else if (divex > b.divex) {
+    bi <<= BigInt(divex - b.divex);
+  }
+  return roundBinary(ai + bi, divex, d);
 }
 
 export function sub(a, b, r) {
   const d = digitsOf(r);
-  const bits = Math.max(a.divex, b.divex, mantissaBits(d) + 8);
-  const aa = withDivex(a, bits);
-  const bb = withDivex(b, bits);
-  return roundSignificant(bdSub(aa, bb), d);
+  let ai = a.bigint;
+  let bi = b.bigint;
+  let divex = a.divex;
+  if (b.divex > divex) {
+    ai <<= BigInt(b.divex - divex);
+    divex = b.divex;
+  } else if (divex > b.divex) {
+    bi <<= BigInt(divex - b.divex);
+  }
+  return roundBinary(ai - bi, divex, d);
 }
 
 export function mul(a, b, r) {
@@ -373,7 +429,8 @@ export function mul(a, b, r) {
   const bits = mantissaBits(d);
   const aa = withDivex(a, Math.max(a.divex, bits));
   const bb = withDivex(b, Math.max(b.divex, bits));
-  return roundSignificant(multiplyFloating(aa, bb, bits), d);
+  const prod = multiplyFloating(aa, bb, bits);
+  return roundBinary(prod.bigint, prod.divex, d);
 }
 
 export function div(a, b, r) {
@@ -383,7 +440,8 @@ export function div(a, b, r) {
   const bits = mantissaBits(d);
   const aa = withDivex(a, Math.max(a.divex, bits));
   const bb = withDivex(b, Math.max(b.divex, bits));
-  return roundSignificant(divideFloating(aa, bb, bits), d);
+  const quot = divideFloating(aa, bb, bits);
+  return roundBinary(quot.bigint, quot.divex, d);
 }
 
 export function cmp(a, b) {
@@ -394,7 +452,7 @@ function bdToNumberSafe(x) {
   if (x.bigint === 0n) return 0;
   const neg = x.bigint < 0n;
   const mag = neg ? -x.bigint : x.bigint;
-  const bl = mag.toString(2).length;
+  const bl = bitLengthBigInt(mag);
   const drop = bl > 53 ? bl - 53 : 0;
   const sig = drop ? mag >> BigInt(drop) : mag;
   const exp2 = drop - x.divex;
@@ -426,7 +484,7 @@ export function bdFrexp(v) {
   if (x.bigint === 0n) return { m: 0, e: 0 };
   const neg = x.bigint < 0n;
   const mag = neg ? -x.bigint : x.bigint;
-  const bl = mag.toString(2).length;
+  const bl = bitLengthBigInt(mag);
   const keep = Math.min(53, bl);
   const drop = bl - keep;
   const sig = drop > 0 ? mag >> BigInt(drop) : mag;

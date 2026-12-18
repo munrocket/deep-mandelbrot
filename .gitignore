@@ -3,6 +3,5 @@ public/build
 reference
 .certs
 .DS_Store
-# Regenerated goldens — keep timings.json in git for BLA↔PT speed gates
+# Regenerated goldens. timings.json stays tracked at test/e2e/timings.json
 test/e2e/screenshots/*
-!test/e2e/screenshots/timings.json

@@ -8,7 +8,7 @@
  * Options:
  *   --base=https://localhost:8443
  *   --out=test/e2e/screenshots
- *   --only=l1-spine,l4-spine   (exact ids)
+ *   --only=l1-spine,l4-spine-interior   (exact ids)
  *   --only=l1                  (band shorthand → all L1 fixtures)
  *   --modes=BLA,PT          (default: both for normal fixtures; BLA-only if expectedBlack)
  *   --browser=chrome|safari (default: chrome; safari uses system Safari + safaridriver)
@@ -67,6 +67,7 @@ function captureUrl(base, f, mode) {
 
 const BASE = arg('base', process.env.FIXTURE_BASE || 'https://localhost:8443');
 const OUT_DIR = path.resolve(ROOT, arg('out', 'test/e2e/screenshots'));
+const TIMINGS_PATH = path.join(__dirname, 'timings.json');
 const ONLY = onlyIds(arg('only', '') || '');
 const MODES_ARG = arg('modes', null);
 const HEADED = Boolean(arg('headed', false));
@@ -363,7 +364,7 @@ async function captureOne(session, fixture, mode) {
     console.warn(`  skip write (unexpected black): ${filename}  ${meta}`);
     return {
       id,
-      scale: String(fixture.scale),
+      scale: fixture.scale,
       filename,
       width: raw.width,
       height: raw.height,
@@ -391,7 +392,7 @@ async function captureOne(session, fixture, mode) {
     console.warn(`  skip write (flat exterior): ${filename}  ${meta}`);
     return {
       id,
-      scale: String(fixture.scale),
+      scale: fixture.scale,
       filename,
       width: raw.width,
       height: raw.height,
@@ -427,7 +428,7 @@ async function captureOne(session, fixture, mode) {
 
   return {
     id,
-    scale: String(fixture.scale),
+    scale: fixture.scale,
     filename,
     width: raw.width,
     height: raw.height,
@@ -451,15 +452,35 @@ async function captureOne(session, fixture, mode) {
   };
 }
 
+/** Fixture-list order, then any leftover ids. */
+function sortTimings(timings) {
+  const order = new Map(allFixtures.map((f, i) => [f.id, i]));
+  const sorted = {};
+  const ids = Object.keys(timings).sort((a, b) => {
+    const ia = order.has(a) ? order.get(a) : Number.POSITIVE_INFINITY;
+    const ib = order.has(b) ? order.get(b) : Number.POSITIVE_INFINITY;
+    if (ia !== ib) return ia - ib;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+  for (const id of ids) sorted[id] = timings[id];
+  return sorted;
+}
+
 function loadTimings() {
-  const p = path.join(OUT_DIR, 'timings.json');
-  if (!fs.existsSync(p)) return {};
+  if (!fs.existsSync(TIMINGS_PATH)) return {};
   try {
-    const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+    const data = JSON.parse(fs.readFileSync(TIMINGS_PATH, 'utf8'));
     return data && typeof data === 'object' ? data : {};
   } catch {
     return {};
   }
+}
+
+/** Fixture scale as stored (number, or string when it underflows). */
+function timingScale(id, fallback) {
+  const f = byId.get(id);
+  if (f && f.scale != null) return f.scale;
+  return fallback;
 }
 
 /** Merge captures into timings.json (includes failed flats for diagnosis). */
@@ -467,7 +488,8 @@ function writeTimings(results) {
   const timings = loadTimings();
   for (const r of results) {
     const { scale: _oldScale, ...rest } = timings[r.id] || {};
-    const next = r.scale != null ? { scale: r.scale, ...rest } : { ...rest };
+    const scale = timingScale(r.id, r.scale);
+    const next = scale != null ? { scale, ...rest } : { ...rest };
     const entry = {
       cpu: r.cpuMs | 0,
       gpu: r.gpuMs | 0,
@@ -489,9 +511,15 @@ function writeTimings(results) {
     next[r.mode] = entry;
     timings[r.id] = next;
   }
-  const outPath = path.join(OUT_DIR, 'timings.json');
-  fs.writeFileSync(outPath, JSON.stringify(timings, null, 2) + '\n');
-  console.log(`  timings: ${path.relative(ROOT, outPath)}`);
+  for (const f of allFixtures) {
+    const cur = timings[f.id];
+    if (!cur || f.scale == null || cur.scale === f.scale) continue;
+    const { scale: _old, ...rest } = cur;
+    timings[f.id] = { scale: f.scale, ...rest };
+  }
+  const sorted = sortTimings(timings);
+  fs.writeFileSync(TIMINGS_PATH, JSON.stringify(sorted, null, 2) + '\n');
+  console.log(`  timings: ${path.relative(ROOT, TIMINGS_PATH)}`);
 }
 
 async function runChrome(jobs) {

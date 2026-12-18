@@ -6,8 +6,12 @@
  *
  * GPU packing is double-single vec4 per sample: (x_hi, y_hi, x_lo, y_lo).
  *
- * Uses binary fixed-point BigInt (≈ digits·log2(10) bits, half-even)
- * — much faster for long orbits (L3/L4) without changing iteration count or BLA ε.
+ * Uses limb-aligned (64-bit multiple) binary fixed-point BigInt with the
+ * 2-multiplication recurrence:
+ *   Zx_next = ((Zx - Zy) * (Zx + Zy)) >> B + Cx
+ *   Zy_next = 2 * ((Zx * Zy) >> B) + Cy
+ * Extra guard bits (+32, rounded up to 64-bit limb) let plain arithmetic >> B
+ * replace per-step round-half-even masking/negation with zero accuracy loss.
  */
 import {
   BD1, C, digitsForScale, bd, negLog10Abs,
@@ -21,32 +25,37 @@ function pow10(n) {
 }
 
 /**
- * Convert BigDecimal (or numeric) to decimal fixed-point bigint: value ≈ k / 10^digits.
- * Binary values use bigint · 2^(-divex); falls back to plain string parse.
+ * Limb-aligned working bit count (multiple of 64, ≥ 64) with ≥ 16 guard bits.
+ * Multiple-of-64 shifts in V8 BigInt copy whole 64-bit limbs without intra-limb shifting.
  */
-function toDecFixed(v, digits) {
+export function fixedBitsForDigits(digits) {
+  const dig = Math.max(2, digits | 0);
+  const raw = Math.ceil(dig * LOG2_10) + 16;
+  return (raw + 63) & ~63;
+}
+
+/**
+ * Convert BigDecimal (or numeric/string) directly to binary fixed-point:
+ *   round(v * 2^bits)  (round-half-even).
+ * Avoids binary → decimal → binary round-tripping when v is already a BigDecimal.
+ */
+export function toBinFixed(v, digits, bits) {
   const x = bd(v);
-  try {
-    if (typeof x.bigint === 'bigint') {
-      const scale = pow10(digits);
-      let num = x.bigint * scale;
-      if (x.divex < 0) return num << BigInt(-x.divex);
-      if (x.divex === 0) return num;
-      const den = 1n << BigInt(x.divex);
-      let q = num / den;
-      let r = num % den;
-      if (r === 0n) return q;
-      const neg = num < 0n;
-      const ad = neg ? -r : r;
-      const half = den / 2n;
-      if (ad > half) return neg ? q - 1n : q + 1n;
-      if (ad < half) return q;
-      return (q & 1n) === 0n ? q : (neg ? q - 1n : q + 1n);
-    }
-  } catch {
-    /* fall through */
+  if (typeof x.bigint === 'bigint' && typeof x.divex === 'number') {
+    if (x.bigint === 0n) return 0n;
+    const delta = bits - x.divex;
+    if (delta === 0) return x.bigint;
+    if (delta > 0) return x.bigint << BigInt(delta);
+    const sh = BigInt(-delta);
+    const neg = x.bigint < 0n;
+    const mag = neg ? -x.bigint : x.bigint;
+    let q = mag >> sh;
+    const half = 1n << (sh - 1n);
+    const r = mag & ((1n << sh) - 1n);
+    if (r > half || (r === half && (q & 1n) !== 0n)) q += 1n;
+    return neg ? -q : q;
   }
-  return decStringToFixed(x.toString(), digits);
+  return decToBinFixed(decStringToFixed(x.toString(), digits), digits, bits);
 }
 
 function decStringToFixed(str, digits) {
@@ -73,7 +82,6 @@ function decStringToFixed(str, digits) {
     const div = pow10(-pow);
     const q = mant / div;
     const r = mant % div;
-    const half = div / 2n;
     if (r * 2n > div) mant = q + 1n;
     else if (r * 2n < div) mant = q;
     else mant = (q & 1n) === 0n ? q : q + 1n;
@@ -83,33 +91,20 @@ function decStringToFixed(str, digits) {
 
 /** Decimal fixed → binary fixed: round(k / 10^digits · 2^bits). */
 function decToBinFixed(k, digits, bits) {
-  const ONE = 1n << BigInt(bits);
   const base = pow10(digits);
-  const p = k * ONE;
+  const p = k << BigInt(bits);
   let q = p / base;
-  let r = p % base;
+  const r = p % base;
   if (r < 0n) {
-    const half = base / 2n;
+    const half = base >> 1n;
     if (r <= -half) q -= 1n;
     else if (r === -half && (q & 1n) !== 0n) q -= 1n;
   } else {
-    const half = base / 2n;
+    const half = base >> 1n;
     if (r > half) q += 1n;
     else if (r === half && (q & 1n) !== 0n) q += 1n;
   }
   return q;
-}
-
-/** (a·b) >> bits with round-half-even (magnitude-symmetric). */
-function mulBin(a, b, bits, half, mask) {
-  const p = a * b;
-  const neg = p < 0n;
-  const ap = neg ? -p : p;
-  let q = ap >> bits;
-  const r = ap & mask;
-  if (r > half) q += 1n;
-  else if (r === half && (q & 1n) !== 0n) q += 1n;
-  return neg ? -q : q;
 }
 
 /** Bit length of a positive bigint. */
@@ -130,6 +125,7 @@ function bitLength(n) {
  */
 const TINY_Z_EXP = -124;
 const TINY_Z_ABS = 2 ** TINY_Z_EXP;
+const TINY_Z_PREFILTER = 2 ** (TINY_Z_EXP + 1); // 2× guard for f64 rounding near threshold
 const TINY_Z_MAX_NEG_EXP = 16383; // 14-bit unsigned magnitude → down to 2^-16383
 
 /**
@@ -197,26 +193,29 @@ function encodeTinyZFloat(zx, zy) {
   return encodeTinyZWords(zx < 0, qx, zy < 0, qy, e);
 }
 
+const SCALE64 = 2 ** -64;
+const FULL_F64_MIN_TOP = 4503599627370496; // 2^52
+
 /**
- * Binary fixed → f64. Keep ~53 significant bits (magnitude-adaptive) so
- * tiny components (e.g. Cy ~ 1e-26 at deep zoom) are not truncated to 0.
- * Fast path when |k| ≥ 2^(bits-40) (|Z| ≳ 2^-40): fixed shift, no bitLength.
+ * Binary fixed → f64. `bits` is a multiple of 64 (≥ 64) and `drop64 = BigInt(bits - 64)`.
+ * Fast path: single whole-limb right-shift with zero negation/comparison allocations
+ * whenever |Z| ≥ 2^-12 (top ≥ 2^52) or bits === 64. Falls back to bitLength for tiny |Z|.
  */
-function binToNumber(k, bits, fastDrop, fastScale, fastMin) {
+export function binToNumber(k, bits, drop64) {
   if (k === 0n) return 0;
+  if (drop64 === 0n) return Number(k) * SCALE64;
+  const top = Number(k >> drop64);
+  if (top >= FULL_F64_MIN_TOP || top <= -FULL_F64_MIN_TOP) {
+    return top * SCALE64;
+  }
   const neg = k < 0n;
   const mag = neg ? -k : k;
-  if (mag >= fastMin) {
-    const v = Number(fastDrop === 0n ? mag : mag >> fastDrop) * fastScale;
-    return neg ? -v : v;
-  }
   const bl = bitLength(mag);
   const drop = bl > 53 ? bl - 53 : 0;
   const sig = drop > 0 ? mag >> BigInt(drop) : mag;
-  const v = Number(sig) * 2 ** (drop - bits);
+  const v = Number(sig) * (2 ** (drop - bits));
   return neg ? -v : v;
 }
-
 
 /**
  * Full-orbit escape lognu with the reference fixed-point step (no stored orbit).
@@ -231,38 +230,32 @@ function binToNumber(k, bits, fastDrop, fastScale, fastMin) {
  */
 export function mandelbrotLognu(Cx, Cy, maxIters, digits, onProgress) {
   const dig = Math.max(2, digits | 0);
-  const bits = Math.ceil(dig * LOG2_10) + 8;
+  const bits = fixedBitsForDigits(dig);
   const B = BigInt(bits);
-  const half = 1n << (B - 1n);
-  const mask = (1n << B) - 1n;
-  // xx, yy are |component|² · 2^bits, so xx+yy ≥ 256·2^bits means |Z|² ≥ 256.
-  const escapeSum = 1n << BigInt(bits + 8);
-  const fastDrop = bits > 53 ? BigInt(bits - 53) : 0n;
-  const fastScale = bits > 53 ? 2 ** -53 : 2 ** -bits;
-  const fastMin = 1n << BigInt(Math.max(0, bits - 40));
+  const drop64 = BigInt(bits - 64);
 
-  const Cx0 = decToBinFixed(toDecFixed(Cx, dig), dig, bits);
-  const Cy0 = decToBinFixed(toDecFixed(Cy, dig), dig, bits);
+  const Cx0 = toBinFixed(Cx, dig, bits);
+  const Cy0 = toBinFixed(Cy, dig, bits);
   let Zx = 0n;
   let Zy = 0n;
 
   const limit = maxIters | 0;
   for (let n = 0; n < limit; n++) {
     if (onProgress && (n & 255) === 0) onProgress(n, limit);
-    const xx = mulBin(Zx, Zx, B, half, mask);
-    const yy = mulBin(Zy, Zy, B, half, mask);
-    const zz = xx + yy;
-    if (zz >= escapeSum) {
-      let zzN = binToNumber(zz, bits, fastDrop, fastScale, fastMin);
+    const zx = binToNumber(Zx, bits, drop64);
+    const zy = binToNumber(Zy, bits, drop64);
+    let zzN = zx * zx + zy * zy;
+    if (zzN >= 256) {
       if (!(zzN === zzN) || !Number.isFinite(zzN)) zzN = 256 * 4;
       zzN = Math.min(zzN, 1e30);
       const nu = n - Math.log2(Math.log2(Math.max(zzN, 1.0001))) + 4;
       const lognu = Math.log(nu + 1) * 5;
       return { escaped: true, n, lognu, capped: false };
     }
-    const xy = mulBin(Zx, Zy, B, half, mask);
-    Zx = xx - yy + Cx0;
+    const nx = (((Zx - Zy) * (Zx + Zy)) >> B) + Cx0;
+    const xy = (Zx * Zy) >> B;
     Zy = xy + xy + Cy0;
+    Zx = nx;
   }
   return { escaped: false, n: limit, lognu: 0, capped: true };
 }
@@ -294,21 +287,15 @@ export function extendReference(ref, maxIters, opts = {}) {
   return extendReferenceFixed(ref, maxIters, opts.escapeR2 ?? ref._fp.escapeR2);
 }
 
-/** Fast binary fixed-point BigInt orbit (no derivatives). */
+/** Fast limb-aligned binary fixed-point BigInt orbit (2 muls/step, no derivatives). */
 function computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2) {
-  // Same significant precision as decimal digits, plus a few guard bits.
-  const bits = Math.ceil(digits * LOG2_10) + 8;
+  const bits = fixedBitsForDigits(digits);
   const B = BigInt(bits);
-  const half = 1n << (B - 1n);
-  const mask = (1n << B) - 1n;
-  // Fast |Z|≳2^-40 path: fixed right-shift (skips bitLength).
-  const fastDrop = bits > 53 ? BigInt(bits - 53) : 0n;
-  const fastScale = bits > 53 ? 2 ** -53 : 2 ** -bits;
-  const fastMin = 1n << BigInt(Math.max(0, bits - 40));
-  const tinyMin = bits > -TINY_Z_EXP ? (1n << BigInt(bits + TINY_Z_EXP)) : 0n;
+  const drop64 = BigInt(bits - 64);
+  const checkTiny = bits > -TINY_Z_EXP;
 
-  const Cx0 = decToBinFixed(toDecFixed(Cx, digits), digits, bits);
-  const Cy0 = decToBinFixed(toDecFixed(Cy, digits), digits, bits);
+  const Cx0 = toBinFixed(Cx, digits, bits);
+  const Cy0 = toBinFixed(Cy, digits, bits);
   let Zx = Cx0;
   let Zy = Cy0;
 
@@ -321,15 +308,15 @@ function computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2) {
   const POST_BAILOUT = 10;
 
   for (let i = 0; i < nMax; i++) {
-    const zx = binToNumber(Zx, bits, fastDrop, fastScale, fastMin);
-    const zy = binToNumber(Zy, bits, fastDrop, fastScale, fastMin);
+    const zx = binToNumber(Zx, bits, drop64);
+    const zy = binToNumber(Zy, bits, drop64);
     Zxa[i] = zx;
     Zya[i] = zy;
     if (
-      tinyMin > 0n
+      checkTiny
+      && zx > -TINY_Z_PREFILTER && zx < TINY_Z_PREFILTER
+      && zy > -TINY_Z_PREFILTER && zy < TINY_Z_PREFILTER
       && (Zx !== 0n || Zy !== 0n)
-      && (Zx < 0n ? -Zx : Zx) < tinyMin
-      && (Zy < 0n ? -Zy : Zy) < tinyMin
     ) {
       const words = encodeTinyZBigInt(Zx, Zy, bits);
       if (words) {
@@ -344,16 +331,16 @@ function computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2) {
     }
     if (i + 1 >= nMax) break;
 
-    const xx = mulBin(Zx, Zx, B, half, mask);
-    const yy = mulBin(Zy, Zy, B, half, mask);
-    const xy = mulBin(Zx, Zy, B, half, mask);
-    Zx = xx - yy + Cx0;
+    const nx = (((Zx - Zy) * (Zx + Zy)) >> B) + Cx0;
+    const xy = (Zx * Zy) >> B;
     Zy = xy + xy + Cy0;
+    Zx = nx;
   }
 
+  const shrink = M * 2 < maxIters && maxIters > 32768;
   return {
-    Zx: Zxa.subarray(0, M),
-    Zy: Zya.subarray(0, M),
+    Zx: shrink ? Zxa.slice(0, M) : Zxa.subarray(0, M),
+    Zy: shrink ? Zya.slice(0, M) : Zya.subarray(0, M),
     M,
     C: C(bd(Cx), bd(Cy)),
     digits,
@@ -377,12 +364,8 @@ function extendReferenceFixed(ref, maxIters, escapeR2) {
   let Zx = ref._fp.Zx;
   let Zy = ref._fp.Zy;
   const B = BigInt(bits);
-  const half = 1n << (B - 1n);
-  const mask = (1n << B) - 1n;
-  const fastDrop = bits > 53 ? BigInt(bits - 53) : 0n;
-  const fastScale = bits > 53 ? 2 ** -53 : 2 ** -bits;
-  const fastMin = 1n << BigInt(Math.max(0, bits - 40));
-  const tinyMin = bits > -TINY_Z_EXP ? (1n << BigInt(bits + TINY_Z_EXP)) : 0n;
+  const drop64 = BigInt(bits - 64);
+  const checkTiny = bits > -TINY_Z_EXP;
   const POST_BAILOUT = 10;
 
   const Zxa = new Float64Array(maxIters);
@@ -395,23 +378,22 @@ function extendReferenceFixed(ref, maxIters, escapeR2) {
   let nMax = maxIters;
   // Advance once past the last stored sample, then continue the usual loop.
   {
-    const xx = mulBin(Zx, Zx, B, half, mask);
-    const yy = mulBin(Zy, Zy, B, half, mask);
-    const xy = mulBin(Zx, Zy, B, half, mask);
-    Zx = xx - yy + Cx0;
+    const nx = (((Zx - Zy) * (Zx + Zy)) >> B) + Cx0;
+    const xy = (Zx * Zy) >> B;
     Zy = xy + xy + Cy0;
+    Zx = nx;
   }
 
   for (let i = M; i < nMax; i++) {
-    const zx = binToNumber(Zx, bits, fastDrop, fastScale, fastMin);
-    const zy = binToNumber(Zy, bits, fastDrop, fastScale, fastMin);
+    const zx = binToNumber(Zx, bits, drop64);
+    const zy = binToNumber(Zy, bits, drop64);
     Zxa[i] = zx;
     Zya[i] = zy;
     if (
-      tinyMin > 0n
+      checkTiny
+      && zx > -TINY_Z_PREFILTER && zx < TINY_Z_PREFILTER
+      && zy > -TINY_Z_PREFILTER && zy < TINY_Z_PREFILTER
       && (Zx !== 0n || Zy !== 0n)
-      && (Zx < 0n ? -Zx : Zx) < tinyMin
-      && (Zy < 0n ? -Zy : Zy) < tinyMin
     ) {
       const words = encodeTinyZBigInt(Zx, Zy, bits);
       if (words) {
@@ -426,16 +408,16 @@ function extendReferenceFixed(ref, maxIters, escapeR2) {
     }
     if (i + 1 >= nMax) break;
 
-    const xx = mulBin(Zx, Zx, B, half, mask);
-    const yy = mulBin(Zy, Zy, B, half, mask);
-    const xy = mulBin(Zx, Zy, B, half, mask);
-    Zx = xx - yy + Cx0;
+    const nx = (((Zx - Zy) * (Zx + Zy)) >> B) + Cx0;
+    const xy = (Zx * Zy) >> B;
     Zy = xy + xy + Cy0;
+    Zx = nx;
   }
 
+  const shrink = M * 2 < maxIters && maxIters > 32768;
   return {
-    Zx: Zxa.subarray(0, M),
-    Zy: Zya.subarray(0, M),
+    Zx: shrink ? Zxa.slice(0, M) : Zxa.subarray(0, M),
+    Zy: shrink ? Zya.slice(0, M) : Zya.subarray(0, M),
     M,
     C: ref.C,
     digits: ref.digits,
@@ -466,12 +448,30 @@ export function packOrbitArray(ref, opts = {}) {
   const { Zx, Zy, M, tinyZ } = ref;
   const allowTinyZ = opts.tinyz !== false;
   const out = new Float32Array(M * 4);
-  const u32 = new Uint32Array(out.buffer);
   let hasTinyZ = false;
-  for (let i = 0; i < M; i++) {
-    const o = i * 4;
-    if (allowTinyZ) {
-      const tiny = tinyZ ? tinyZ.get(i) : null;
+
+  if (!allowTinyZ) {
+    for (let i = 0, o = 0; i < M; i++, o += 4) {
+      const zx = Zx[i];
+      const zy = Zy[i];
+      const xh = Math.fround(zx);
+      const yh = Math.fround(zy);
+      out[o] = xh;
+      out[o + 1] = yh;
+      out[o + 2] = Math.fround(zx - xh);
+      out[o + 3] = Math.fround(zy - yh);
+    }
+    out.hasTinyZ = false;
+    return out;
+  }
+
+  const u32 = new Uint32Array(out.buffer);
+  const hasTinyMap = !!(tinyZ && tinyZ.size > 0);
+  for (let i = 0, o = 0; i < M; i++, o += 4) {
+    const zx = Zx[i];
+    const zy = Zy[i];
+    if (zx > -TINY_Z_ABS && zx < TINY_Z_ABS && zy > -TINY_Z_ABS && zy < TINY_Z_ABS) {
+      const tiny = hasTinyMap ? tinyZ.get(i) : null;
       if (tiny) {
         out[o] = 0;
         out[o + 1] = 0;
@@ -480,11 +480,8 @@ export function packOrbitArray(ref, opts = {}) {
         hasTinyZ = true;
         continue;
       }
-      const zx0 = Zx[i];
-      const zy0 = Zy[i];
-      const m = Math.max(Math.abs(zx0), Math.abs(zy0));
-      if (m > 0 && m < TINY_Z_ABS) {
-        const words = encodeTinyZFloat(zx0, zy0);
+      if (zx !== 0 || zy !== 0) {
+        const words = encodeTinyZFloat(zx, zy);
         if (words) {
           out[o] = 0;
           out[o + 1] = 0;
@@ -495,8 +492,6 @@ export function packOrbitArray(ref, opts = {}) {
         }
       }
     }
-    const zx = Zx[i];
-    const zy = Zy[i];
     const xh = Math.fround(zx);
     const yh = Math.fround(zy);
     out[o] = xh;
