@@ -4,25 +4,30 @@ Progressive Mandelbrot deep-zoom POIs (L1 ~1e-15 → L11 ~1e-1000).
 
 ## Files
 
-- `e2e/fixtures.json` — POI ladder (Playwright + CPU BD)
+- `fixtures.json` — POI ladder (Playwright + CPU BD)
+- `fixtures-fix.mjs` — rewrite fixture ids, mode, tiny-Z, and URLs from the live renderer
 - `cpu/` — BigDecimal oracle vs BLA goldens (`npm run test:cpu`)
 - `e2e/packing.mjs` — G-buffer stretch + grayscale PNG encode/decode
 - `e2e/compare-bla-pt.mjs` — primary per-band BLA vs PT gate
-- `e2e/e2e.mjs` — snapshot old goldens → recapture → regression (`npm run test:e2e`; BLA↔PT via `test:bla`)
-- `e2e/make-screenshots.mjs` — Playwright capture → goldens
-- `e2e/screenshots/<id>-BLA.png` / `<id>-PT.png` — regenerated goldens (160×120)
-- `e2e/timings.json` — cpu/gpu ms per fixture/mode from capture
+- `e2e/e2e.mjs` — recapture preferable mode to a temp dir and compare to goldens (`npm run test:e2e`; does not write PNGs)
+- `e2e/compare-bla-pt.mjs` — BLA vs PT gate (`npm run test:bla`)
+- `e2e/make-screenshots.mjs` — Playwright capture of the preferable mode → goldens
+- `screenshots/<id>-BLA.png` / `<id>-PT.png` — regenerated goldens (160×120)
+- `timings.json` — cpu/gpu ms per fixture/mode from capture
 
 ## Capture G-buffer `lognu` (console)
 
 ```bash
 npm run build && npm start   # terminal 1 — https://localhost:8443
-npm run test:e2e -- --only=l4-spine-interior  # recapture + compare to previous
-npm run make-screenshots -- --only=l4-spine-interior
+npm run test:e2e -- --only=l4-spine-interior  # preferable mode vs golden; PNGs untouched
+npm run test:e2e -- --strict                  # mask=0, every exterior pixel |Δ| ≤ tol
+npm run test:bla -- --only=l2-spine           # BLA↔PT on existing goldens
+npm run test:timings                          # cpu/gpu/gpuTimer vs timings.json; PNGs untouched
+npm run make-screenshots -- --only=l4-spine-interior  # write the preferable-mode golden
 npm run make-screenshots -- --only=l1   # all L1 fixtures (band shorthand)
 ```
 
-Opens `?export=lognu#…&mode=bla|pt` (forces **160×120**, locks hash mode so interactive auto-BLA by \(|h_x|\le10^{-20}\) does not override). The app exposes raw `window.__gbufferCapture`; `make-screenshots` contrast-stretches exterior `[lognuMin, lognuMax] → [1, 255]` (interior = 0) and writes PNGs under `e2e/screenshots/`.
+Opens `?export=lognu#…&mode=bla|pt` (forces **160×120**, locks hash mode so interactive auto-BLA by \(|h_x|\le10^{-20}\) does not override). The app exposes raw `window.__gbufferCapture`; `make-screenshots` contrast-stretches exterior `[lognuMin, lognuMax] → [1, 255]` (interior = 0) and writes PNGs under `screenshots/`.
 
 
 ## Verification loop (per band)
@@ -32,12 +37,12 @@ Primary gate is **BLA↔PT** (fast GPU-vs-GPU). Secondary is **CPU BD** (absolut
 ```bash
 npm run build && npm start   # terminal 1 — https://localhost:8443
 
-# Dual capture (BLA + PT; expectedBlack → BLA only)
+# Preferable mode only (BLA when |scale| ≤ 1e-20, else PT)
 npm run make-screenshots -- --only=l2-spine
 # or all:
 npm run make-screenshots
 
-# Primary: edges / masks / timing
+# BLA↔PT on the goldens already on disk
 npm run test:bla -- --only=l2-spine
 
 # Secondary: BigDecimal oracle vs BLA goldens
@@ -58,6 +63,7 @@ Pass criteria:
 
 - No flat exterior / solid wrong field
 - BLA↔PT mask disagree ≤ 2%, exterior MAE ≤ 16
+- `--strict` (old vs new only): mask disagree = 0 and every exterior pixel |Δ| ≤ tol (default 16). BLA↔PT stays on the mean-error gate.
 - BLA GPU ≪ PT on L3+ bands (`timings.json`; L1/L2 often PT-faster)
 - CPU: GPU gray matches BD on 10×10 grid; `expectedBlack` stays all-interior
 

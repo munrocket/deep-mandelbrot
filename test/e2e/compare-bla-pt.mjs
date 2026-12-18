@@ -2,34 +2,51 @@
  * Primary per-band gate: compare BLA vs PT G-buffer goldens.
  *
  * Options:
- *   --dir=test/e2e/screenshots
  *   --tol=16
  *   --mask-max=0.02
  *   --only=l1-spine,l2-spine
  *   --speed-min=1.5
+ *
+ * BLA and PT captures write to test/.tmp/bla. That folder is removed at
+ * start, on finish, and on Ctrl-C. Goldens in test/screenshots stay unchanged.
  */
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { spawnSync } from 'child_process';
 import { decodePngGray } from './packing.mjs';
 import { arg, bandFromId, filterFixtures, onlyIds } from '../args.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
 const FIXTURES = JSON.parse(
-  fs.readFileSync(path.join(__dirname, 'fixtures.json'), 'utf8'),
+  fs.readFileSync(path.join(ROOT, 'test/fixtures.json'), 'utf8'),
 ).fixtures;
 
-const DIR = path.resolve(ROOT, arg('dir', 'test/e2e/screenshots'));
 const TOL = Number(arg('tol', 16));
 const MASK_MAX = Number(arg('mask-max', 0.02));
 const SPEED_MIN = Number(arg('speed-min', 1.5));
 const ONLY = onlyIds(arg('only', ''));
+const TMP_DIR = path.join(ROOT, 'test/.tmp/bla');
+
+function removeTmp() {
+  try { fs.rmSync(TMP_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
+}
+
+function installTmpCleanup() {
+  const stop = (signal) => {
+    removeTmp();
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  };
+  process.on('SIGINT', () => stop('SIGINT'));
+  process.on('SIGTERM', () => stop('SIGTERM'));
+  process.on('exit', removeTmp);
+}
 
 let timingsCache = null;
 function readTiming(id, mode) {
   if (!timingsCache) {
-    const p = path.join(__dirname, 'timings.json');
+    const p = path.join(ROOT, 'test/timings.json');
     if (!fs.existsSync(p)) {
       timingsCache = {};
     } else {
@@ -47,8 +64,8 @@ function readTiming(id, mode) {
 
 function comparePair(fixture) {
   const id = fixture.id;
-  const blaPath = path.join(DIR, `${id}-BLA.png`);
-  const ptPath = path.join(DIR, `${id}-PT.png`);
+  const blaPath = path.join(TMP_DIR, `${id}-BLA.png`);
+  const ptPath = path.join(TMP_DIR, `${id}-PT.png`);
   const errors = [];
 
   if (!fs.existsSync(blaPath)) errors.push(`missing ${path.relative(ROOT, blaPath)}`);
@@ -136,6 +153,30 @@ function comparePair(fixture) {
   };
 }
 
+/** Capture BLA and PT into the temp dir. Goldens are left alone. */
+function capturePairs(fixtures) {
+  for (const f of fixtures) {
+    if (f.expectedBlack) continue;
+    for (const mode of ['BLA', 'PT']) {
+      const file = path.join(TMP_DIR, `${f.id}-${mode}.png`);
+      console.log(`  capture ${f.id} [${mode}]`);
+      const r = spawnSync(process.execPath, [
+        '--experimental-detect-module',
+        path.join('test/e2e/make-screenshots.mjs'),
+        `--only=${f.id}`,
+        `--modes=${mode}`,
+        `--out=${TMP_DIR}`,
+        '--skip-timings',
+      ], { cwd: ROOT, stdio: 'inherit', env: process.env });
+      if (r.error) throw r.error;
+      if ((r.status ?? 1) !== 0 || !fs.existsSync(file)) {
+        console.error(`  capture failed for ${f.id} [${mode}]`);
+        process.exit(r.status || 1);
+      }
+    }
+  }
+}
+
 function main() {
   let fixtures = ONLY
     ? filterFixtures(FIXTURES, ONLY)
@@ -145,7 +186,13 @@ function main() {
     process.exit(1);
   }
 
-  console.log(`BLA↔PT compare in ${path.relative(ROOT, DIR)}`);
+  installTmpCleanup();
+  removeTmp();
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  console.log(`BLA↔PT capture to ${path.relative(ROOT, TMP_DIR)} (screenshots unchanged)`);
+  capturePairs(fixtures);
+
+  console.log(`BLA↔PT compare in ${path.relative(ROOT, TMP_DIR)}`);
   console.log(`tol=${TOL}  mask-max=${MASK_MAX}  speed-min=${SPEED_MIN}`);
 
   const results = [];
@@ -173,6 +220,7 @@ function main() {
   }
 
   console.log(failed ? `\n${failed}/${results.filter((r) => !r.skip).length} failed` : `\nAll ok`);
+  removeTmp();
   process.exit(failed ? 1 : 0);
 }
 

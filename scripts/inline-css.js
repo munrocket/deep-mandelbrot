@@ -18,9 +18,8 @@ const PRELOAD_RE = /\s*<link id="dm-preload" rel="modulepreload" href="[^"]+">/;
 const ENTRY_RE = /<script type="module" src="\/build\/bundle\.js"><\/script>/;
 
 function findAppChunk() {
-  const dir = path.join(ROOT, 'public/build');
-  const files = fs.readdirSync(dir);
-  return files.find((f) => /^app-[a-zA-Z0-9_-]+\.js$/.test(f)) || null;
+  const { appChunkName } = require('./sync-preload.js');
+  return appChunkName(path.join(ROOT, 'public/build'));
 }
 
 function main() {

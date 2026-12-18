@@ -171,12 +171,28 @@ export default {
 		!production && serve(),
 		enableLiveReload && livereload(livereloadOptions()),
 		production && terser({ module: true }),
-		production && stampServiceWorker()
+		production && stampServiceWorker(),
+		syncAppPreload()
 	],
 	watch: {
 		clearScreen: false
 	}
 };
+
+/** Keep index.html's modulepreload on the chunk this build's bundle.js imports. */
+function syncAppPreload() {
+	return {
+		name: 'sync-app-preload',
+		writeBundle() {
+			const { syncPreload } = require('./scripts/sync-preload.js');
+			const chunk = syncPreload(
+				path.resolve(__dirname, 'public/index.html'),
+				path.resolve(__dirname, 'public/build'),
+			);
+			console.log(`modulepreload → ${chunk}`);
+		}
+	};
+}
 
 function serve() {
 	let started = false;

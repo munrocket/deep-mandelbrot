@@ -10,8 +10,10 @@
     "deploy": "GPU_TIMERS=0 npm run build && gh-pages -d public && git checkout -- public/sw.js public/index.html",
     "deploy:commit": "node scripts/deploy-commit.js",
     "make-screenshots": "node test/e2e/make-screenshots.mjs",
+    "fixtures-fix": "node --experimental-detect-module test/fixtures-fix.mjs",
     "test:e2e": "node --experimental-detect-module test/e2e/e2e.mjs",
-    "test:bla": "node --experimental-detect-module test/e2e/e2e.mjs --skip-bla-pt",
+    "test:timings": "node --experimental-detect-module test/e2e/make-screenshots.mjs --timings",
+    "test:bla": "node --experimental-detect-module test/e2e/compare-bla-pt.mjs",
     "test:cpu": "node --experimental-detect-module test/cpu/check-screenshots.mjs",
     "test:bla-eps": "node --experimental-detect-module test/cpu/sweep-bla-eps.mjs"
   },

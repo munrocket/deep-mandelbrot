@@ -81,8 +81,11 @@ export function wantTinyZPack(hx, hy = hx, forced = false) {
 
 /** @param hx view half-width (number or BigDecimal) */
 export function shouldAutoBla(hx) {
-  const s = Math.abs(typeof hx === 'number' ? hx : toNumber(bd(hx)));
-  return Number.isFinite(s) && s > 0 && s <= AUTO_BLA_SCALE;
+  const x = typeof hx === 'number' ? null : bd(hx);
+  const s = Math.abs(typeof hx === 'number' ? hx : toNumber(x));
+  if (Number.isFinite(s) && s > 0) return s <= AUTO_BLA_SCALE;
+  // Nonzero half-extent that flushed to 0 in f64 is deeper than 1e-20.
+  return !!(x && x.bigint !== 0n);
 }
 
 /** True when a nonzero half-extent flushed to 0 in f64 (~1e-324). */

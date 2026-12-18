@@ -40,7 +40,7 @@ import { arg, filterFixtures, onlyIds } from '../args.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
 const FIXTURES = JSON.parse(
-  fs.readFileSync(path.join(ROOT, 'test/e2e/fixtures.json'), 'utf8'),
+  fs.readFileSync(path.join(ROOT, 'test/fixtures.json'), 'utf8'),
 ).fixtures;
 
 const DEFAULT_EPS = [1e-5, 1e-6, Math.pow(2, -24), Math.pow(2, -32)];

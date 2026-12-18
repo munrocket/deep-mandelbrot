@@ -3,5 +3,7 @@ public/build
 reference
 .certs
 .DS_Store
-# Regenerated goldens. timings.json stays tracked at test/e2e/timings.json
-test/e2e/screenshots/*
+# Regenerated goldens. timings.json stays tracked at test/timings.json
+test/screenshots/*
+# e2e / bla recapture scratch; removed at start, finish, and Ctrl-C
+test/.tmp/

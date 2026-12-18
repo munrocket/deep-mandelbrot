@@ -7,16 +7,20 @@
  *
  * Options:
  *   --base=https://localhost:8443
- *   --out=test/e2e/screenshots
+ *   --out=test/screenshots
  *   --only=l1-spine,l4-spine-interior   (exact ids)
  *   --only=l1                  (band shorthand → all L1 fixtures)
- *   --modes=BLA,PT          (default: both for normal fixtures; BLA-only if expectedBlack)
+ *   --modes=BLA,PT          (default: one capture, mode chosen by the app)
+ *   --timings               compare cpu/gpu averages to timings.json; do not write PNGs
+ *   --skip-timings          write PNGs but leave timings.json unchanged
  *   --browser=chrome|safari (default: chrome; safari uses system Safari + safaridriver)
  *   --headed
  *   --timeout-ms=N          (override all fixture waits; else L1–L3 3m, L4+ 15m)
  */
 import fs from 'fs';
+import https from 'https';
 import path from 'path';
+import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import { chromium } from 'playwright';
 import { gbufferLognuToGray8, gray8ToPngBuffer, grayStats } from './packing.mjs';
@@ -25,6 +29,8 @@ import { arg, bandFromId, filterFixtures, onlyIds } from '../args.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
+const require = createRequire(import.meta.url);
+const { appChunkFromSource, appChunkName, syncPreload } = require('../../scripts/sync-preload.js');
 
 /** Format scale like the app URL serializer (3 significant fraction digits). */
 function formatScale(v) {
@@ -61,14 +67,18 @@ function captureUrl(base, f, mode) {
   const phi = Number(f.phi);
   if (Number.isFinite(phi) && phi !== 0) hash.set('phi', formatScale(phi));
   if (f.iters != null) hash.set('iters', String(f.iters | 0));
-  hash.set('mode', String(mode).toUpperCase() === 'PT' ? 'pt' : 'bla');
+  // Omit mode so the app renders the same auto choice as an interactive view.
+  // --modes=BLA or --modes=PT pins the hash for the BLA↔PT check.
+  if (mode) hash.set('mode', String(mode).toUpperCase() === 'PT' ? 'pt' : 'bla');
   return `${root}/?${q.toString()}#${hash.toString()}`;
 }
 
 const BASE = arg('base', process.env.FIXTURE_BASE || 'https://localhost:8443');
-const OUT_DIR = path.resolve(ROOT, arg('out', 'test/e2e/screenshots'));
-const TIMINGS_PATH = path.join(__dirname, 'timings.json');
+const OUT_DIR = path.resolve(ROOT, arg('out', 'test/screenshots'));
+const TIMINGS_PATH = path.join(ROOT, 'test/timings.json');
 const ONLY = onlyIds(arg('only', '') || '');
+const TIMINGS = !!arg('timings', false);
+const SKIP_TIMINGS = !!arg('skip-timings', false);
 const MODES_ARG = arg('modes', null);
 const HEADED = Boolean(arg('headed', false));
 const BROWSER_RAW = String(arg('browser', process.env.FIXTURE_BROWSER || 'chrome')).toLowerCase();
@@ -95,7 +105,7 @@ function timeoutForFixture(f) {
 }
 
 const ladder = JSON.parse(
-  fs.readFileSync(path.join(ROOT, 'test/e2e/fixtures.json'), 'utf8'),
+  fs.readFileSync(path.join(ROOT, 'test/fixtures.json'), 'utf8'),
 );
 const allFixtures = Array.isArray(ladder) ? ladder : (ladder.fixtures || []);
 const fixtures = filterFixtures(allFixtures, ONLY);
@@ -127,8 +137,7 @@ function modesForFixture(f) {
     }
     return ms;
   }
-  if (f.expectedBlack) return ['BLA'];
-  return ['BLA', 'PT'];
+  return [null];
 }
 
 function isDeviceLostMessage(text) {
@@ -317,7 +326,7 @@ async function waitWithProgress(session, id, mode, timeoutMs) {
 async function captureOne(session, fixture, mode) {
   const id = fixture.id;
   const url = captureUrl(BASE, fixture, mode);
-  console.log(`\n→ ${id} [${mode}]`);
+  console.log(`\n→ ${id}${mode ? ` [${mode}]` : ''}`);
 
   const t0 = Date.now();
   const timeoutMs = timeoutForFixture(fixture);
@@ -328,7 +337,11 @@ async function captureOne(session, fixture, mode) {
   const rgba = new Float32Array(raw.rgba);
   const { gray, lognuMin, lognuMax, exterior } = gbufferLognuToGray8(rgba, raw.width, raw.height);
   const stats = grayStats(gray);
-  const modeTag = String(mode || raw.mode).toUpperCase() === 'BLA' ? 'BLA' : 'PT';
+  const detected = String(raw.mode || mode || '').toUpperCase();
+  if (detected !== 'BLA' && detected !== 'PT') {
+    throw new Error(`capture mode not detected (got ${raw.mode || mode || 'empty'})`);
+  }
+  const modeTag = detected;
   const filename = `${id}-${modeTag}.png`;
   const outPath = path.join(OUT_DIR, filename);
 
@@ -419,8 +432,12 @@ async function captureOne(session, fixture, mode) {
     };
   }
 
-  fs.writeFileSync(outPath, gray8ToPngBuffer(gray, raw.width, raw.height));
-  console.log(`  wrote ${path.relative(ROOT, outPath)}  ${meta}`);
+  if (TIMINGS) {
+    console.log(`  timing ${filename}  ${meta}`);
+  } else {
+    fs.writeFileSync(outPath, gray8ToPngBuffer(gray, raw.width, raw.height));
+    console.log(`  wrote ${path.relative(ROOT, outPath)}  ${meta}`);
+  }
 
   if (black && expectedBlack) {
     console.log('  note: expected all-interior soft-step marker');
@@ -481,6 +498,101 @@ function timingScale(id, fallback) {
   const f = byId.get(id);
   if (f && f.scale != null) return f.scale;
   return fallback;
+}
+
+function mean(xs) {
+  if (!xs.length) return null;
+  let s = 0;
+  for (const x of xs) s += x;
+  return s / xs.length;
+}
+
+function pctChange(oldV, newV) {
+  if (!(oldV > 0) || !Number.isFinite(newV)) return null;
+  return ((newV - oldV) / oldV) * 100;
+}
+
+function fmtPct(p) {
+  if (p == null || !Number.isFinite(p)) return 'n/a';
+  const sign = p > 0 ? '+' : '';
+  return `${sign}${p.toFixed(1)}%`;
+}
+
+function fmtDeltaMs(d) {
+  if (d == null || !Number.isFinite(d)) return 'n/a';
+  const sign = d > 0 ? '+' : '';
+  const abs = Math.abs(d);
+  const digits = abs !== 0 && abs < 20 ? 3 : 0;
+  return `${sign}${d.toFixed(digits)}ms`;
+}
+
+/** Mean of per-screenshot (new − old) and of per-screenshot percent change. */
+function avgIncrease(pairs) {
+  const deltas = [];
+  const pcts = [];
+  for (const p of pairs) {
+    if (!Number.isFinite(p.old) || !Number.isFinite(p.neu)) continue;
+    deltas.push(p.neu - p.old);
+    const pc = pctChange(p.old, p.neu);
+    if (pc != null) pcts.push(pc);
+  }
+  return { n: deltas.length, delta: mean(deltas), pct: mean(pcts) };
+}
+
+function printIncrease(label, pairs) {
+  const inc = avgIncrease(pairs);
+  if (!inc.n) {
+    console.log(`  average increase ${label}  no paired samples`);
+    return;
+  }
+  console.log(
+    `  average increase ${label}  n=${inc.n}  ${fmtDeltaMs(inc.delta)} (${fmtPct(inc.pct)})`,
+  );
+}
+
+/**
+ * Compare this capture to timings.json. Paired samples only.
+ * Increases are the mean of per-screenshot deltas across every mode.
+ */
+function reportTimingDelta(results) {
+  const prev = loadTimings();
+  const cpuPairs = [];
+  const gpuPairs = [];
+  const timerPairs = [];
+  console.log(`\nTimings vs ${path.relative(ROOT, TIMINGS_PATH)} (screenshots unchanged)`);
+  for (const r of results) {
+    const mode = String(r.mode || '').toUpperCase() === 'PT' ? 'PT' : 'BLA';
+    if (r.cpuMs == null || r.gpuMs == null) {
+      console.log(`  skip ${r.id} [${r.mode || mode}]  ${r.error || 'no timing'}`);
+      continue;
+    }
+    const old = prev[r.id] && prev[r.id][mode];
+    const note = r.flat ? ' flat' : (r.error ? ` ${r.error}` : '');
+    if (!old || !(old.gpu > 0)) {
+      console.log(`  ${r.id} [${mode}]  cpu ${r.cpuMs}ms  gpu ${r.gpuMs}ms  (no baseline)${note}`);
+      continue;
+    }
+    const cpuP = pctChange(old.cpu, r.cpuMs);
+    const gpuP = pctChange(old.gpu, r.gpuMs);
+    const newTimer = Number.isFinite(r.gpuTimerMs) ? r.gpuTimerMs : null;
+    const oldTimer = Number.isFinite(Number(old.gpuTimer)) ? Number(old.gpuTimer) : null;
+    let timerStr = 'gpuTimer n/a';
+    if (oldTimer != null && newTimer != null) {
+      timerPairs.push({ old: oldTimer, neu: newTimer });
+      timerStr = `gpuTimer ${oldTimer}→${newTimer}ms (${fmtPct(pctChange(oldTimer, newTimer))})`;
+    } else if (newTimer != null) {
+      timerStr = `gpuTimer ${newTimer}ms (no baseline)`;
+    }
+    console.log(
+      `  ${r.id} [${mode}]  cpu ${old.cpu}→${r.cpuMs}ms (${fmtPct(cpuP)})  gpu ${old.gpu}→${r.gpuMs}ms (${fmtPct(gpuP)})  ${timerStr}${note}`,
+    );
+    cpuPairs.push({ old: Number(old.cpu) || 0, neu: r.cpuMs });
+    gpuPairs.push({ old: Number(old.gpu) || 0, neu: r.gpuMs });
+  }
+  console.log('');
+  printIncrease('cpu', cpuPairs);
+  printIncrease('gpu', gpuPairs);
+  printIncrease('gpuTimer', timerPairs);
 }
 
 /** Merge captures into timings.json (includes failed flats for diagnosis). */
@@ -642,7 +754,55 @@ async function runSafari(jobs) {
   return results;
 }
 
+function fetchText(url) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { rejectUnauthorized: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString('utf8') });
+      });
+    });
+    req.on('error', reject);
+  });
+}
+
+/** Refuse to capture unless the server is serving this checkout's bundle.js chunk. */
+async function assertServedBuild() {
+  const buildDir = path.join(ROOT, 'public/build');
+  const indexPath = path.join(ROOT, 'public/index.html');
+  let local;
+  try {
+    local = syncPreload(indexPath, buildDir);
+  } catch (err) {
+    console.error(String(err.message || err));
+    process.exit(1);
+  }
+  const root = String(BASE || '').replace(/\/$/, '');
+  let served;
+  try {
+    served = await fetchText(`${root}/build/bundle.js`);
+  } catch (err) {
+    console.error(`Cannot reach ${root}/build/bundle.js (${err.message}). Start the dev server in this checkout.`);
+    process.exit(1);
+  }
+  if (served.status !== 200) {
+    console.error(`Server ${root}/build/bundle.js returned HTTP ${served.status}.`);
+    process.exit(1);
+  }
+  const servedChunk = appChunkFromSource(served.body);
+  if (servedChunk !== local || servedChunk !== appChunkName(buildDir)) {
+    console.error(
+      `Server is running ${servedChunk || 'an unknown chunk'}; this checkout built ${local}.`,
+    );
+    process.exit(1);
+  }
+  console.log(`Build: ${local}`);
+}
+
 async function main() {
+  await assertServedBuild();
+
   const jobs = [];
   for (const f of fixtures) {
     for (const mode of modesForFixture(f)) {
@@ -652,11 +812,13 @@ async function main() {
 
   console.log(`Capturing ${jobs.length} dump(s) from ${BASE} (${fixtures.length} fixture(s))`);
   console.log(`Browser: ${BROWSER}`);
-  console.log(`Output: ${OUT_DIR}`);
+  if (TIMINGS) console.log('Timings only — screenshots and timings.json unchanged');
+  else console.log(`Output: ${OUT_DIR}`);
 
   const results = BROWSER === 'safari' ? await runSafari(jobs) : await runChrome(jobs);
 
-  writeTimings(results);
+  if (TIMINGS) reportTimingDelta(results);
+  else if (!SKIP_TIMINGS) writeTimings(results);
 
   const failed = results.filter((r) => r.error && !r.flat);
   const flat = results.filter((r) => r.flat);
@@ -680,8 +842,11 @@ async function main() {
     console.log(`  failed: ${failed.map((r) => `${r.id}/${r.mode}`).join(', ')}`);
   }
 
-  // Flat dumps and hard failures are bad goldens; expected soft-step blacks are OK.
+  // Timing mode reports the delta; a flat frame still has a measured time.
+  // Screenshot mode: flat dumps and hard failures are bad goldens.
   // Always exit explicitly — Safari's safaridriver child can keep the event loop alive.
+  const hard = results.filter((r) => r.cpuMs == null || r.gpuMs == null);
+  if (TIMINGS) process.exit(hard.length ? 1 : 0);
   process.exit(failed.length || flat.length || blackUnexpected.length ? 1 : 0);
 }
 
