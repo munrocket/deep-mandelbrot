@@ -1,6 +1,7 @@
 /**
- * End-to-end: snapshot current goldens → recapture → compare new vs old.
- * (`npm run test:e2e` passes --skip-bla-pt; use `npm run test:bla` for BLA↔PT.)
+ * End-to-end: recapture the app's own render into a temp dir and compare to
+ * the golden. Mask disagree limit is 1%. Does not rewrite screenshots and
+ * does not run BLA↔PT (`npm run test:bla`).
  *
  * Usage:
  *   npm run test:e2e
@@ -9,17 +10,18 @@
  *
  * Requires HTTPS server (npm start) with a built bundle.
  *
- * Options (forwarded to capture / compares):
+ * Options:
  *   --only=l1-spine,l4-spine-interior   (exact ids)
  *   --only=l1                  (band shorthand)
- *   --dir=test/e2e/screenshots
+ *   --dir=test/screenshots  (goldens; never written)
  *   --tol=16
- *   --mask-max=0.02
- *   --skip-regression   only BLA↔PT (no old-vs-new)
- *   --skip-bla-pt       only old-vs-new regression (default via npm script)
+ *   --mask-max=0.01
+ *   --strict            mask=0 and every exterior pixel |Δ| ≤ tol
+ *
+ * Recapture writes to test/.tmp/e2e. That folder is removed at start, on
+ * finish, and on Ctrl-C.
  */
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { spawnSync } from 'child_process';
@@ -29,40 +31,39 @@ import { arg, filterFixtures, onlyIds } from '../args.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
 const FIXTURES = JSON.parse(
-  fs.readFileSync(path.join(__dirname, 'fixtures.json'), 'utf8'),
+  fs.readFileSync(path.join(ROOT, 'test/fixtures.json'), 'utf8'),
 ).fixtures;
 
-const DIR = path.resolve(ROOT, arg('dir', 'test/e2e/screenshots'));
+const DIR = path.resolve(ROOT, arg('dir', 'test/screenshots'));
+const STRICT = !!arg('strict', false);
 const TOL = Number(arg('tol', 16));
-const MASK_MAX = Number(arg('mask-max', 0.02));
+const MASK_ARG = arg('mask-max', null);
+const MASK_MAX = Number(MASK_ARG != null ? MASK_ARG : (STRICT ? 0 : 0.01));
 const ONLY = onlyIds(arg('only', ''));
-const SKIP_REGRESSION = !!arg('skip-regression', false);
-const SKIP_BLA_PT = !!arg('skip-bla-pt', false);
+const TMP_DIR = path.join(ROOT, 'test/.tmp/e2e');
 
-function modesFor(fixture) {
-  return fixture.expectedBlack ? ['BLA'] : ['BLA', 'PT'];
+function removeTmp() {
+  try { fs.rmSync(TMP_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
 }
 
-function listCapturePngs(fixtures) {
-  const files = [];
-  for (const f of fixtures) {
-    for (const mode of modesFor(f)) {
-      files.push(`${f.id}-${mode}.png`);
-    }
-  }
-  return files;
+function installTmpCleanup() {
+  const stop = (signal) => {
+    removeTmp();
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  };
+  process.on('SIGINT', () => stop('SIGINT'));
+  process.on('SIGTERM', () => stop('SIGTERM'));
+  process.on('exit', removeTmp);
 }
 
-function snapshotGoldens(files) {
-  const prev = fs.mkdtempSync(path.join(os.tmpdir(), 'dm-e2e-prev-'));
-  let n = 0;
-  for (const name of files) {
-    const src = path.join(DIR, name);
-    if (!fs.existsSync(src)) continue;
-    fs.copyFileSync(src, path.join(prev, name));
-    n++;
-  }
-  return { prevDir: prev, count: n };
+function capturedPng(dir, id) {
+  const bla = `${id}-BLA.png`;
+  const pt = `${id}-PT.png`;
+  const hasBla = fs.existsSync(path.join(dir, bla));
+  const hasPt = fs.existsSync(path.join(dir, pt));
+  if (hasBla && !hasPt) return bla;
+  if (hasPt && !hasBla) return pt;
+  return null;
 }
 
 function compareGray(oldImg, newImg) {
@@ -77,6 +78,7 @@ function compareGray(oldImg, newImg) {
   let extN = 0;
   let absSum = 0;
   let maxAbs = 0;
+  let overTol = 0;
   for (let i = 0; i < n; i++) {
     const a = oldImg.gray[i];
     const b = newImg.gray[i];
@@ -87,6 +89,7 @@ function compareGray(oldImg, newImg) {
       const d = Math.abs(a - b);
       absSum += d;
       if (d > maxAbs) maxAbs = d;
+      if (d > TOL) overTol++;
       extN++;
     }
   }
@@ -96,7 +99,11 @@ function compareGray(oldImg, newImg) {
   if (maskFrac > MASK_MAX) {
     errors.push(`mask disagree ${(maskFrac * 100).toFixed(2)}% > ${(MASK_MAX * 100).toFixed(1)}%`);
   }
-  if (mae > TOL) {
+  if (STRICT) {
+    if (maxAbs > TOL) {
+      errors.push(`exterior maxΔ ${maxAbs} > tol ${TOL} (${overTol} px, strict)`);
+    }
+  } else if (mae > TOL) {
     errors.push(`exterior MAE ${mae.toFixed(2)} > tol ${TOL} (maxΔ=${maxAbs})`);
   }
   return {
@@ -106,32 +113,31 @@ function compareGray(oldImg, newImg) {
   };
 }
 
-function regressionVsPrev(fixtures, prevDir) {
-  console.log(`\nRegression (new vs previous) in ${path.relative(ROOT, DIR)}`);
-  console.log(`tol=${TOL}  mask-max=${MASK_MAX}`);
+function regressionVsPrev(fixtures, newDir) {
+  console.log(`\nRegression (new vs golden) in ${path.relative(ROOT, DIR)}`);
+  console.log(
+    `tol=${TOL}  mask-max=${MASK_MAX}`
+      + (STRICT ? '  strict (per-pixel |Δ| ≤ tol)' : ''),
+  );
   let failed = 0;
-  let compared = 0;
-  let missingOld = 0;
 
   for (const f of fixtures) {
-    for (const mode of modesFor(f)) {
-      const name = `${f.id}-${mode}.png`;
-      const oldPath = path.join(prevDir, name);
-      const newPath = path.join(DIR, name);
-      const label = `${f.id}[${mode}]`;
+      const name = capturedPng(newDir, f.id);
+      const label = name ? `${f.id}[${name.includes('-BLA.') ? 'BLA' : 'PT'}]` : f.id;
 
-      if (!fs.existsSync(newPath)) {
+      if (!name) {
         failed++;
         console.log(`  FAIL ${label}  missing new capture`);
         continue;
       }
+      const oldPath = path.join(DIR, name);
+      const newPath = path.join(newDir, name);
       if (!fs.existsSync(oldPath)) {
-        missingOld++;
-        console.log(`  skip ${label}  (no previous golden)`);
+        failed++;
+        console.log(`  FAIL ${label}  no golden (run make-screenshots)`);
         continue;
       }
 
-      compared++;
       let oldImg;
       let newImg;
       try {
@@ -151,12 +157,8 @@ function regressionVsPrev(fixtures, prevDir) {
         console.log(`  FAIL ${label}  ${r.meta}`);
         for (const e of r.errors) console.log(`       ${e}`);
       }
-    }
   }
 
-  if (!compared && missingOld) {
-    console.log('  (no previous goldens — capture stored as new baseline)');
-  }
   return failed;
 }
 
@@ -172,9 +174,10 @@ function runNode(script, extraArgs = []) {
 }
 
 function forwardArgs() {
-  // Pass through flags that capture / bla-pt understand.
   return process.argv.slice(2).filter((a) => {
-    if (a === '--skip-regression' || a === '--skip-bla-pt') return false;
+    if (a === '--strict' || a.startsWith('--strict=')) return false;
+    if (a.startsWith('--out=') || a.startsWith('--modes=')) return false;
+    if (a === '--timings' || a === '--skip-timings') return false;
     return true;
   });
 }
@@ -186,57 +189,24 @@ function main() {
     process.exit(1);
   }
 
-  fs.mkdirSync(DIR, { recursive: true });
-  const files = listCapturePngs(fixtures);
-  const { prevDir, count } = snapshotGoldens(files);
-  console.log(`E2E: snapshotted ${count} previous PNG(s) → ${prevDir}`);
-
-  console.log('\n1) Capture screenshots');
+  installTmpCleanup();
+  removeTmp();
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  console.log(`E2E: capture app render to ${path.relative(ROOT, TMP_DIR)} (screenshots unchanged, mask 1%)`);
   const capStatus = runNode(
     path.join('test/e2e/make-screenshots.mjs'),
-    forwardArgs(),
+    [...forwardArgs(), `--out=${TMP_DIR}`, '--skip-timings'],
   );
   if (capStatus !== 0) {
-    // Restore any PNGs we already overwrote before aborting.
-    let restored = 0;
-    for (const name of files) {
-      const bak = path.join(prevDir, name);
-      if (!fs.existsSync(bak)) continue;
-      fs.copyFileSync(bak, path.join(DIR, name));
-      restored++;
-    }
-    console.error(
-      `\nCapture failed — restored ${restored} previous golden(s) from snapshot.`,
-    );
-    try {
-      fs.rmSync(prevDir, { recursive: true, force: true });
-    } catch { /* ignore */ }
+    removeTmp();
     process.exit(capStatus);
   }
 
-  let failed = 0;
-
-  if (!SKIP_REGRESSION) {
-    failed += regressionVsPrev(fixtures, prevDir);
-  }
-
-  if (!SKIP_BLA_PT) {
-    console.log('\n2) BLA↔PT gate');
-    const ptStatus = runNode(
-      path.join('test/e2e/compare-bla-pt.mjs'),
-      forwardArgs(),
-    );
-    if (ptStatus !== 0) failed++;
-  }
-
-  try {
-    fs.rmSync(prevDir, { recursive: true, force: true });
-  } catch {
-    /* ignore */
-  }
+  const failed = regressionVsPrev(fixtures, TMP_DIR);
+  removeTmp();
 
   if (failed) {
-    console.error(`\nE2E failed (${failed} check group(s))`);
+    console.error(`\nE2E failed (${failed})`);
     process.exit(1);
   }
   console.log('\nE2E ok');

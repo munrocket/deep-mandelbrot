@@ -1,7 +1,7 @@
 /**
  * CPU-check golden G-buffer screenshots: 10×10 grid, GPU PNG vs CPU BD.
  *
- * For each fixture, loads `<id>-BLA.png`, probes a fixed 10×10 pixel-center
+ * For each fixture, loads the preferable-mode PNG (`<id>-BLA.png` or `<id>-PT.png`), probes a fixed 10×10 pixel-center
  * grid, runs the BigDecimal lognu oracle (same points for stretch), and
  * compares gray within ±tol using the PNG's full-image lognu range.
  * If that misses but interior/exterior agrees, pairwise lognu order still passes.
@@ -10,7 +10,7 @@
  *   npm run test:cpu
  *
  * Options:
- *   --dir=test/e2e/screenshots
+ *   --dir=test/screenshots
  *   --tol=16
  *   --grid=10
  *   --max-iters=N
@@ -20,7 +20,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { decodePngGray, sampleGray } from '../e2e/packing.mjs';
-import { arg, filterFixtures, onlyIds } from '../args.mjs';
+import { arg, filterFixtures, onlyIds, preferredMode } from '../args.mjs';
 import {
   EXPORT_W,
   EXPORT_H,
@@ -33,10 +33,10 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '../..');
 const FIXTURES = JSON.parse(
-  fs.readFileSync(path.join(ROOT, 'test/e2e/fixtures.json'), 'utf8'),
+  fs.readFileSync(path.join(ROOT, 'test/fixtures.json'), 'utf8'),
 ).fixtures;
 
-const DIR = path.resolve(ROOT, arg('dir', 'test/e2e/screenshots'));
+const DIR = path.resolve(ROOT, arg('dir', 'test/screenshots'));
 const TOL = Number(arg('tol', 16));
 const ORDER_MIN = 0.8;
 const GRID = Math.max(2, Number(arg('grid', 10)) || 10);
@@ -44,7 +44,7 @@ const MAX_ITERS_ARG = arg('max-iters', null);
 const ONLY = onlyIds(arg('only', ''));
 
 function loadTimings() {
-  const p = path.join(ROOT, 'test/e2e/timings.json');
+  const p = path.join(ROOT, 'test/timings.json');
   if (!fs.existsSync(p)) return {};
   try {
     const data = JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -57,9 +57,9 @@ function loadTimings() {
 const TIMINGS = loadTimings();
 
 /** Full-image lognu range the PNG was stretched with. */
-function pngStretch(id) {
+function pngStretch(id, mode) {
   const row = TIMINGS[id];
-  const e = row && (row.BLA || row.PT);
+  const e = row && row[mode];
   if (!e || !(Number(e.lognuMax) > Number(e.lognuMin))) return null;
   return { min: Number(e.lognuMin), max: Number(e.lognuMax) };
 }
@@ -151,7 +151,8 @@ function printFixture(r) {
 
 function checkFixture(fixture) {
   const id = fixture.id;
-  const file = `${id}-BLA.png`;
+  const mode = preferredMode(fixture);
+  const file = `${id}-${mode}.png`;
   const full = path.join(DIR, file);
   const errors = [];
   if (!fs.existsSync(full)) {
@@ -178,7 +179,7 @@ function checkFixture(fixture) {
     gridW: GRID,
     gridH: GRID,
   });
-  const stretch = pngStretch(id);
+  const stretch = pngStretch(id, mode);
   if (!stretch && !fixture.expectedBlack) {
     return {
       id,

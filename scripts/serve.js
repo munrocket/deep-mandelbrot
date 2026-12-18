@@ -164,6 +164,20 @@ self.addEventListener('fetch', (e) => {
 });
 `;
 
+/** Serve the preload for the chunk on disk, even if index.html still names an older hash. */
+function withLivePreload(data) {
+  let chunk;
+  try {
+    chunk = require('./sync-preload.js').appChunkName(path.join(PUBLIC, 'build'));
+  } catch {
+    return data;
+  }
+  const html = data.toString('utf8');
+  const re = /(<link id="dm-preload" rel="modulepreload" href=")[^"]+(")/;
+  if (!re.test(html)) return data;
+  return Buffer.from(html.replace(re, `$1/build/${chunk}$2`));
+}
+
 const { trusted } = ensureCerts();
 
 const server = https.createServer(
@@ -214,7 +228,8 @@ const server = https.createServer(
           return;
         }
         const ext = path.extname(filePath).toLowerCase();
-        send(req, res, 200, data, MIME[ext] || 'application/octet-stream', ext);
+        const body = filePath.endsWith(`${path.sep}index.html`) ? withLivePreload(data) : data;
+        send(req, res, 200, body, MIME[ext] || 'application/octet-stream', ext);
       });
     });
   }

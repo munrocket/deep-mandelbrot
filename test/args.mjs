@@ -13,6 +13,26 @@ export function onlyIds(raw) {
     : null;
 }
 
+/** Same gate as the app's auto-BLA (`shouldAutoBla`). */
+const AUTO_BLA_SCALE = 1e-20;
+
+/**
+ * Mode the interactive app would run for this fixture.
+ * Uses fixture.mode when fixtures-fix recorded the live choice.
+ * Otherwise BLA when |scale| ≤ 1e-20 (including f64 underflow).
+ */
+export function preferredMode(fixture) {
+  const pinned = String(fixture?.mode || '').toUpperCase();
+  if (pinned === 'BLA' || pinned === 'PT') return pinned;
+  const text = String(fixture?.scale ?? '').trim();
+  const s = Number(text);
+  if (!(s > 0) || !Number.isFinite(s)) {
+    if (/e\s*-/i.test(text)) return 'BLA';
+    return 'PT';
+  }
+  return s <= AUTO_BLA_SCALE ? 'BLA' : 'PT';
+}
+
 /** Band from id prefix: `l3-spine` → `L3`. */
 export function bandFromId(fixtureOrId) {
   const id = typeof fixtureOrId === 'string'

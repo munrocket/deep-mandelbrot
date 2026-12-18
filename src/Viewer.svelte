@@ -76,20 +76,22 @@
   let gpuRetrying = false;
   let onRetryGpu = () => {};
 
-  // Console capture: ?export=lognu forces 160×120 and locks hash #mode (skip auto-BLA).
+  // Console capture: ?export=lognu forces 160×120.
+  // Hash mode= pins PT/BLA (BLA↔PT). Without mode=, use the same auto choice as interactive.
   const searchParams = typeof location !== 'undefined'
     ? new URLSearchParams(location.search)
     : null;
   const exportLognu = !!(searchParams && searchParams.get('export') === 'lognu');
-  const lockMode = exportLognu;
+  const hashPinsMode = typeof location !== 'undefined' && hashHasMode(location.hash);
+  const lockMode = exportLognu && hashPinsMode;
 
   const loadedAim = readAimFromLocation();
   let aim = loadedAim || DEFAULT_AIM();
   coloring = exportLognu ? 'smooth' : (aim.coloring || coloring || 'smooth');
   const loadedIters = loadedAim && loadedAim.iters != null ? loadedAim.iters : null;
   if (loadedIters != null) showIters = loadedIters;
-  // Hash mode= pins; else auto by |hx| ≤ 1e-20. export=lognu keeps hash mode.
-  let modePinned = !lockMode && typeof location !== 'undefined' && hashHasMode(location.hash);
+  // Hash mode= pins; else auto by |hx| ≤ 1e-20.
+  let modePinned = !lockMode && hashPinsMode;
   if (lockMode || modePinned) {
     showMode = loadedAim && loadedAim.mode === 'BLA' ? 'BLA' : 'PT';
   } else {
@@ -1202,7 +1204,7 @@
         imax = Math.round(autoBase * itersMult);
       }
       imax = Math.max(MIN_ITERS, Math.min(MAX_ITERS, imax | 0));
-      // Auto PT↔BLA by zoom depth (|hx| ≤ 1e-20); skipped when export/hash/footer pins mode.
+      // Auto PT↔BLA by zoom depth (|hx| ≤ 1e-20); skipped when hash mode= pins the choice.
       if (!lockMode && !modePinned) {
         const nextMode = shouldAutoBla(snap.hx) ? 'BLA' : 'PT';
         if (nextMode !== showMode) {
