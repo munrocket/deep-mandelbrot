@@ -500,6 +500,39 @@ export function bdFrexp(v) {
   return { m: neg ? -m : m, e };
 }
 
+/**
+ * Exact (a − b) / (scaleM · 2^scaleE) as f64 without intermediate f64 underflow.
+ * Works down to arbitrarily deep scales (e.g. 1e-1000) with one BigInt subtract.
+ */
+export function bdDeltaDivScale(a, b, scaleM, scaleE) {
+  const ax = isBD(a) ? a : bd(a);
+  const bx = isBD(b) ? b : bd(b);
+  if (ax === bx) return 0;
+  let ai = ax.bigint;
+  let bi = bx.bigint;
+  let divex = ax.divex;
+  if (bx.divex > divex) {
+    ai <<= BigInt(bx.divex - divex);
+    divex = bx.divex;
+  } else if (divex > bx.divex) {
+    bi <<= BigInt(divex - bx.divex);
+  }
+  const diff = ai - bi;
+  if (diff === 0n) return 0;
+  const neg = diff < 0n;
+  const mag = neg ? -diff : diff;
+  const bl = bitLengthBigInt(mag);
+  const keep = Math.min(53, bl);
+  const drop = bl - keep;
+  const sig = drop > 0 ? mag >> BigInt(drop) : mag;
+  const dm = Number(sig) * 2 ** -keep;
+  const de = bl - divex - scaleE;
+  if (de > 1020) return neg ? -Infinity : Infinity;
+  if (de < -1070) return 0;
+  const val = (dm / scaleM) * 2 ** de;
+  return neg ? -val : val;
+}
+
 /** Complex number with BigDecimal components. */
 export function C(x, y = BD0) {
   return { x: bd(x), y: bd(y) };

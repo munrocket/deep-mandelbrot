@@ -27,7 +27,7 @@ import {
   WORKGROUP_Y,
 } from './shaders.wgsl.js';
 import { DEFAULT_COLORING, resolveColoring } from './color.wgsl.js';
-import { bd, sub, toNumber, digitsForScale, rounding } from './bd.js';
+import { bd, bdFrexp, bdDeltaDivScale } from './bd.js';
 
 // Rollup replaces __ENABLE_GPU_TIMESTAMPS__ with true locally, false when GPU_TIMERS=0.
 // Requesting timestamp-query changes backend scheduling, so deploys leave it off.
@@ -355,16 +355,14 @@ export async function createRenderer(canvas, opts = {}) {
       size: COMPUTE_UNIFORM_SIZE,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     }));
-  // Two present UBO slots so transition can draw two quads in one pass
-  // without the second writeBuffer clobbering the first draw's uniforms.
-  const presentUniformBuffer0 = device.createBuffer({
-    size: PRESENT_UNIFORM_SIZE,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
-  const presentUniformBuffer1 = device.createBuffer({
-    size: PRESENT_UNIFORM_SIZE,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
+  // Three present UBO slots so multi-layer transition (prevScreen + prevCoarse + current)
+  // can draw up to three quads in one pass without clobbering uniforms mid-encoder.
+  const PRESENT_UNIFORM_SLOTS = 3;
+  const presentUniformBuffers = Array.from({ length: PRESENT_UNIFORM_SLOTS }, () =>
+    device.createBuffer({
+      size: PRESENT_UNIFORM_SIZE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    }));
 
   const computeUniformBytes = new ArrayBuffer(COMPUTE_UNIFORM_SIZE);
   const computeUniformF32 = new Float32Array(computeUniformBytes);
@@ -392,6 +390,10 @@ export async function createRenderer(canvas, opts = {}) {
 
   let prevScreen = null;
   let prevScreenView = null;
+  /** @type {GPUTexture[]} prevCoarse_4x4, prevCoarse_16x16 (updated coarse snapshot on interrupt) */
+  let prevCoarse = [null, null];
+  /** @type {GPUTextureView[]} */
+  let prevCoarseSampleViews = [null, null];
   let screen = null;
   let screenStoreView = null;
   let screenSampleView = null;
@@ -415,8 +417,31 @@ export async function createRenderer(canvas, opts = {}) {
 
   let hasScreen = false;
   let hasPrevScreen = false;
+  let hasPrevCoarse = false;
+  let prevCoarseStride = 0;
   let bestPassStride = 0;
   let writingStride = 0;
+  /** Cached CSS box size — avoids forced layout reflows in rAF present(). */
+  let cachedCssW = 0;
+  let cachedCssH = 0;
+  let layoutDirty = true;
+  let canvasResizeObserver = null;
+  if (typeof ResizeObserver === 'function' && canvas) {
+    canvasResizeObserver = new ResizeObserver((entries) => {
+      const entry = entries && entries[0];
+      if (entry && entry.contentRect) {
+        cachedCssW = entry.contentRect.width;
+        cachedCssH = entry.contentRect.height;
+        layoutDirty = false;
+      } else {
+        layoutDirty = true;
+      }
+    });
+    canvasResizeObserver.observe(canvas);
+  }
+  function markLayoutDirty() {
+    layoutDirty = true;
+  }
   /** Content size baked into the texture pool (may differ from canvas while frozen). */
   let poolContentW = 0;
   let poolContentH = 0;
@@ -514,18 +539,24 @@ export async function createRenderer(canvas, opts = {}) {
     forceSize = size && size.width > 0 && size.height > 0
       ? { width: size.width | 0, height: size.height | 0 }
       : null;
+    layoutDirty = true;
   }
 
   function destroyPool() {
     clearBindGroupCaches();
     pendingScreenClear = false;
     if (prevScreen) prevScreen.destroy();
+    for (const t of prevCoarse) {
+      if (t) t.destroy();
+    }
     if (screen) screen.destroy();
     for (const t of coarse) {
       if (t) t.destroy();
     }
     prevScreen = null;
     prevScreenView = null;
+    prevCoarse = [null, null];
+    prevCoarseSampleViews = [null, null];
     screen = null;
     screenStoreView = null;
     screenSampleView = null;
@@ -534,6 +565,8 @@ export async function createRenderer(canvas, opts = {}) {
     coarseSampleViews = [null, null];
     hasScreen = false;
     hasPrevScreen = false;
+    hasPrevCoarse = false;
+    prevCoarseStride = 0;
     bestPassStride = 0;
     writingStride = 0;
     poolContentW = 0;
@@ -623,17 +656,35 @@ export async function createRenderer(canvas, opts = {}) {
         mipLevelCount: 1,
       });
       coarseSampleViews[i] = coarse[i].createView();
+      prevCoarse[i] = device.createTexture({
+        size: [sizes[i][0], sizes[i][1]],
+        format: GBUFFER_FORMAT,
+        mipLevelCount: 1,
+        usage:
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.COPY_DST |
+          GPUTextureUsage.COPY_SRC,
+      });
+      prevCoarseSampleViews[i] = prevCoarse[i].createView();
     }
   }
 
-  function configureDisplay() {
+  function configureDisplay(forceReadLayout = false) {
     const dpr = window.devicePixelRatio || 1;
-    const w = forceSize
-      ? Math.max(1, forceSize.width)
-      : Math.max(1, Math.floor(canvas.clientWidth * dpr));
-    const h = forceSize
-      ? Math.max(1, forceSize.height)
-      : Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    let w;
+    let h;
+    if (forceSize) {
+      w = Math.max(1, forceSize.width);
+      h = Math.max(1, forceSize.height);
+    } else {
+      if (forceReadLayout || layoutDirty || cachedCssW <= 0 || cachedCssH <= 0) {
+        cachedCssW = canvas.clientWidth;
+        cachedCssH = canvas.clientHeight;
+        layoutDirty = false;
+      }
+      w = Math.max(1, Math.floor(cachedCssW * dpr));
+      h = Math.max(1, Math.floor(cachedCssH * dpr));
+    }
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
@@ -660,14 +711,16 @@ export async function createRenderer(canvas, opts = {}) {
 
   function freezeTexturePool() {
     poolFrozen = true;
+    layoutDirty = true;
   }
 
   function unfreezeTexturePool() {
     poolFrozen = false;
+    layoutDirty = true;
   }
 
   function configure() {
-    return configureDisplay();
+    return configureDisplay(true);
   }
 
   function getTextureSizes() {
@@ -883,111 +936,187 @@ export async function createRenderer(canvas, opts = {}) {
     device.queue.writeBuffer(winnerBuffer, 0, new Uint32Array([0, 0]));
   }
 
-  /**
-   * baked − display via BD (never subtract absolute centers in f32).
-   * Returns f64; may be ~1e-38 — only used before dividing by disp hx.
-   */
-  function centerDelta(baked, disp) {
-    if (baked === disp) return [0, 0];
-    if (baked.xBd != null && baked.xBd === disp.xBd && baked.yBd != null && baked.yBd === disp.yBd) {
-      return [0, 0];
+  /** Extract normalized positive scale { m ∈ [0.5, 1), e } without f64 underflow. */
+  function aimScaleME(a) {
+    if (a && a.hxM > 0 && Number.isFinite(a.hxExp2)) {
+      return { m: a.hxM, e: a.hxExp2 };
     }
-    const hx = Math.min(
-      Math.abs(disp.hx != null ? disp.hx : 1),
-      Math.abs(baked.hx != null ? baked.hx : 1),
-    );
-    const dig = Math.max(16, digitsForScale(hx > 0 ? hx : 1e-16));
-    const r = rounding(dig);
-    const bx = baked.xBd != null ? baked.xBd : bd(baked.x || 0);
-    const by = baked.yBd != null ? baked.yBd : bd(baked.y || 0);
-    const dx = disp.xBd != null ? disp.xBd : bd(disp.x || 0);
-    const dy = disp.yBd != null ? disp.yBd : bd(disp.y || 0);
-    return [toNumber(sub(bx, dx, r)), toNumber(sub(by, dy, r))];
+    if (a && a.hxBd != null) {
+      const f = bdFrexp(a.hxBd);
+      if (f.m !== 0) return { m: Math.abs(f.m), e: f.e };
+    }
+    const hx = a && a.hx != null && Number.isFinite(a.hx) && a.hx !== 0 ? Math.abs(a.hx) : 1;
+    const f = frexp64(hx);
+    return f.m !== 0 ? { m: Math.abs(f.m), e: f.e } : { m: 0.5, e: 1 };
+  }
+
+  /** Exact |a.hx| / |b.hx| without f64 underflow at deep scales (e.g. 1e-1000). */
+  function scaleRatio(a, b) {
+    if (a === b) return 1;
+    const sa = aimScaleME(a);
+    const sb = aimScaleME(b);
+    const de = sa.e - sb.e;
+    if (de > 1020) return Infinity;
+    if (de < -1070) return 0;
+    return (sa.m / sb.m) * Math.pow(2, de);
+  }
+
+  function aimAspectOf(a, fallback) {
+    if (a && a.aspect > 0 && Number.isFinite(a.aspect)) return a.aspect;
+    if (a && a.hx && a.hy && Number.isFinite(a.hx) && Number.isFinite(a.hy) && a.hy !== 0) {
+      return Math.abs(a.hx / a.hy);
+    }
+    return fallback;
   }
 
   const IDENTITY_FORWARD_MAP = { mapMat: [1, 0, 0, 1], mapOff: [0, 0] };
-  const forwardMapCache = [null, null];
+  const forwardMapCache = Array.from({ length: PRESENT_UNIFORM_SLOTS }, () => null);
+  /** Cache (baked - disp.base) / |disp.base.hx| across frames of an eased transition. */
+  const baseDeltaCache = Array.from({ length: PRESENT_UNIFORM_SLOTS }, () => null);
+
+  /**
+   * Normalized center delta (baked - disp) / |disp.hx| without f64 underflow.
+   * During eased transitions (disp.base != null), uses cached base delta → 0 BigInt ops/frame.
+   */
+  function normalizedCenterDelta(baked, disp, slot) {
+    if (baked === disp) return [0, 0];
+    if (disp.base) {
+      const base = disp.base;
+      let bx0 = 0;
+      let by0 = 0;
+      if (baked !== base && !(baked.xBd != null && baked.xBd === base.xBd && baked.yBd != null && baked.yBd === base.yBd)) {
+        const dc = baseDeltaCache[slot];
+        if (dc && dc.bx === baked.xBd && dc.by === baked.yBd && dc.ox === base.xBd && dc.oy === base.yBd
+          && dc.om === base.hxM && dc.oe === base.hxExp2) {
+          bx0 = dc.dx;
+          by0 = dc.dy;
+        } else {
+          const so = aimScaleME(base);
+          const ax = baked.xBd != null ? baked.xBd : bd(baked.x || 0);
+          const ay = baked.yBd != null ? baked.yBd : bd(baked.y || 0);
+          const ox = base.xBd != null ? base.xBd : bd(base.x || 0);
+          const oy = base.yBd != null ? base.yBd : bd(base.y || 0);
+          bx0 = bdDeltaDivScale(ax, ox, so.m, so.e);
+          by0 = bdDeltaDivScale(ay, oy, so.m, so.e);
+          baseDeltaCache[slot] = {
+            bx: baked.xBd, by: baked.yBd, ox: base.xBd, oy: base.yBd,
+            om: base.hxM, oe: base.hxExp2, dx: bx0, dy: by0,
+          };
+        }
+      }
+      const baseOverDisp = scaleRatio(base, disp);
+      return [
+        (bx0 - (disp.offX || 0)) * baseOverDisp,
+        (by0 - (disp.offY || 0)) * baseOverDisp,
+      ];
+    }
+    if (baked.xBd != null && baked.xBd === disp.xBd && baked.yBd != null && baked.yBd === disp.yBd) {
+      return [0, 0];
+    }
+    const sd = aimScaleME(disp);
+    const ax = baked.xBd != null ? baked.xBd : bd(baked.x || 0);
+    const ay = baked.yBd != null ? baked.yBd : bd(baked.y || 0);
+    const dx = disp.xBd != null ? disp.xBd : bd(disp.x || 0);
+    const dy = disp.yBd != null ? disp.yBd : bd(disp.y || 0);
+    return [
+      bdDeltaDivScale(ax, dx, sd.m, sd.e),
+      bdDeltaDivScale(ay, dy, sd.m, sd.e),
+    ];
+  }
 
   /**
    * Forward map as O(1) clip affine in f64: clip = M·a + off.
-   * Absolute hx ~1e-38 must not enter f32 uniforms (underflow → wrong verts).
+   * Ratios and deltas stay normalized by |disp.hx|, working down to 1e-1000+.
    */
-  function buildForwardMap(baked, disp, aspect) {
-    if (baked === disp && (disp.hx == null || disp.hx > 0) && (disp.hy == null || disp.hy > 0)) {
+  function buildForwardMap(baked, disp, aspect, slot = 0) {
+    if (baked === disp && !disp.base) {
       return IDENTITY_FORWARD_MAP;
     }
     const asp = Math.max(aspect > 0 ? aspect : 1, 1e-6);
-    const dHx = disp.hx != null && Number.isFinite(disp.hx) && disp.hx !== 0 ? disp.hx : 1;
-    const bHx = baked.hx != null && Number.isFinite(baked.hx) && baked.hx !== 0 ? baked.hx : dHx;
-    const dsx = dHx;
-    const dsy = disp.hy != null && Number.isFinite(disp.hy) && disp.hy !== 0
-      ? disp.hy
-      : dHx / asp;
-    const bsx = bHx;
-    // Prefer baked.hy so a frozen resize warp keeps the texture aspect (no stretch).
-    const bsy = baked.hy != null && Number.isFinite(baked.hy) && baked.hy !== 0
-      ? baked.hy
-      : bHx / asp;
-    const dsxA = Math.max(Math.abs(dsx), Number.MIN_VALUE);
-    const dsyA = Math.max(Math.abs(dsy), Number.MIN_VALUE);
-    const [ddx, ddy] = centerDelta(baked, disp);
-    const dsin = Math.sin(disp.phi || 0);
+    const aspectD = aimAspectOf(disp, asp);
+    const aspectB = aimAspectOf(baked, asp);
+    const r = scaleRatio(baked, disp);
+    const [nx, ny] = normalizedCenterDelta(baked, disp, slot);
+    const dPhi = (baked.phi || 0) - (disp.phi || 0);
+    const cosD = Math.cos(dPhi);
+    const sinD = Math.sin(dPhi);
     const dcos = Math.cos(disp.phi || 0);
-    const bsin = Math.sin(baked.phi || 0);
-    const bcos = Math.cos(baked.phi || 0);
-    // Columns of R_baked · diag(baked_size), then R_disp⁻¹ / disp_size (f64).
-    const c0x = bsx * bcos;
-    const c0y = bsx * bsin;
-    const c1x = -bsy * bsin;
-    const c1y = bsy * bcos;
+    const dsin = Math.sin(disp.phi || 0);
     return {
       mapMat: [
-        (c0x * dcos + c0y * dsin) / dsxA,
-        (-c0x * dsin + c0y * dcos) / dsyA,
-        (c1x * dcos + c1y * dsin) / dsxA,
-        (-c1x * dsin + c1y * dcos) / dsyA,
+        r * cosD,
+        r * aspectD * sinD,
+        (-r / aspectB) * sinD,
+        r * (aspectD / aspectB) * cosD,
       ],
       mapOff: [
-        (ddx * dcos + ddy * dsin) / dsxA,
-        (-ddx * dsin + ddy * dcos) / dsyA,
+        nx * dcos + ny * dsin,
+        (-nx * dsin + ny * dcos) * aspectD,
       ],
     };
   }
 
-  function writePresentUniforms(buffer, {
-    time,
-    discardEmpty,
-    contentScale,
-    aspect,
-    displayAim,
-    bakedAim,
-  }) {
-    const disp = displayAim || { x: 0, y: 0, hx: 1, phi: 0 };
-    const baked = bakedAim || disp;
-    const slot = buffer === presentUniformBuffer1 ? 1 : 0;
+  function resolveForwardMap(slot, baked, disp, aspect) {
     const cached = forwardMapCache[slot];
-    let fm;
     if (
       cached
       && cached.baked === baked
       && cached.disp === disp
       && cached.aspect === aspect
-      && cached.bHx === baked.hx && cached.bHy === baked.hy && cached.bPhi === baked.phi
-      && cached.dHx === disp.hx && cached.dHy === disp.hy && cached.dPhi === disp.phi
+      && cached.bHxM === baked.hxM && cached.bHxE === baked.hxExp2 && cached.bHx === baked.hx && cached.bPhi === baked.phi
+      && cached.dHxM === disp.hxM && cached.dHxE === disp.hxExp2 && cached.dHx === disp.hx && cached.dPhi === disp.phi
       && cached.bx === baked.xBd && cached.by === baked.yBd
       && cached.dx === disp.xBd && cached.dy === disp.yBd
+      && cached.dBase === disp.base && cached.dOffX === disp.offX && cached.dOffY === disp.offY
     ) {
-      fm = cached.fm;
-    } else {
-      fm = buildForwardMap(baked, disp, aspect);
-      forwardMapCache[slot] = {
-        baked, disp, aspect,
-        bHx: baked.hx, bHy: baked.hy, bPhi: baked.phi,
-        dHx: disp.hx, dHy: disp.hy, dPhi: disp.phi,
-        bx: baked.xBd, by: baked.yBd, dx: disp.xBd, dy: disp.yBd,
-        fm,
-      };
+      return cached.fm;
     }
+    const fm = buildForwardMap(baked, disp, aspect, slot);
+    forwardMapCache[slot] = {
+      baked, disp, aspect,
+      bHxM: baked.hxM, bHxE: baked.hxExp2, bHx: baked.hx, bPhi: baked.phi,
+      dHxM: disp.hxM, dHxE: disp.hxExp2, dHx: disp.hx, dPhi: disp.phi,
+      bx: baked.xBd, by: baked.yBd, dx: disp.xBd, dy: disp.yBd,
+      dBase: disp.base, dOffX: disp.offX, dOffY: disp.offY,
+      fm,
+    };
+    return fm;
+  }
+
+  /** True if forward-mapped quad [-1,1]² intersects clip [-1,1]² and is >= ~0.2 px. */
+  function isQuadVisible(fm) {
+    const m = fm.mapMat;
+    const o = fm.mapOff;
+    const extX = Math.abs(m[0]) + Math.abs(m[2]);
+    const extY = Math.abs(m[1]) + Math.abs(m[3]);
+    if (!Number.isFinite(extX) || !Number.isFinite(extY) || !Number.isFinite(o[0]) || !Number.isFinite(o[1])) {
+      return false;
+    }
+    if (extX < 1e-4 || extY < 1e-4) return false;
+    if (Math.abs(o[0]) - extX > 1 || Math.abs(o[1]) - extY > 1) return false;
+    return true;
+  }
+
+  /** Conservative check: true when opaque quad covers the entire clip viewport [-1,1]². */
+  function quadCoversViewport(fm) {
+    if (fm === IDENTITY_FORWARD_MAP) return true;
+    const m = fm.mapMat;
+    const o = fm.mapOff;
+    // Fast check for unrotated (or nearly axis-aligned) quads covering [-1,1]².
+    if (Math.abs(m[1]) < 1e-6 && Math.abs(m[2]) < 1e-6) {
+      const sx = Math.abs(m[0]);
+      const sy = Math.abs(m[3]);
+      return (sx - Math.abs(o[0]) >= 1 - 1e-5) && (sy - Math.abs(o[1]) >= 1 - 1e-5);
+    }
+    return false;
+  }
+
+  function writePresentUniforms(slot, {
+    time,
+    discardEmpty,
+    contentScale,
+    fm,
+  }) {
     const { mapMat, mapOff } = fm;
     presentUniformF32[0] = time || 0;
     presentUniformU32[1] = discardEmpty ? 1 : 0;
@@ -1001,7 +1130,7 @@ export async function createRenderer(canvas, opts = {}) {
     presentUniformF32[9] = mapOff[1];
     presentUniformF32[10] = 0;
     presentUniformF32[11] = 0;
-    device.queue.writeBuffer(buffer, 0, presentUniformBytes);
+    device.queue.writeBuffer(presentUniformBuffers[slot], 0, presentUniformBytes);
   }
 
   /**
@@ -1613,20 +1742,45 @@ export async function createRenderer(canvas, opts = {}) {
       return;
     }
     hasPrevScreen = true;
+    // Full-res supersedes any older interrupted coarse snapshot.
+    hasPrevCoarse = false;
+    prevCoarseStride = 0;
   }
 
-  function getPresentBindGroup(uniformBuffer, texView, sampler) {
-    const uboId = uniformBuffer === presentUniformBuffer0
-      ? '0'
-      : uniformBuffer === presentUniformBuffer1 ? '1' : 'x';
+  /**
+   * Copy a completed coarse pass (stride 4 or 16) into prevCoarse so
+   * interrupting a render before 1×1 keeps the updated texture visible in transitions.
+   * Preserves prevScreen (full-res) behind it for exposed edges when panning/zooming out.
+   */
+  function commitPrevCoarse(stride = bestPassStride) {
+    const idx = coarseIndexForStride(stride);
+    if (lost || idx < 0 || !coarse[idx] || !prevCoarse[idx]) return;
+    const cw = texW / stride;
+    const ch = texH / stride;
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToTexture(
+      { texture: coarse[idx] },
+      { texture: prevCoarse[idx] },
+      [cw, ch],
+    );
+    try {
+      submitEncoder(encoder);
+    } catch {
+      return;
+    }
+    hasPrevCoarse = true;
+    prevCoarseStride = stride;
+  }
+
+  function getPresentBindGroup(slot, texView, sampler) {
     const sampId = sampler === nearestSampler ? 'n' : 'o';
-    const key = `${uboId}|${viewCacheId(texView)}|${sampId}`;
+    const key = `${slot}|${viewCacheId(texView)}|${sampId}`;
     let bg = presentBindGroupCache.get(key);
     if (bg) return bg;
     bg = device.createBindGroup({
       layout: presentPipeline.getBindGroupLayout(0),
       entries: [
-        { binding: 0, resource: { buffer: uniformBuffer } },
+        { binding: 0, resource: { buffer: presentUniformBuffers[slot] } },
         { binding: 1, resource: texView },
         { binding: 2, resource: sampler },
       ],
@@ -1635,25 +1789,21 @@ export async function createRenderer(canvas, opts = {}) {
     return bg;
   }
 
-  function drawTexturedQuad(pass, uniformBuffer, {
+  function drawTexturedQuad(pass, slot, {
     texView,
     sampler,
     time,
     discardEmpty,
     contentScale,
-    aspect,
-    displayAim,
-    bakedAim,
+    fm,
   }) {
-    writePresentUniforms(uniformBuffer, {
+    writePresentUniforms(slot, {
       time,
       discardEmpty,
       contentScale,
-      aspect,
-      displayAim,
-      bakedAim,
+      fm,
     });
-    const bindGroup = getPresentBindGroup(uniformBuffer, texView, sampler);
+    const bindGroup = getPresentBindGroup(slot, texView, sampler);
     pass.setPipeline(presentPipeline);
     pass.setBindGroup(0, bindGroup);
     pass.draw(6); // two-triangle content quad
@@ -1663,10 +1813,12 @@ export async function createRenderer(canvas, opts = {}) {
    * @param {{
    *   time: number,
    *   presentMode?: number,
-   *   displayAim?: { x: number, y: number, hx: number, phi?: number },
-   *   prevAim?: { x: number, y: number, hx: number, phi?: number },
-   *   overlayAim?: { x: number, y: number, hx: number, phi?: number },
-   *   zoomOut?: boolean,
+   *   displayAim?: object,
+   *   prevAim?: object,
+   *   prevCoarseAim?: object,
+   *   screenAim?: object,
+   *   coarseAim?: object,
+   *   overlayAim?: object,
    * }} opts
    */
   function present(opts = {}) {
@@ -1677,10 +1829,13 @@ export async function createRenderer(canvas, opts = {}) {
     const mode = opts.presentMode != null ? opts.presentMode | 0 : PRESENT_MODE_STATIC;
     const canShowScreen = hasScreen && writingStride !== 1;
     const canShowCoarse = bestPassStride > 1;
-    const useTransition = mode === PRESENT_MODE_TRANSITION && hasPrevScreen;
+    const prevCoarseIdx = hasPrevCoarse ? coarseIndexForStride(prevCoarseStride) : -1;
+    const canShowPrevCoarse = prevCoarseIdx >= 0 && !!prevCoarseSampleViews[prevCoarseIdx];
+    const hasAnyPrev = hasPrevScreen || canShowPrevCoarse;
+    const useTransition = mode === PRESENT_MODE_TRANSITION && hasAnyPrev;
 
-    // Cold start: no prev_screen and no 1×1 yet — still show coarse (nearest).
-    if (!canShowScreen && !canShowCoarse && !useTransition) return { width, height };
+    // Cold start: nothing rendered yet.
+    if (!canShowScreen && !canShowCoarse && !hasAnyPrev) return { width, height };
 
     // UV extent of valid content in the padded pool (not the live swapchain size).
     const contentScale = [
@@ -1691,8 +1846,72 @@ export async function createRenderer(canvas, opts = {}) {
     const time = opts.time || 0;
     const displayAim = opts.displayAim || { x: 0, y: 0, hx: 1, phi: 0 };
     const prevAim = opts.prevAim || displayAim;
-    const overlayAim = opts.overlayAim || displayAim;
-    const zoomOut = !!opts.zoomOut;
+    const prevCoarseAim = opts.prevCoarseAim || displayAim;
+    const screenAim = opts.screenAim || opts.overlayAim || displayAim;
+    const coarseAim = opts.coarseAim || opts.overlayAim || displayAim;
+
+    // Assemble draw list before opening render pass (culls offscreen + occluded quads).
+    const drawList = [];
+    if (useTransition) {
+      const candidates = [];
+      if (hasPrevScreen && prevScreenView) {
+        candidates.push({ texView: prevScreenView, bakedAim: prevAim, age: 0 });
+      }
+      if (canShowPrevCoarse) {
+        candidates.push({
+          texView: prevCoarseSampleViews[prevCoarseIdx],
+          bakedAim: prevCoarseAim,
+          age: 1,
+        });
+      }
+      if (canShowScreen && screenSampleView) {
+        candidates.push({ texView: screenSampleView, bakedAim: screenAim, age: 2 });
+      } else if (canShowCoarse) {
+        const cIdx = coarseIndexForStride(bestPassStride);
+        if (cIdx >= 0 && coarseSampleViews[cIdx]) {
+          candidates.push({ texView: coarseSampleViews[cIdx], bakedAim: coarseAim, age: 2 });
+        }
+      }
+      // Painter's order: wider (larger |hx|) draws first (underlay), tighter draws on top;
+      // equal |hx| draws older first so newer updated textures win.
+      candidates.sort((a, b) => {
+        const ratio = scaleRatio(a.bakedAim, b.bakedAim);
+        if (ratio > 1 + 1e-6) return -1;
+        if (ratio < 1 - 1e-6) return 1;
+        return a.age - b.age;
+      });
+      for (let i = 0; i < candidates.length; i++) {
+        const c = candidates[i];
+        const fm = resolveForwardMap(i, c.bakedAim, displayAim, aspect);
+        if (isQuadVisible(fm)) {
+          drawList.push({ texView: c.texView, fm });
+        }
+      }
+      // Occlusion cull: if an upper opaque layer covers [-1,1]², drop everything behind it.
+      let startIdx = 0;
+      for (let i = drawList.length - 1; i > 0; i--) {
+        if (quadCoversViewport(drawList[i].fm)) {
+          startIdx = i;
+          break;
+        }
+      }
+      if (startIdx > 0) drawList.splice(0, startIdx);
+    } else if (canShowScreen && screenSampleView) {
+      const fm = resolveForwardMap(0, screenAim, displayAim, aspect);
+      if (isQuadVisible(fm)) drawList.push({ texView: screenSampleView, fm });
+    } else if (canShowCoarse) {
+      const cIdx = coarseIndexForStride(bestPassStride);
+      if (cIdx >= 0 && coarseSampleViews[cIdx]) {
+        const fm = resolveForwardMap(0, coarseAim, displayAim, aspect);
+        if (isQuadVisible(fm)) drawList.push({ texView: coarseSampleViews[cIdx], fm });
+      }
+    } else if (canShowPrevCoarse) {
+      const fm = resolveForwardMap(0, prevCoarseAim, displayAim, aspect);
+      if (isQuadVisible(fm)) drawList.push({ texView: prevCoarseSampleViews[prevCoarseIdx], fm });
+    } else if (hasPrevScreen && prevScreenView) {
+      const fm = resolveForwardMap(0, prevAim, displayAim, aspect);
+      if (isQuadVisible(fm)) drawList.push({ texView: prevScreenView, fm });
+    }
 
     let encoder;
     let pass;
@@ -1716,68 +1935,15 @@ export async function createRenderer(canvas, opts = {}) {
       throw err;
     }
 
-    const quadBase = {
-      time,
-      discardEmpty: false,
-      contentScale,
-      aspect,
-      displayAim,
-    };
-
-    function drawCoarse(uniformBuffer, bakedAim) {
-      const idx = coarseIndexForStride(bestPassStride);
-      if (idx < 0 || !coarseSampleViews[idx]) return;
-      drawTexturedQuad(pass, uniformBuffer, {
-        texView: coarseSampleViews[idx],
+    for (let i = 0; i < drawList.length; i++) {
+      drawTexturedQuad(pass, i, {
+        texView: drawList[i].texView,
         sampler: nearestSampler,
-        ...quadBase,
-        bakedAim: bakedAim || displayAim,
+        time,
+        discardEmpty: false,
+        contentScale,
+        fm: drawList[i].fm,
       });
-    }
-
-    function drawNew(uniformBuffer) {
-      if (canShowScreen) {
-        drawTexturedQuad(pass, uniformBuffer, {
-          texView: screenSampleView,
-          sampler: nearestSampler,
-          ...quadBase,
-          bakedAim: overlayAim,
-        });
-      } else if (canShowCoarse) {
-        drawCoarse(uniformBuffer, overlayAim);
-      }
-    }
-
-    function drawPrev(uniformBuffer) {
-      drawTexturedQuad(pass, uniformBuffer, {
-        texView: prevScreenView,
-        sampler: nearestSampler,
-        ...quadBase,
-        bakedAim: prevAim,
-      });
-    }
-
-    if (useTransition) {
-      if (zoomOut) {
-        // Zoom-out: new wide underlay, old tight overlay (shrinking inset on top).
-        drawNew(presentUniformBuffer0);
-        drawPrev(presentUniformBuffer1);
-      } else {
-        // Zoom-in: old underlay fills→magnifies, new overlay inset→full.
-        drawPrev(presentUniformBuffer0);
-        drawNew(presentUniformBuffer1);
-      }
-    } else if (canShowScreen) {
-      // Static: baked == display → identity forward map.
-      drawTexturedQuad(pass, presentUniformBuffer0, {
-        texView: screenSampleView,
-        sampler: nearestSampler,
-        ...quadBase,
-        bakedAim: displayAim,
-      });
-    } else if (canShowCoarse) {
-      // Cold start / progressive refine before 1×1: nearest-upsampled coarse.
-      drawCoarse(presentUniformBuffer0, displayAim);
     }
 
     pass.end();
@@ -1853,9 +2019,12 @@ export async function createRenderer(canvas, opts = {}) {
     poolFrozen = false;
     pendingScreenClear = false;
     clearBindGroupCaches();
+    if (canvasResizeObserver) {
+      canvasResizeObserver.disconnect();
+      canvasResizeObserver = null;
+    }
     for (const buf of computeUniformBuffers) buf.destroy();
-    presentUniformBuffer0.destroy();
-    presentUniformBuffer1.destroy();
+    for (const buf of presentUniformBuffers) buf.destroy();
     if (timestampQuerySet) timestampQuerySet.destroy();
     if (timestampResolveBuffer) timestampResolveBuffer.destroy();
     if (timestampReadBuffer) timestampReadBuffer.destroy();
@@ -1872,6 +2041,8 @@ export async function createRenderer(canvas, opts = {}) {
     finishPass,
     beginProgressive,
     commitPrevScreen,
+    commitPrevCoarse,
+    markLayoutDirty,
     ensurePipelineForFrame,
     ensureTinyZ,
     scout,
@@ -1920,6 +2091,12 @@ export async function createRenderer(canvas, opts = {}) {
     },
     get hasPrevScreen() {
       return hasPrevScreen;
+    },
+    get hasPrevCoarse() {
+      return hasPrevCoarse;
+    },
+    get hasAnyPrev() {
+      return hasPrevScreen || hasPrevCoarse;
     },
     get bestPassStride() {
       return bestPassStride;

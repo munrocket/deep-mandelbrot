@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import {
     bd, prepareView, add, sub, mul, div, rounding, digitsForScale, toNumber,
-    negLog10Abs,
+    negLog10Abs, bdFrexp, bdDeltaDivScale,
     autoIterations, searchOriginNewtonRaphson,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep,
     shouldAutoBla, shouldAutoTinyZ, preparedCacheKey,
@@ -109,12 +109,15 @@
   let tinyzPinned = urlRequestsTinyZ();
   let useTinyZ = tinyzPinned || shouldAutoTinyZ(aim.hx, aim.hy);
 
+  /** Cached aspect updated by ResizeObserver / onResize (avoids DOM reflow in syncLocLabels). */
+  let cachedStageAspect = 0;
+
   /** Label scale = shorter half-extent: hy on wide screens, hx on tall. */
   function displayScale(a = aim) {
     const hxN = Math.abs(toNumber(bd(a.hx)));
     if (!(hxN > 0) || !Number.isFinite(hxN)) return DEFAULT_SCALE_MIN;
-    let aspect = guessAspect();
-    if (typeof document !== 'undefined') {
+    let aspect = cachedStageAspect > 0 ? cachedStageAspect : guessAspect();
+    if (!(cachedStageAspect > 0) && typeof document !== 'undefined') {
       const el = document.getElementById('glcontrol');
       if (el && el.clientWidth > 0 && el.clientHeight > 0) {
         aspect = el.clientWidth / el.clientHeight;
@@ -125,7 +128,16 @@
     return Math.min(hxN, hyN);
   }
 
-  function syncLocLabels(a = aim) {
+  let lastLocSyncMs = 0;
+  let locSyncDirty = false;
+  function syncLocLabels(a = aim, force = true) {
+    const now = typeof performance !== 'undefined' ? performance.now() : 0;
+    if (!force && now - lastLocSyncMs < 66) {
+      locSyncDirty = true;
+      return;
+    }
+    lastLocSyncMs = now;
+    locSyncDirty = false;
     const dig = Math.max(2, digitsForScale(a.hx) | 0);
     showLoc = `center (${formatXY(a.x, dig)}, ${formatXY(a.y, dig)}) scale ${formatScalePhi(displayScale(a))}`;
   }
@@ -214,17 +226,45 @@
 
     /**
      * Layout box for pointer mapping — same client box the GPU canvas paints into.
-     * Aspect follows the GPU buffer (after DPR), matching draw()/configureDisplay.
+     * Cached via ResizeObserver so rAF / wheel / pan never trigger DOM reflows.
      */
+    let cachedBoxW = 0;
+    let cachedBoxH = 0;
+    let boxDirty = true;
+    const stageResizeObserver = typeof ResizeObserver === 'function'
+      ? new ResizeObserver((entries) => {
+        const entry = entries && entries[0];
+        if (entry && entry.contentRect && entry.contentRect.width > 0 && entry.contentRect.height > 0) {
+          cachedBoxW = entry.contentRect.width;
+          cachedBoxH = entry.contentRect.height;
+          cachedStageAspect = cachedBoxW / cachedBoxH;
+          boxDirty = false;
+        } else {
+          boxDirty = true;
+        }
+      })
+      : null;
+    if (stageResizeObserver && gpuCanvas) {
+      stageResizeObserver.observe(gpuCanvas);
+    }
+
+    function invalidateViewSize() {
+      boxDirty = true;
+    }
+
     function viewPixelSize() {
-      const el = (gpuCanvas && gpuCanvas.clientWidth > 0) ? gpuCanvas : control;
-      const w = Math.max(1, el.clientWidth || 1);
-      const h = Math.max(1, el.clientHeight || 1);
-      let aspect = w / h;
+      if (boxDirty || cachedBoxW <= 0 || cachedBoxH <= 0) {
+        const el = (gpuCanvas && gpuCanvas.clientWidth > 0) ? gpuCanvas : control;
+        cachedBoxW = Math.max(1, el.clientWidth || 1);
+        cachedBoxH = Math.max(1, el.clientHeight || 1);
+        cachedStageAspect = cachedBoxW / cachedBoxH;
+        boxDirty = false;
+      }
+      let aspect = cachedBoxW / cachedBoxH;
       if (gpuCanvas && gpuCanvas.width > 0 && gpuCanvas.height > 0) {
         aspect = gpuCanvas.width / Math.max(1, gpuCanvas.height);
       }
-      return { w, h, aspect };
+      return { w: cachedBoxW, h: cachedBoxH, aspect };
     }
 
     /** Canvas CSS-pixel width P for ΔC = 2|hx|/P (our half-width hx). */
@@ -444,7 +484,7 @@
       aim.hx = mul(aim.hx, bd(factor), r);
       aim.hy = mul(aim.hy, bd(factor), r);
 
-      displayAim = floatAim(aim);
+      displayAim = liveFloatAim();
       commitAimChrome();
       if (!interactiveWarp) startInteractiveWarp();
 
@@ -508,40 +548,136 @@
     }
 
     /**
-     * Present/transition aim: f64 x/y for lerp display + BD limbs for Δc upload
-     * (forward map must not subtract absolute centers in f32).
+     * Present/transition aim: BD limbs + normalized binary scale (hxM · 2^hxExp2)
+     * so forward-map warp works cleanly down to 1e-1000 without f64 underflow.
      * Always hy = hx / aspect so warp matches compute (URL aims often have hy=hx).
      */
     function floatAim(a) {
       const xBd = a.xBd != null ? a.xBd : bd(a.x);
       const yBd = a.yBd != null ? a.yBd : bd(a.y);
+      const hxBd = a.hxBd != null ? a.hxBd : bd(a.hx);
       const x = toNumber(xBd);
       const y = toNumber(yBd);
-      const hxRaw = toNumber(a.hx);
+      const hxRaw = toNumber(hxBd);
       const hx = Number.isFinite(hxRaw) && hxRaw !== 0 ? hxRaw : 1;
+      const f = bdFrexp(hxBd);
+      const hxM = f.m !== 0 ? Math.abs(f.m) : 0.5;
+      const hxExp2 = f.m !== 0 ? f.e : 1;
       const aspect = viewAspect();
       return {
         x: Number.isFinite(x) ? x : 0,
         y: Number.isFinite(y) ? y : 0,
         xBd,
         yBd,
+        hxBd,
+        hxM,
+        hxExp2,
         hx,
         hy: hx / aspect,
+        aspect,
         phi: a.phi || 0,
       };
     }
 
-    /** Float aim baked into prev_screen (transition underlay). */
+    /** Zero-allocation cached floatAim(aim) for idle rAF frames (100% forwardMapCache hit). */
+    let cachedLiveAim = null;
+    let cachedLiveAimSrc = null;
+    let cachedLiveAimX = null;
+    let cachedLiveAimY = null;
+    let cachedLiveAimHx = null;
+    let cachedLiveAimPhi = NaN;
+    let cachedLiveAimAspect = NaN;
+
+    function liveFloatAim() {
+      const aspect = viewAspect();
+      if (
+        cachedLiveAim
+        && cachedLiveAimSrc === aim
+        && cachedLiveAimX === aim.x
+        && cachedLiveAimY === aim.y
+        && cachedLiveAimHx === aim.hx
+        && cachedLiveAimPhi === (aim.phi || 0)
+        && cachedLiveAimAspect === aspect
+      ) {
+        return cachedLiveAim;
+      }
+      cachedLiveAim = floatAim(aim);
+      cachedLiveAimSrc = aim;
+      cachedLiveAimX = aim.x;
+      cachedLiveAimY = aim.y;
+      cachedLiveAimHx = aim.hx;
+      cachedLiveAimPhi = aim.phi || 0;
+      cachedLiveAimAspect = aspect;
+      return cachedLiveAim;
+    }
+
+    /** Materialize a mid-transition displayAim (base + offX/offY) into exact BD limbs. */
+    function materializeAim(a) {
+      if (!a || !a.base) return a;
+      const base = a.base;
+      const dig = Math.max(16, autoDigitsFor(base.hxBd || base.hx));
+      const r = rounding(dig);
+      const xBd = add(base.xBd, mul(base.hxBd, bd(a.offX || 0), r), r);
+      const yBd = add(base.yBd, mul(base.hxBd, bd(a.offY || 0), r), r);
+      const hxBd = mul(base.hxBd, bd(a.scaleFactor || 1), r);
+      const f = bdFrexp(hxBd);
+      const aspect = a.aspect || viewAspect();
+      const hxRaw = toNumber(hxBd);
+      const hx = Number.isFinite(hxRaw) && hxRaw !== 0 ? hxRaw : 1;
+      return {
+        x: toNumber(xBd),
+        y: toNumber(yBd),
+        xBd,
+        yBd,
+        hxBd,
+        hxM: f.m !== 0 ? Math.abs(f.m) : a.hxM,
+        hxExp2: f.m !== 0 ? f.e : a.hxExp2,
+        hx,
+        hy: hx / aspect,
+        aspect,
+        phi: a.phi || 0,
+      };
+    }
+
+    /** Float aim baked into prev_screen (full-res transition underlay). */
     let prevScreenAim = null;
+    /** Float aim baked into prevCoarse (updated coarse snapshot from an interrupted render). */
+    let prevCoarseAim = null;
     /** Float aim baked into current screen texture (updated every finished 1×1). */
     let screenAim = null;
+    /** Float aim baked into current coarse texture (stride 16 or 4 before 1×1 finishes). */
+    let coarseAim = null;
     /** Eased float aim (display camera for VS forward-map warp). */
-    let displayAim = floatAim(aim);
+    let displayAim = liveFloatAim();
     let transitionFrom = null;
     let transitionTo = null;
     let transitionStart = 0;
     let transitionDuration = 0;
     let transitionActive = false;
+    /** Precomputed O(1) transition coefficients (zero BigDecimal ops per rAF frame). */
+    let transitionLog2Ratio = 0;
+    let transitionRatio = 1;
+    let transitionRelDx = 0;
+    let transitionRelDy = 0;
+    let transitionDPhi = 0;
+    /** Reusable displayAim object mutated in-place during active ease transitions. */
+    const transitionLiveAim = {
+      x: 0,
+      y: 0,
+      xBd: null,
+      yBd: null,
+      hxBd: null,
+      hxM: 0.5,
+      hxExp2: 1,
+      hx: 1,
+      hy: 1,
+      aspect: 1,
+      phi: 0,
+      base: null,
+      offX: 0,
+      offY: 0,
+      scaleFactor: 1,
+    };
     let screenReady = false;
     /** Iteration budget of the committed full-res screen (for iters-only refine). */
     let screenImax = 0;
@@ -552,97 +688,162 @@
       return x < 0.5 ? 2 * x * x : 1 - ((-2 * x + 2) ** 2) / 2;
     }
 
-    function lerpAim(a, b, t) {
-      // Relative to `a` as origin — keeps deep Δc out of absolute f64 cancellation.
-      const dig = Math.max(
-        16,
-        autoDigitsFor(Math.min(Math.abs(a.hx), Math.abs(b.hx)) || 1e-16),
-      );
-      const r = rounding(dig);
-      const ax = a.xBd != null ? a.xBd : bd(a.x);
-      const ay = a.yBd != null ? a.yBd : bd(a.y);
-      const dx = sub(b.xBd != null ? b.xBd : bd(b.x), ax, r);
-      const dy = sub(b.yBd != null ? b.yBd : bd(b.y), ay, r);
-      const xBd = add(ax, mul(dx, bd(t), r), r);
-      const yBd = add(ay, mul(dy, bd(t), r), r);
-      const hx = a.hx + (b.hx - a.hx) * t;
-      return {
-        x: toNumber(xBd),
-        y: toNumber(yBd),
-        xBd,
-        yBd,
-        hx,
-        hy: hx / viewAspect(),
-        phi: (a.phi || 0) + ((b.phi || 0) - (a.phi || 0)) * t,
-      };
-    }
-
-    /** Copy finished screen → prev_screen and keep both aim labels in sync. */
+    /** Copy finished 1×1 screen → prev_screen (full-res only; also used by reuseEscaped). */
     function commitScreenToPrev() {
       if (!renderer || !renderer.hasScreen || !screenAim) return;
       renderer.commitPrevScreen();
-      prevScreenAim = { ...screenAim };
-    }
-
-    function beginAimTransition(nextAim) {
-      preferProgressive = false;
-      const fromLive = transitionActive && displayAim
-        ? displayAim
-        : (screenAim || prevScreenAim || floatAim(aim));
-      transitionFrom = { ...fromLive };
-      transitionTo = floatAim(nextAim);
-      transitionStart = performance.now();
-      transitionDuration = 150;
-      transitionActive = true;
-      displayAim = { ...transitionFrom };
-      // Snapshot current screen (labeled by screenAim) into prev underlay.
-      commitScreenToPrev();
+      prevScreenAim = screenAim;
+      prevCoarseAim = null;
     }
 
     /**
-     * Ease only from a finished 1×1 while idle; if busy / no screen, snap + hold prev.
+     * Snapshot the newest rendered texture (1×1 screen, or stride-4/16 coarse if
+     * the previous aim hadn't finished 1×1 yet) into the transition underlay.
+     */
+    function commitBestToPrev() {
+      if (!renderer) return;
+      if (renderer.hasScreen && screenAim) {
+        commitScreenToPrev();
+        return;
+      }
+      if (renderer.bestPassStride > 1 && coarseAim) {
+        renderer.commitPrevCoarse(renderer.bestPassStride);
+        prevCoarseAim = coarseAim;
+      }
+    }
+
+    function hasAnyVisualTexture() {
+      return !!(renderer && (
+        renderer.hasScreen
+        || renderer.bestPassStride > 1
+        || renderer.hasPrevScreen
+        || renderer.hasPrevCoarse
+      ));
+    }
+
+    function beginAimTransition(nextAim, fromOverride = null) {
+      // Preserve any updated screen or coarse pass from an interrupted render first.
+      commitBestToPrev();
+      const to = floatAim(nextAim);
+      if (!hasAnyVisualTexture()) {
+        preferProgressive = true;
+        transitionActive = false;
+        transitionFrom = null;
+        transitionTo = null;
+        displayAim = to;
+        return;
+      }
+      const rawFrom = fromOverride
+        ? materializeAim(fromOverride)
+        : (transitionActive && displayAim
+          ? materializeAim(displayAim)
+          : (screenAim || coarseAim || prevCoarseAim || prevScreenAim || liveFloatAim()));
+      const log2Ratio = Math.log2(to.hxM / rawFrom.hxM) + (to.hxExp2 - rawFrom.hxExp2);
+      const ratio = Math.abs(log2Ratio) <= 50 ? Math.pow(2, log2Ratio) : (log2Ratio > 0 ? Infinity : 0);
+      const relDx = bdDeltaDivScale(to.xBd, rawFrom.xBd, rawFrom.hxM, rawFrom.hxExp2);
+      const relDy = bdDeltaDivScale(to.yBd, rawFrom.yBd, rawFrom.hxM, rawFrom.hxExp2);
+      const distNorm = Math.hypot(relDx, relDy);
+      // Extreme landmark teleports (>4096× zoom jump or >20 viewports away): snap cleanly
+      // instead of flying through 1-pixel solid-color space.
+      if (
+        !Number.isFinite(log2Ratio)
+        || Math.abs(log2Ratio) > 12
+        || !Number.isFinite(distNorm)
+        || distNorm > 20 * Math.max(1, ratio)
+      ) {
+        preferProgressive = true;
+        transitionActive = false;
+        transitionFrom = null;
+        transitionTo = null;
+        displayAim = to;
+        return;
+      }
+      preferProgressive = false;
+      transitionFrom = rawFrom;
+      transitionTo = to;
+      transitionLog2Ratio = log2Ratio;
+      transitionRatio = ratio;
+      transitionRelDx = relDx;
+      transitionRelDy = relDy;
+      transitionDPhi = angleDelta(to.phi || 0, rawFrom.phi || 0);
+      transitionStart = performance.now();
+      transitionDuration = 150;
+      transitionActive = true;
+      displayAim = rawFrom;
+    }
+
+    /**
+     * Smooth interactive ease whenever any visual texture (1×1, coarse, or prev) exists —
+     * even if the previous aim hadn't finished rendering yet.
      * @param nextAim
      * @param {{ ease?: boolean }} [opts]
      */
     function presentAfterAimChange(nextAim, opts = {}) {
-      const wantEase = opts.ease !== false
-        && !drawInFlight
-        && !!(renderer && renderer.hasScreen && screenAim);
+      const wantEase = opts.ease !== false && hasAnyVisualTexture();
       if (wantEase) {
         beginAimTransition(nextAim);
         return;
       }
+      commitBestToPrev();
       preferProgressive = true;
       transitionActive = false;
       transitionFrom = null;
       transitionTo = null;
-      if (renderer && renderer.hasScreen && screenAim) {
-        commitScreenToPrev();
-      }
-      if (renderer && renderer.hasPrevScreen) {
+      if (renderer && renderer.hasAnyPrev) {
         renderer.beginProgressive();
         screenReady = false;
         screenAim = null;
+        coarseAim = null;
       }
       displayAim = floatAim(nextAim);
     }
 
     function updateDisplayAim(now = performance.now()) {
       if (!transitionActive || !transitionFrom || !transitionTo) {
-        displayAim = floatAim(aim);
+        displayAim = liveFloatAim();
         return;
       }
       const t = transitionDuration > 0
         ? easeInOutQuad((now - transitionStart) / transitionDuration)
         : 1;
       if (t >= 1) {
-        displayAim = { ...transitionTo };
+        displayAim = transitionTo;
         transitionActive = false;
-        // Transition done: refresh prev from latest screen so the next zoom warps correctly.
+        transitionFrom = null;
+        transitionTo = null;
+        // Transition done: promote latest finished 1×1 to prev for the next zoom.
         commitScreenToPrev();
         return;
       }
-      displayAim = lerpAim(transitionFrom, transitionTo, t);
+      // Pivot-locked exponential zoom: O(1) pure f64, zero BigDecimal allocations per frame.
+      const s = Math.pow(2, transitionLog2Ratio * t);
+      const u = Math.abs(transitionRatio - 1) > 1e-4
+        ? (s - 1) / (transitionRatio - 1)
+        : t;
+      const log2m = Math.log2(transitionFrom.hxM) + transitionLog2Ratio * t;
+      const expShift = Math.floor(log2m) + 1;
+      let hxM = Math.pow(2, log2m - expShift);
+      let hxExp2 = transitionFrom.hxExp2 + expShift;
+      if (hxM >= 1) { hxM *= 0.5; hxExp2 += 1; }
+      else if (hxM < 0.5) { hxM *= 2; hxExp2 -= 1; }
+      const aspect = viewAspect();
+      const hx = hxExp2 > -1020 && hxExp2 < 1020 ? hxM * Math.pow(2, hxExp2) : transitionFrom.hx;
+      transitionLiveAim.base = transitionFrom;
+      transitionLiveAim.offX = transitionRelDx * u;
+      transitionLiveAim.offY = transitionRelDy * u;
+      transitionLiveAim.scaleFactor = s;
+      transitionLiveAim.x = transitionFrom.x;
+      transitionLiveAim.y = transitionFrom.y;
+      transitionLiveAim.xBd = transitionFrom.xBd;
+      transitionLiveAim.yBd = transitionFrom.yBd;
+      transitionLiveAim.hxBd = transitionFrom.hxBd;
+      transitionLiveAim.hxM = hxM;
+      transitionLiveAim.hxExp2 = hxExp2;
+      transitionLiveAim.hx = hx;
+      transitionLiveAim.hy = hx / aspect;
+      transitionLiveAim.aspect = aspect;
+      transitionLiveAim.phi = (transitionFrom.phi || 0) + transitionDPhi * t;
+      displayAim = transitionLiveAim;
     }
 
     function runDraw() {
@@ -854,6 +1055,12 @@
         // GPU textures are gone; CPU caches stay.
         screenReady = false;
         screenAim = null;
+        coarseAim = null;
+        prevScreenAim = null;
+        prevCoarseAim = null;
+        transitionActive = false;
+        transitionFrom = null;
+        transitionTo = null;
         preferProgressive = true;
 
         renderer = await createRenderer(gpuCanvas, { gpuTimestamps: exportLognu, coloring });
@@ -952,23 +1159,15 @@
       try {
         updateDisplayAim(now);
         const mode = resolvePresentMode();
-        const disp = displayAim || floatAim(aim);
-        const prevA = mode === PRESENT_MODE_TRANSITION
-          ? (prevScreenAim || transitionFrom || disp)
-          : disp;
-        const nextA = mode === PRESENT_MODE_TRANSITION
-          ? (screenAim || transitionTo || disp)
-          : disp;
-        // Zoom-out: |hx| grows → draw new wide under, old tight over (shrinking inset).
-        const zoomOut = mode === PRESENT_MODE_TRANSITION
-          && Math.abs(nextA.hx) > Math.abs(prevA.hx);
+        const disp = displayAim || liveFloatAim();
         renderer.present({
           time: now * 0.001,
           presentMode: mode,
           displayAim: disp,
-          prevAim: prevA,
-          overlayAim: nextA,
-          zoomOut,
+          prevAim: prevScreenAim || transitionFrom || disp,
+          prevCoarseAim: prevCoarseAim || transitionFrom || disp,
+          screenAim: screenAim || transitionTo || disp,
+          coarseAim: coarseAim || transitionTo || disp,
         });
       } catch (err) {
         const msg = String(err && err.message ? err.message : err);
@@ -982,11 +1181,22 @@
     }
 
     async function applyColoring(nextId) {
-      if (!renderer || dead || deviceLostMarked || renderer.lost) return false;
       const id = exportLognu ? 'smooth' : (nextId || 'smooth');
       coloring = id;
+      if (!renderer || dead || deviceLostMarked || renderer.lost) return false;
       try {
-        await renderer.setColoring(id);
+        const res = await renderer.setColoring(id);
+        if (res && res.changed) {
+          // setColoring recreates the gbuffer pool — drop stale aim labels.
+          screenReady = false;
+          screenAim = null;
+          coarseAim = null;
+          prevScreenAim = null;
+          prevCoarseAim = null;
+          transitionActive = false;
+          transitionFrom = null;
+          transitionTo = null;
+        }
         return true;
       } catch (err) {
         const msg = String(err && err.message ? err.message : err);
@@ -1026,10 +1236,12 @@
       if (reuseEscaped) {
         commitScreenToPrev();
       }
-      // Drop stale 1×1 so transition underlay is not covered by the old frame.
+      // Drop stale 1×1 / coarse so transition underlay is not covered by the old frame.
       renderer.beginProgressive();
       screenReady = false;
-      screenAim = null; // overlay falls back to transitionTo until new 1×1 lands
+      screenAim = null;
+      coarseAim = null;
+      const bakedViewAim = floatAim(viewAim);
       let totalPassMs = 0;
       lastStepGpuTimerMs = null;
       if (renderer.resetGpuTiming) renderer.resetGpuTiming();
@@ -1087,7 +1299,13 @@
             if (renderer.setGpuTimestamps) renderer.setGpuTimestamps(false);
           }
         }
-        if (stride === 1) screenReady = true;
+        if (stride === 1) {
+          screenReady = true;
+          screenAim = bakedViewAim;
+          coarseAim = null;
+        } else {
+          coarseAim = bakedViewAim;
+        }
         presentOnce();
         // Only yield an animation frame after slower coarse passes so fast
         // frames don't stall 16ms per stride between 16 → 4 → 1.
@@ -1252,10 +1470,18 @@
       let cpuMs = 0;
       let gpuMs = 0;
       try {
-        // Let active transition paint before heavy CPU prepare; skip rAF stall when idle.
-        if (transitionActive) {
+        // Deep views (BLA/heavy CPU prep): let the 150ms ease finish smoothly instead of
+        // freezing rAF mid-transition with synchronous BigDecimal orbit/BLA work.
+        // Shallow views (<5ms prep) start immediately so new textures appear live in-transition.
+        if (transitionActive && !exportLognu && (showMode === 'BLA' || shouldAutoBla(snap.hx))) {
+          while (transitionActive && !dead && gen === drawGen) {
+            await yieldFrame();
+          }
+          if (dead || gen !== drawGen) return;
+        } else if (transitionActive) {
           presentOnce();
           await yieldFrame();
+          if (dead || gen !== drawGen) return;
         }
         // Warm cache from scout seed orbit so prepareView can extendReference
         // instead of computeReference when origin/digits match.
@@ -1288,9 +1514,11 @@
         firstFrame = false;
         // Always remember what aim the new screen texture was baked at.
         screenAim = floatAim(snap);
+        coarseAim = null;
         preferProgressive = false;
-        // If the camera has already settled, promote to prev for the next transition.
-        if (!transitionActive && !interactiveWarp) {
+        // Promote to prev once settled (or immediately on the first full frame so
+        // the next pan/zoom/transition has a full-res underlay ready).
+        if ((!transitionActive || !renderer.hasPrevScreen) && !interactiveWarp) {
           commitScreenToPrev();
         }
 
@@ -1407,7 +1635,8 @@
      *   neither → labels only (live pan/wheel; push once when the gesture ends)
      */
     function commitAimChrome(opts = {}) {
-      syncLocLabels(aim);
+      const force = !interactiveWarp || !!opts.push || !!opts.replace;
+      syncLocLabels(aim, force);
       if (opts.push || opts.replace) persistUrl(opts);
       // Stale cache key would make the next draw look like sameView incorrectly.
       cachedAimKey = null;
@@ -1431,7 +1660,7 @@
         hy: nextAim.hy,
         phi: nextAim.phi || 0,
       };
-      presentAfterAimChange(aim, { ease: !drawInFlight });
+      presentAfterAimChange(aim, { ease: true });
       commitAimChrome(hist);
       scheduleDraw();
     }
@@ -1454,7 +1683,7 @@
     function zoomAbout(pos, factor, hist = { push: true }) {
       if (!pos) return;
       applyZoomToward(pos, factor);
-      presentAfterAimChange(aim, { ease: !drawInFlight });
+      presentAfterAimChange(aim, { ease: true });
       commitAimChrome(hist);
       scheduleDraw();
     }
@@ -1465,7 +1694,7 @@
       aim.phi = nextPhi;
       trig();
       anchorPointAtPixel(pos, pos.px, pos.py);
-      displayAim = floatAim(aim);
+      displayAim = liveFloatAim();
       commitAimChrome();
     }
 
@@ -1486,7 +1715,7 @@
           applyZoomToward(press, newHx / oldHx);
           aim.phi = proposed.phi || 0;
           anchorPointAtPixel(press, press.px, press.py);
-          presentAfterAimChange(aim, { ease: !drawInFlight });
+          presentAfterAimChange(aim, { ease: true });
           commitAimChrome({ push: true });
           scheduleDraw();
         } else {
@@ -1541,22 +1770,22 @@
         wheelTimer = null;
         redrawTimer = null;
 
-        // Snapshot the latest finished frame into prev (skip if still refining).
-        if (renderer && renderer.hasScreen && screenAim) {
-          commitScreenToPrev();
-        }
-        // Hide 1×1 overlay only when we have a prev underlay to warp.
-        if (renderer && renderer.hasPrevScreen) {
+        // Snapshot latest finished 1×1 OR coarse pass into prev so interrupted renders
+        // keep their updated texture visible while panning/wheeling/pinching.
+        commitBestToPrev();
+        // Drop active screen/coarse slots only when prev holds the underlay to warp.
+        if (renderer && renderer.hasAnyPrev) {
           renderer.beginProgressive();
           screenReady = false;
           screenAim = null;
+          coarseAim = null;
         }
         interactiveWarp = true;
       }
       transitionActive = false;
       transitionFrom = null;
       transitionTo = null;
-      displayAim = floatAim(aim);
+      displayAim = liveFloatAim();
     }
 
     /**
@@ -1570,8 +1799,8 @@
       transitionActive = false;
       transitionFrom = null;
       transitionTo = null;
-      displayAim = floatAim(aim);
-      // One history entry for the finished pan/pinch/wheel gesture.
+      displayAim = liveFloatAim();
+      // One history entry + flush throttled loc label for the finished gesture.
       commitAimChrome(opts.push === false ? { replace: true } : { push: true });
       clearTimeout(wheelTimer);
       clearTimeout(redrawTimer);
@@ -1583,19 +1812,12 @@
 
     function resolvePresentMode() {
       if (!renderer) return PRESENT_MODE_STATIC;
-      // Finger down: warp the last frame with the camera.
-      if (interactiveWarp && renderer.hasPrevScreen) return PRESENT_MODE_TRANSITION;
-      if (preferProgressive) {
-        // Keep warped prev until coarse/1×1 exists — avoids a black hole that
-        // also breaks the next pan (nothing left to commit into prev).
-        const hasCoarse = renderer.bestPassStride > 1;
-        if (!renderer.hasScreen && !hasCoarse && renderer.hasPrevScreen) {
-          return PRESENT_MODE_TRANSITION;
-        }
-        return PRESENT_MODE_STATIC;
-      }
-      if (!renderer.hasPrevScreen) return PRESENT_MODE_STATIC;
-      if (transitionActive || !renderer.hasScreen) return PRESENT_MODE_TRANSITION;
+      if (!renderer.hasAnyPrev) return PRESENT_MODE_STATIC;
+      // Live gesture (pan / pinch / wheel) or active ease transition: warp prev + updated coarse/screen.
+      if (interactiveWarp || transitionActive) return PRESENT_MODE_TRANSITION;
+      // While progressive is still running (!hasScreen): composite prev under incoming coarse
+      // (webgpu.js automatically occlusion-culls prev once incoming coarse covers the viewport).
+      if (!renderer.hasScreen) return PRESENT_MODE_TRANSITION;
       return PRESENT_MODE_STATIC;
     }
 
@@ -1959,7 +2181,7 @@
       const pos = mousePivot();
       const factor = Math.pow(2, (e.deltaY / 200) * PINCH_ZOOM_GAIN);
       applyZoomToward(pos, factor);
-      displayAim = floatAim(aim);
+      displayAim = liveFloatAim();
       startInteractiveWarp();
       clearTimeout(wheelTimer);
       clearTimeout(redrawTimer);
@@ -2269,7 +2491,7 @@
         if (typeof e.rotation === 'number' && Number.isFinite(e.rotation)) {
           setPhiAbout(pivot, gesturePhi0 + e.rotation * (Math.PI / 180));
         } else {
-          displayAim = floatAim(aim);
+          displayAim = liveFloatAim();
         }
 
         startInteractiveWarp();
@@ -2295,15 +2517,17 @@
      * After debounce (release), unfreeze and recompute for the new size.
      */
     function onResize() {
+      invalidateViewSize();
+      if (renderer) renderer.markLayoutDirty();
       if (!interactiveWarp) {
         startInteractiveWarp();
         if (renderer) renderer.freezeTexturePool();
       }
       // Sync swapchain to the new CSS box while the texture pool stays frozen,
       // then refresh displayAim.hy for the new aspect (baked hy stays on prev).
-      if (renderer) renderer.configureDisplay();
-      displayAim = floatAim(aim);
-      syncLocLabels(aim);
+      if (renderer) renderer.configureDisplay(true);
+      displayAim = liveFloatAim();
+      syncLocLabels(aim, false);
 
       resizeRequestId += 1;
       const crid = resizeRequestId;
@@ -2318,9 +2542,9 @@
           transitionFrom = null;
           transitionTo = null;
           aim = goHomeAim();
-          displayAim = floatAim(aim);
+          displayAim = liveFloatAim();
           beginAimTransition(aim);
-          syncLocLabels(aim);
+          syncLocLabels(aim, true);
           scheduleDraw();
           return;
         }
@@ -2357,17 +2581,7 @@
       zoomAbout(mid, CLICK_ZOOM_OUT);
     };
 
-    onReset = () => {
-      // Drop autopilot without endInteractiveWarp — reset clears warp/draw next.
-      autopilotOn = false;
-      autopilotActive = false;
-      autopilotSettling = false;
-      autopilotTarget = null;
-      if (autopilotRaf) {
-        cancelAnimationFrame(autopilotRaf);
-        autopilotRaf = 0;
-      }
-      // Cancel in-flight touch pan/pinch + debounced redraws so reset always wins.
+    function cancelActiveInteraction() {
       interactiveWarp = false;
       preferProgressive = false;
       unfreezePoolOnDraw = false;
@@ -2395,8 +2609,23 @@
       clearTimeout(redrawTimer);
       wheelTimer = null;
       redrawTimer = null;
+    }
+
+    onReset = () => {
+      // Drop autopilot without endInteractiveWarp — reset clears warp/draw next.
+      autopilotOn = false;
+      autopilotActive = false;
+      autopilotSettling = false;
+      autopilotTarget = null;
+      if (autopilotRaf) {
+        cancelAnimationFrame(autopilotRaf);
+        autopilotRaf = 0;
+      }
+      // Cancel in-flight touch pan/pinch + debounced redraws so reset always wins.
+      const prevLiveAim = displayAim || liveFloatAim();
+      cancelActiveInteraction();
       drawGen += 1;
-      needsDraw = false;
+      needsDraw = !!renderer;
       lastDrawnKey = '';
 
       aim = goHomeAim();
@@ -2411,14 +2640,11 @@
       exportItersExact = null;
       showIters = MIN_ITERS;
       clearRefCache();
-      screenReady = false;
       screenImax = 0;
-      prevScreenAim = null;
-      screenAim = null;
       firstFrame = true;
       prevHx = NaN;
-      beginAimTransition(aim);
-      syncLocLabels(aim);
+      beginAimTransition(aim, prevLiveAim);
+      syncLocLabels(aim, true);
       (async () => {
         await applyColoring('smooth');
         if (dead) return;
@@ -2431,7 +2657,7 @@
       if (writingUrl || dead) {
         return;
       }
-      // Guide / Back-Forward jumps: stop autopilot without a gesture settle.
+      // Guide / Back-Forward jumps: stop autopilot & active gesture cleanly.
       autopilotOn = false;
       autopilotActive = false;
       autopilotSettling = false;
@@ -2444,8 +2670,10 @@
       if (!next) {
         // Empty / invalid hash → home defaults
         if (isHomeHash()) {
+          const prevLiveAim = displayAim || liveFloatAim();
+          cancelActiveInteraction();
           drawGen += 1;
-          needsDraw = false;
+          needsDraw = !!renderer;
           lastDrawnKey = '';
           aim = goHomeAim();
           modePinned = false;
@@ -2461,8 +2689,8 @@
           screenImax = 0;
           prevPhi = null;
           clearRefCache();
-          beginAimTransition(aim);
-          syncLocLabels(aim);
+          beginAimTransition(aim, prevLiveAim);
+          syncLocLabels(aim, true);
           (async () => {
             await applyColoring('smooth');
             if (!dead) scheduleDraw();
@@ -2470,8 +2698,10 @@
         }
         return;
       }
+      const prevLiveAim = displayAim || liveFloatAim();
+      cancelActiveInteraction();
       drawGen += 1;
-      needsDraw = false;
+      needsDraw = !!renderer;
       lastDrawnKey = '';
       aim = next;
       const nextColoring = exportLognu ? 'smooth' : (next.coloring || 'smooth');
@@ -2506,8 +2736,8 @@
       preparedCache.key = null;
       preparedCache.entry = null;
       searchProbes = [];
-      beginAimTransition(aim);
-      syncLocLabels(aim);
+      beginAimTransition(aim, prevLiveAim);
+      syncLocLabels(aim, true);
       (async () => {
         await applyColoring(nextColoring);
         if (!dead) scheduleDraw();
@@ -2561,36 +2791,10 @@
 
     (async () => {
       try {
-        const rendererPromise = createRenderer(gpuCanvas, {
+        renderer = await createRenderer(gpuCanvas, {
           gpuTimestamps: exportLognu,
           coloring,
         });
-        // Overlap WebGPU adapter/device/present init with deep-URL CPU prep (interactive only).
-        if (!exportLognu && loadedAim && shouldAutoBla(aim.hx)) {
-          try {
-            const { aspect } = viewPixelSize();
-            const dig = currentDigits(aim.hx);
-            const rDig = rounding(dig);
-            const snapBoot = snapshotAim(aim);
-            snapBoot.hy = div(snapBoot.hx, bd(aspect), rDig);
-            const bootImax = Math.min(
-              65535,
-              Math.max(
-                MIN_ITERS,
-                pendingHashIters != null
-                  ? (pendingHashIters | 0)
-                  : autoIterations(snapBoot, prevAuto, {
-                    maxIters: MAX_ITERS,
-                    minIters: MIN_ITERS,
-                    grid: 8,
-                    pixels: digitPixels(),
-                  }),
-              ),
-            );
-            prepareForOrigin({ x: bd(snapBoot.x), y: bd(snapBoot.y) }, bootImax, dig, snapBoot);
-          } catch { /* fall back to normal draw() prep */ }
-        }
-        renderer = await rendererPromise;
         if (dead) {
           renderer.destroy();
           return;
@@ -2627,6 +2831,7 @@
         autopilotRaf = 0;
       }
       cancelAnimationFrame(presentRaf);
+      if (stageResizeObserver) stageResizeObserver.disconnect();
       control.removeEventListener('mousedown', onMouseDown);
       control.removeEventListener('mouseup', onMouseUp);
       control.removeEventListener('mousemove', onMouseMove);

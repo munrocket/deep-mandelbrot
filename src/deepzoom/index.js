@@ -4,7 +4,7 @@
  */
 export {
   bd, rounding, digitsForScale, toNumber, negLog10Abs,
-  add, sub, mul, div, trimToDigits,
+  add, sub, mul, div, trimToDigits, bdFrexp, bdDeltaDivScale,
 } from './bd.js';
 export { searchOriginNewtonRaphson, autoIterations } from './search.js';
 export {
