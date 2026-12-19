@@ -1,5 +1,4 @@
-import { buildArithF32eh, MAKE_FLOAT_F32EH } from './f32eh.wgsl.js';
-import { buildArithF32ei, MAKE_FLOAT_F32EI } from './f32ei.wgsl.js';
+import { buildFloatWgsl } from './float.wgsl.js';
 import {
   TINYZ_CLEAR_Z,
   TINYZ_LOAD,
@@ -27,6 +26,24 @@ import {
  *   Perturbation:    δ  = s · w                   (running scale s, f32 mantissa w)
  *   Full orbit:      z  = Z_m + δ
  *   Step:            δ_{n+1} = 2·Z_m·δ_n + δ_n² + Δc
+ *
+ * Three dedicated compute shader algo (compiled lazily on demand):
+ *   PT  — pure perturbation theory; omits @group(2) @binding(1) skip table & lookup code
+ *         completely for minimal register pressure and highest occupancy.
+ *   BLA — linear Bivariate Linear Approximation (24 B/entry, [Ax, Ay, Bx, By, l, r2_key]):
+ *         δ_{n+l} = A·δ + B·Δc with zero Q registers/instructions (ideal for ultra-deep f32ei).
+ *   BQA — quadratic Bivariate Approximation (32 B/entry, [Ax, Ay, Bx, By, Qx, Qy, l, r2_key]):
+ *         δ_{n+l} = A·δ + B·Δc + Q·δ² for 1000–2300× wider skip radii on mid-deep / minibrots.
+ *
+ * Unified Zhuoran rebasing invariant (identical across PT, BLA, and BQA):
+ *   - Checked at the top of the iteration loop (every step in PT, and after every jump or
+ *     fallback PT step in BLA and BQA).
+ *   - Trigger: ‖Z_m + δ‖ < ‖δ‖ (or orbit end m + 1 >= orbit_len, or Z_m == 0).
+ *   - Action:  δ ← Z_m + δ, reset to math m = 0 (Z_0 = 0).
+ *   - Post-rebase step: immediately execute 1 exact PT step at math m = 0 (δ ← δ² + Δc,
+ *     n += 1) to advance to math m = 1 (shader index 0, where orbit[0] = Z_1 = C).
+ *     Never take a BLA/BQA jump across a rebase; on the next loop iteration at math m = 1
+ *     rebasing is re-checked and BLA/BQA resumes cleanly.
  *
  * Compute backends share one body via native WGSL `alias float = ...`:
  *   f32   — scale ≥ EXTENDED_SCALE_THRESHOLD (5e-18): `alias float = f32`
@@ -87,7 +104,7 @@ struct ComputeUniforms {
 // Bind groups by update frequency (lower = changes more often):
 //   0 — per dispatch: uniforms + write target
 //   1 — per progressive stage / frame: sampled inputs (+ scout winner)
-//   2 — per reference view: orbit (+ BLA when compiled in)
+//   2 — per reference view: orbit (+ bla_table in BLA or bqa_table in BQA; omitted in PT)
 @group(0) @binding(0) var<uniform> u: ComputeUniforms;
 @group(0) @binding(1) var gbuffer: texture_storage_2d<rgba16float, write>;
 
@@ -99,7 +116,7 @@ __WINNER_BIND__
 
 // Double-single orbit: xy = Z_hi, zw = Z_lo (Z ≈ Z_hi + Z_lo, ~48 bits in 2·Z·w).
 @group(2) @binding(0) var<storage, read> orbit: array<vec4f>;
-__BLA_BIND__
+__SKIP_BIND__
 
 fn cmul(a: vec2f, b: vec2f) -> vec2f {
   return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
@@ -140,13 +157,15 @@ fn coarse_perimeter_interior(px: i32, py: i32, prev_stride: u32, cw: u32, ch: u3
 }
 `;
 
-const BLA_BIND = /* wgsl */ `
-// Packed-AoS BLA buffer (24 B/entry, single cache line per hit):
-//   Header (68 u32): [L, M, minLevel, entryCount, offsets[0..63]]
-//   Entry  (6 u32):  [Ax_f32, Ay_f32, Bx_f32, By_f32, l_u32, r2_key_u32]
-@group(2) @binding(1) var<storage, read> bla_raw: array<u32>;
+// ─── Linear BLA skip table (6 words / 24 B per entry, zero Q registers) ──────
 
-const BLA_HEADER_U32: u32 = 68u; // 4 + 64
+const BLA_BIND = /* wgsl */ `
+// Packed-AoS Linear BLA buffer (24 B/entry):
+//   Header (68 u32): [L, M, minLevel, entryCount, offsets[0..60], algo=1, max_r2_f32, max_r2_key]
+//   Entry  (6 u32):  [Ax_f32, Ay_f32, Bx_f32, By_f32, l_u32, r2_key_u32]
+@group(2) @binding(1) var<storage, read> bla_table: array<u32>;
+
+const SKIP_HEADER_U32: u32 = 68u; // 4 + 64
 
 struct BlaHit {
   ax: f32,
@@ -158,7 +177,7 @@ struct BlaHit {
 };
 `;
 
-/** BLA lookup (monotonic u32 delta_key < r2_key across f32/f32eh/f32ei). */
+/** Linear BLA lookup (monotonic u32 delta_key < r2_key across f32/f32eh/f32ei). */
 const BLA_FUNCS = /* wgsl */ `
 fn lookup_bla(m: u32, delta_key: u32, rem: u32, L: u32, M: u32, min_l: i32) -> BlaHit {
   var hit: BlaHit;
@@ -174,14 +193,14 @@ fn lookup_bla(m: u32, delta_key: u32, rem: u32, L: u32, M: u32, min_l: i32) -> B
       break;
     }
     let lv = u32(level);
-    let idx = bla_raw[4u + lv] + (m >> lv);
-    let base = BLA_HEADER_U32 + idx * 6u;
-    let l = bla_raw[base + 4u];
-    if (l > 0u && l <= rem && delta_key < bla_raw[base + 5u]) {
-      hit.ax = bitcast<f32>(bla_raw[base]);
-      hit.ay = bitcast<f32>(bla_raw[base + 1u]);
-      hit.bx = bitcast<f32>(bla_raw[base + 2u]);
-      hit.by = bitcast<f32>(bla_raw[base + 3u]);
+    let idx = bla_table[4u + lv] + (m >> lv);
+    let base = SKIP_HEADER_U32 + idx * 6u;
+    let l = bla_table[base + 4u];
+    if (l > 0u && l <= rem && delta_key < bla_table[base + 5u]) {
+      hit.ax = bitcast<f32>(bla_table[base]);
+      hit.ay = bitcast<f32>(bla_table[base + 1u]);
+      hit.bx = bitcast<f32>(bla_table[base + 2u]);
+      hit.by = bitcast<f32>(bla_table[base + 3u]);
       hit.l = l;
       hit.ok = 1u;
       return hit;
@@ -193,17 +212,27 @@ fn lookup_bla(m: u32, delta_key: u32, rem: u32, L: u32, M: u32, min_l: i32) -> B
 `;
 
 const BLA_INIT = /* wgsl */ `
-  let bla_L = bla_raw[0];
-  let bla_M = bla_raw[1];
-  let bla_min_l = i32(bla_raw[2]);
-  let bla_align_mask = (1u << u32(bla_min_l)) - 1u;
+  let skip_L = bla_table[0];
+  let skip_M = bla_table[1];
+  let skip_min_l = i32(bla_table[2]);
+  let skip_align_mask = (1u << u32(skip_min_l)) - 1u;
+  let skip_max_r2_f32 = bitcast<f32>(bla_table[66]);
+  let skip_max_r2_key = bla_table[67];
 `;
 
 const BLA_TRY = /* wgsl */ `
-        // BLA: skip l steps via δ <- A·δ + B·Δc when |δ|² < R² (alignment-gated)
-        if (bla_M > 0u && m > 0u && (m & bla_align_mask) == 0u) {
-          let dkey = delta_r2_key(st.s, w_mag2);
-          let b = lookup_bla(m, dkey, max_iters - n, bla_L, bla_M, bla_min_l);
+        // Linear BLA: skip l steps via δ <- A·δ + B·Δc when |δ|² < R² (no Q term).
+        // Rebase is re-checked at the top of the next loop iteration after every jump.
+        if (skip_M > 0u && (m & skip_align_mask) == 0u
+          && !(delta_mag2_f >= skip_max_r2_f32 && delta_mag2_f > 0.0)) {
+          var dkey: u32;
+          if (delta_mag2_f >= 1.1754944e-38 && delta_mag2_f < 1e38) {
+            dkey = ((bitcast<u32>(delta_mag2_f) + 3u) >> 7u) + 0x7f810000u;
+          } else {
+            dkey = delta_r2_key(st.s, w_mag2);
+          }
+          if (dkey < skip_max_r2_key) {
+          let b = lookup_bla(m, dkey, max_iters - n, skip_L, skip_M, skip_min_l);
           if (b.ok != 0u) {
             let A = vec2f(b.ax, b.ay);
             let B = vec2f(b.bx, b.by);
@@ -225,93 +254,157 @@ const BLA_TRY = /* wgsl */ `
             }
             if (w_next.x == w_next.x && w_next.y == w_next.y
               && abs(w_next.x) < 1e30 && abs(w_next.y) < 1e30) {
+              __COLOR_ON_BLA__
               w = w_next;
               n += b.l;
               m += b.l;
-              __COLOR_ON_BLA__
               continue;
             }
+          }
           }
         }
 `;
 
-/** f32 arithmetic backend — `alias float = f32`, identity conversions. */
-const ARITH_F32 = /* wgsl */ `
-alias float = f32;
+// ─── Quadratic BQA skip table (8 words / 32 B per entry, 1 GPU cache line) ───
 
-fn add(a: float, b: float) -> float { return a + b; }
-fn sub(a: float, b: float) -> float { return a - b; }
-fn mul(a: float, b: float) -> float { return a * b; }
-fn div(a: float, b: float) -> float { return a / b; }
-fn mul_f(a: float, b: f32) -> float { return a * b; }
-fn scale_pow2(a: float, k: i32) -> float { return ldexp(a, k); }
-fn from_f32(x: f32) -> float { return x; }
-fn to_f32(a: float) -> f32 { return a; }
-fn s_max(a: float, b: float) -> float { return max(a, b); }
-fn s_lt(a: float, b: float) -> bool { return a < b; }
-fn s_mag2(x: float, y: float) -> float { return x * x + y * y; }
-fn s_sqrt(a: float) -> float { return sqrt(max(a, 0.0)); }
-fn s_underflows_f32(s: float) -> bool { return s == 0.0; }
-fn s_near_f32_max(s: float) -> bool { return s > 3.4e10; }
-fn s_sq_below_fast_gate(s: float) -> bool { return s < 8.881784e-16; }
-fn s_is_zero(a: float) -> bool { return a == 0.0; }
+const BQA_BIND = /* wgsl */ `
+// Packed-AoS Quadratic BQA buffer (32 B/entry, exact 1 GPU cache line per hit):
+//   Header (68 u32): [L, M, minLevel, entryCount, offsets[0..60], algo=2, max_r2_f32, max_r2_key]
+//   Entry  (8 u32):  [Ax_f32, Ay_f32, Bx_f32, By_f32, Qx_f32, Qy_f32, l_u32, r2_key_u32]
+@group(2) @binding(1) var<storage, read> bqa_table: array<u32>;
 
-fn delta_r2_key(s: float, w_mag2: f32) -> u32 {
-  if (!(w_mag2 > 0.0) || !(s > 0.0)) {
-    return 0u;
-  }
-  let p = (s * s) * w_mag2;
-  if (p >= 1.1754944e-38 && p < 1e38) {
-    let bits = bitcast<u32>(p) + 2u;
-    return (bits >> 7u) + 0x7f810000u; // (32768 - 127) << 16
-  }
-  if (w_mag2 > 1e35) {
-    return 0xffffffffu;
-  }
-  let r = frexp(s);
-  var wm = w_mag2;
-  var e_adj = r.exp * 2 + 32641;
-  if (wm < 1e-34) {
-    wm *= 1.8446744e19;
-    e_adj -= 64;
-  }
-  let q = (r.fract * r.fract) * wm;
-  let bits = bitcast<u32>(q) + 2u;
-  let eb = i32(bits >> 23u) + e_adj;
-  if (eb <= 0) {
-    return 0u;
-  }
-  if (eb >= 65535) {
-    return 0xffffffffu;
-  }
-  return (u32(eb) << 16u) | ((bits >> 7u) & 0xffffu);
-}
+const SKIP_HEADER_U32: u32 = 68u; // 4 + 64
 
-fn load_sigma() -> float {
-  return max(u.pixel_scale, 1e-45);
+struct BqaHit {
+  ax: f32,
+  ay: f32,
+  bx: f32,
+  by: f32,
+  qx: f32,
+  qy: f32,
+  l: u32,
+  ok: u32,
+};
+`;
+
+/** Quadratic BQA lookup (monotonic u32 delta_key < r2_key across f32/f32eh/f32ei). */
+const BQA_FUNCS = /* wgsl */ `
+fn lookup_bqa(m: u32, delta_key: u32, rem: u32, L: u32, M: u32, min_l: i32) -> BqaHit {
+  var hit: BqaHit;
+  hit.ok = 0u;
+  hit.l = 0u;
+  if (m >= M) {
+    return hit;
+  }
+
+  var level = i32(min(L, countTrailingZeros(m)));
+  loop {
+    if (level < min_l) {
+      break;
+    }
+    let lv = u32(level);
+    let idx = bqa_table[4u + lv] + (m >> lv);
+    let base = SKIP_HEADER_U32 + idx * 8u;
+    let l = bqa_table[base + 6u];
+    if (l > 0u && l <= rem && delta_key < bqa_table[base + 7u]) {
+      hit.ax = bitcast<f32>(bqa_table[base]);
+      hit.ay = bitcast<f32>(bqa_table[base + 1u]);
+      hit.bx = bitcast<f32>(bqa_table[base + 2u]);
+      hit.by = bitcast<f32>(bqa_table[base + 3u]);
+      hit.qx = bitcast<f32>(bqa_table[base + 4u]);
+      hit.qy = bitcast<f32>(bqa_table[base + 5u]);
+      hit.l = l;
+      hit.ok = 1u;
+      return hit;
+    }
+    level = level - 1;
+  }
+  return hit;
 }
 `;
 
-/** Construct f32 `float` from (mantissa, base-2 exponent) for tiny-Z decoding. */
-export const MAKE_FLOAT_F32 = /* wgsl */ `
-fn make_float(m: f32, e: i32) -> float { return ldexp(m, e); }
+const BQA_INIT = /* wgsl */ `
+  let skip_L = bqa_table[0];
+  let skip_M = bqa_table[1];
+  let skip_min_l = i32(bqa_table[2]);
+  let skip_align_mask = (1u << u32(skip_min_l)) - 1u;
+  let skip_max_r2_f32 = bitcast<f32>(bqa_table[66]);
+  let skip_max_r2_key = bqa_table[67];
 `;
 
-/** Compact ScaleState (minimal register footprint for high GPU occupancy). */
+const BQA_TRY = /* wgsl */ `
+        // Quadratic BQA: skip l steps via δ <- A·δ + Q·δ² + B·Δc when |δ|² < R².
+        // Rebase is re-checked at the top of the next loop iteration after every jump.
+        if (skip_M > 0u && (m & skip_align_mask) == 0u
+          && !(delta_mag2_f >= skip_max_r2_f32 && delta_mag2_f > 0.0)) {
+          var dkey: u32;
+          if (delta_mag2_f >= 1.1754944e-38 && delta_mag2_f < 1e38) {
+            dkey = ((bitcast<u32>(delta_mag2_f) + 3u) >> 7u) + 0x7f810000u;
+          } else {
+            dkey = delta_r2_key(st.s, w_mag2);
+          }
+          if (dkey < skip_max_r2_key) {
+          let b = lookup_bqa(m, dkey, max_iters - n, skip_L, skip_M, skip_min_l);
+          if (b.ok != 0u) {
+            let A = vec2f(b.ax, b.ay);
+            let B = vec2f(b.bx, b.by);
+            var aw = cmul(A, w);
+            if (!st.underflow) {
+              let ww = vec2f(w.x * w.x - w.y * w.y, 2.0 * w.x * w.y);
+              aw += cmul(vec2f(b.qx, b.qy), ww) * st.f32_val;
+            }
+            var w_next: vec2f;
+            if (st.sigma_over_s != 0.0) {
+              w_next = aw + cmul(B, dc) * st.sigma_over_s;
+            } else {
+              // Rare: σ/s underflowed f32 (s > 2^126 * σ); compute in extended float.
+              let ratio_s: float = div(sigma, st.s);
+              let dcr: float = mul_f(ratio_s, dc.x);
+              let dci: float = mul_f(ratio_s, dc.y);
+              let bc_re: float = sub(mul_f(dcr, B.x), mul_f(dci, B.y));
+              let bc_im: float = add(mul_f(dcr, B.y), mul_f(dci, B.x));
+              w_next = vec2f(
+                to_f32(add(from_f32(aw.x), bc_re)),
+                to_f32(add(from_f32(aw.y), bc_im)),
+              );
+            }
+            if (w_next.x == w_next.x && w_next.y == w_next.y
+              && abs(w_next.x) < 1e30 && abs(w_next.y) < 1e30) {
+              __COLOR_ON_BQA__
+              w = w_next;
+              n += b.l;
+              m += b.l;
+              continue;
+            }
+          }
+          }
+        }
+`;
+
+/** Compact ScaleState (caches derived f32 values across iterations between renorms). */
 const SCALE_HELPERS = /* wgsl */ `
 struct ScaleState {
   s: float,
   f32_val: f32,
+  s_sq: f32,
   underflow: bool,
   sigma_over_s: f32,
+  dc_scaled: vec2f,
 };
 
-fn init_scale(sigma: float) -> ScaleState {
-  return ScaleState(sigma, to_f32(sigma), s_underflows_f32(sigma), 1.0);
+fn init_scale(sigma: float, dc: vec2f) -> ScaleState {
+  let fv = to_f32(sigma);
+  let uf = s_underflows_f32(sigma);
+  let sq = select(fv * fv, 0.0, uf || s_sq_below_fast_gate(sigma));
+  return ScaleState(sigma, fv, sq, uf, 1.0, dc);
 }
 
-fn make_scale(s: float, sigma: float) -> ScaleState {
-  return ScaleState(s, to_f32(s), s_underflows_f32(s), to_f32(div(sigma, s)));
+fn make_scale(s: float, sigma: float, dc: vec2f) -> ScaleState {
+  let fv = to_f32(s);
+  let uf = s_underflows_f32(s);
+  let sq = select(fv * fv, 0.0, uf || s_sq_below_fast_gate(s));
+  let sos = to_f32(div(sigma, s));
+  return ScaleState(s, fv, sq, uf, sos, sos * dc);
 }
 `;
 
@@ -394,7 +487,7 @@ __WINNER_STATE__
   );
 
   // Perturbation state: δ = s · w, Δc = σ · dc, z = Z_m + δ
-  var st = init_scale(sigma);
+  var st = init_scale(sigma, dc);
   var w = dc;
   var z_mag2 = 0.0;
   var m = 0u;
@@ -403,7 +496,7 @@ __WINNER_STATE__
   var z_esc = vec2f(0.0, 0.0);
   // Bailout as R² — compare |δ|² without sqrt.
   let bailout_r2 = max(u.square_radius, 16.0);
-__BLA_INIT__
+__SKIP_INIT__
   __COLOR_STATE__
 
   // Perturbation loop: δ_{n+1} = 2·Z_m·δ_n + δ_n^2 + Δc
@@ -424,7 +517,7 @@ __BLA_INIT__
         }
         let k = frexp(wm).exp;
         w = w * ldexp(1.0, -k);
-        st = make_scale(scale_pow2(st.s, k), sigma);
+        st = make_scale(scale_pow2(st.s, k), sigma, dc);
         w_mag2 = dot(w, w);
       } else if (!(w_mag2 == w_mag2)) {
         z_mag2 = u.square_radius * 4.0;
@@ -436,7 +529,7 @@ __BLA_INIT__
         let s_try: float = scale_pow2(st.s, k);
         if (!s_lt(s_try, sigma)) {
           w = w * ldexp(1.0, -k);
-          st = make_scale(s_try, sigma);
+          st = make_scale(s_try, sigma, dc);
           w_mag2 = dot(w, w);
         }
       }
@@ -450,11 +543,8 @@ __BLA_INIT__
 
     // Fast path (f32): bailout check, no-rebase guard, BLA skip, PT step
     // Covers ~99.9% of iterations in both normal and deep extended modes.
-    if (Z_mag2 > 1.0e-16 && m < orbit_last && !s_near_f32_max(st.s)) {
-      var z = Z_hi + Z_lo;
-      if (!st.underflow) {
-        z = Z_hi + (Z_lo + st.f32_val * w);
-      }
+    if (Z_mag2 > 1.0e-16 && m < orbit_last && st.f32_val <= 3.4e10) {
+      let z = Z_hi + (Z_lo + st.f32_val * w);
       z_mag2 = dot(z, z);
       if (z_mag2 > u.square_radius) {
         z_esc = z;
@@ -462,15 +552,15 @@ __BLA_INIT__
       }
       var fast_no_rebase = z_mag2 > 1.0e-16 && z_mag2 < 1.0e30;
       var delta_mag2_f = 0.0;
-      if (!st.underflow && !s_sq_below_fast_gate(st.s)) {
-        delta_mag2_f = (st.f32_val * st.f32_val) * w_mag2;
+      if (st.s_sq > 0.0) {
+        delta_mag2_f = st.s_sq * w_mag2;
         fast_no_rebase = z_mag2 > 1.0e-20 && z_mag2 < 1.0e30 && z_mag2 >= delta_mag2_f;
       }
       if (fast_no_rebase) {
-__BLA_TRY__
+__SKIP_TRY__
         // PT step (f32): w <- 2·Z·w + s·w² + (σ/s)·dc (skip s·w² when s underflows f32)
         let zw = cmul_ds(Z_hi, Z_lo, w);
-        var w_next = 2.0 * zw + st.sigma_over_s * dc;
+        var w_next = 2.0 * zw + st.dc_scaled;
         if (!st.underflow) {
           let ww = vec2f(w.x * w.x - w.y * w.y, 2.0 * w.x * w.y);
           w_next += st.f32_val * ww;
@@ -481,7 +571,7 @@ __BLA_TRY__
           break;
         }
         if (w_next.x == 0.0 && w_next.y == 0.0 && st.underflow && st.sigma_over_s == 0.0) {
-          st = init_scale(sigma);
+          st = init_scale(sigma, dc);
           w = dc;
         } else {
           w = w_next;
@@ -514,9 +604,13 @@ __TINYZ_ZFULL__
       break;
     }
 
-    // Rebasing (Zhuoran): |Z_m + δ|² < |δ|² or orbit end -> δ <- Z_m + δ, m <- 0
-    // Also rebase when reference Z is exact 0 so the step restarts at Z_1.
-    // Black-diamond keep_w avoids zeroing a live w.
+    // Unified Zhuoran rebasing (shared identically across PT, BLA, and BQA):
+    //   Trigger: ‖Z_m + δ‖ < ‖δ‖, orbit end (m + 1 >= orbit_len), or Z_m == 0.
+    //   Action:  δ ← Z_m + δ, reset to math m = 0 (Z_0 = 0), set resume_at_z1 = true.
+    //   Next:    immediately execute 1 exact PT step at math m = 0 (δ ← δ² + Δc, n += 1)
+    //            and land at shader m = 0 (math m = 1, orbit[0] = Z_1 = C). Never jump
+    //            across a rebase; on the next loop iteration at math m = 1, rebasing is
+    //            re-checked and BLA/BQA resumes cleanly.
     var resume_at_z1 = false;
     let z_zero = Z_hi.x == 0.0 && Z_hi.y == 0.0 && Z_lo.x == 0.0 && Z_lo.y == 0.0;
     let want_rebase = (m + 1u >= u.orbit_len) || s_lt(z_mag2_s, delta_mag2) || (z_zero && w_live);
@@ -533,7 +627,7 @@ __WINNER_ON_REBASE__
         next_s = s_max(z_norm, sigma);
         w = vec2f(to_f32(div(z_re, next_s)), to_f32(div(z_im, next_s)));
       }
-      st = make_scale(next_s, sigma);
+      st = make_scale(next_s, sigma, dc);
       Z_hi = vec2f(0.0);
       Z_lo = vec2f(0.0);
 __TINYZ_CLEAR_Z__
@@ -574,7 +668,7 @@ __TINYZ_ZW__
       let next_norm: float = s_sqrt(s_mag2(next_re, next_im));
       if (s_is_zero(next_norm)) {
         if (st.underflow) {
-          st = init_scale(sigma);
+          st = init_scale(sigma, dc);
           w = dc;
           n += 1u;
           m = select(m + 1u, 0u, resume_at_z1);
@@ -584,7 +678,7 @@ __TINYZ_ZW__
         z_esc = w;
         break;
       }
-      st = make_scale(s_max(next_norm, sigma), sigma);
+      st = make_scale(s_max(next_norm, sigma), sigma, dc);
       let w_next = vec2f(to_f32(div(next_re, st.s)), to_f32(div(next_im, st.s)));
       if (w_next.x == w_next.x && w_next.y == w_next.y) {
         w = w_next;
@@ -656,29 +750,44 @@ const PLAIN_ZW = /* wgsl */ `
         Zw_im = add(mul_f(delta_re, Z.y), mul_f(delta_im, Z.x));
 `;
 
-function assembleComputeBody(color, { bla = true, tinyz = false } = {}) {
+function normalizeShaderAlgo(opts = {}) {
+  if (opts.algo === 'PT' || opts.algo === 'BLA' || opts.algo === 'BQA') return opts.algo;
+  if (typeof opts.algo === 'string') {
+    const u = opts.algo.toUpperCase();
+    if (u === 'PT' || u === 'BLA' || u === 'BQA') return u;
+  }
+  // Backwards-compatible fallback for callers passing boolean { bla }.
+  if (opts.bla === false) return 'PT';
+  return 'BQA';
+}
+
+function assembleComputeBody(color, { algo = 'BQA', tinyz = false } = {}) {
   const stores = formatStoreHelpers(color.format);
+  const skipInit = algo === 'BQA' ? BQA_INIT : (algo === 'BLA' ? BLA_INIT : '');
+  const skipTry = algo === 'BQA' ? BQA_TRY : (algo === 'BLA' ? BLA_TRY : '');
   return COMPUTE_BODY
     .replaceAll('__TINYZ_LOAD__', tinyz ? TINYZ_LOAD : PLAIN_LOAD)
     .replaceAll('__TINYZ_ZFULL__', tinyz ? TINYZ_ZFULL : PLAIN_ZFULL)
     .replaceAll('__TINYZ_CLEAR_Z__', tinyz ? TINYZ_CLEAR_Z : PLAIN_CLEAR_Z)
     .replaceAll('__TINYZ_ZW__', tinyz ? TINYZ_ZW : PLAIN_ZW)
-    .replaceAll('__BLA_INIT__', bla ? BLA_INIT : '')
-    .replaceAll('__BLA_TRY__', bla ? BLA_TRY : '')
+    .replaceAll('__SKIP_INIT__', skipInit)
+    .replaceAll('__SKIP_TRY__', skipTry)
     .replaceAll('__COLOR_STATE__', color.stateInit || '')
     .replaceAll('__COLOR_ON_BLA__', color.onBla || '')
+    .replaceAll('__COLOR_ON_BQA__', color.onBqa || color.onBla || '')
     .replaceAll('__COLOR_ON_STEP__', color.onStep || '')
     .replaceAll('__COLOR_WRITE__', color.writeResult || '')
     .replaceAll('__TEX_STORE_EMPTY__', stores.storeEmpty)
     .replaceAll('__TEX_STORE_COPY__', stores.storeCopy);
 }
 
-function buildComputeShader(arith, color, { ext = false, f16 = false, scout = false, bla = true, tinyz = false } = {}) {
+function buildComputeShader(arith, color, { ext = false, f16 = false, scout = false, algo = 'BQA', tinyz = false } = {}) {
   const enable = ext && f16 ? 'enable f16;\n' : '';
-  const head = COMPUTE_HEAD.replaceAll('__BLA_BIND__', bla ? BLA_BIND : '');
-  const blaFuncs = bla ? BLA_FUNCS : '';
-  const body = assembleComputeBody(color, { bla, tinyz });
-  const raw = enable + COMPUTE_PRELUDE + head + arith + SCALE_HELPERS + blaFuncs + body;
+  const skipBind = algo === 'BQA' ? BQA_BIND : (algo === 'BLA' ? BLA_BIND : '');
+  const skipFuncs = algo === 'BQA' ? BQA_FUNCS : (algo === 'BLA' ? BLA_FUNCS : '');
+  const head = COMPUTE_HEAD.replaceAll('__SKIP_BIND__', skipBind);
+  const body = assembleComputeBody(color, { algo, tinyz });
+  const raw = enable + COMPUTE_PRELUDE + head + arith + SCALE_HELPERS + skipFuncs + body;
   return applyWinnerSnippets(raw, scout ? SCOUT_SNIPPETS : PROGRESSIVE_SNIPPETS);
 }
 
@@ -714,6 +823,22 @@ fn forward_clip(a: vec2f) -> vec2f {
   );
 }
 
+/** Display clip → baked content clip (inverse of forward_clip). */
+fn inverse_clip(clip: vec2f) -> vec2f {
+  let dx = clip.x - u.map_off.x;
+  let dy = clip.y - u.map_off.y;
+  let m00 = u.map_mat.x;
+  let m10 = u.map_mat.y;
+  let m01 = u.map_mat.z;
+  let m11 = u.map_mat.w;
+  let det = m00 * m11 - m01 * m10;
+  let inv = 1.0 / det;
+  return vec2f(
+    (m11 * dx - m01 * dy) * inv,
+    (-m10 * dx + m00 * dy) * inv,
+  );
+}
+
 @vertex
 fn vs_quad(@builtin(vertex_index) vi: u32) -> VSOut {
   // Two triangles → content quad in baked UV [0,1]² (y down).
@@ -731,11 +856,28 @@ fn vs_quad(@builtin(vertex_index) vi: u32) -> VSOut {
   return out;
 }
 
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VSOut {
+  // Fullscreen underlay: inverse-map display clip → baked UV, then FS clamps.
+  var corners = array<vec2f, 6>(
+    vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0),
+    vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0),
+  );
+  let clip = corners[vi];
+  let a = inverse_clip(clip);
+  let uv = vec2f(0.5 * (a.x + 1.0), 0.5 * (1.0 - a.y));
+  var out: VSOut;
+  out.pos = vec4f(clip, 0.0, 1.0);
+  out.tex_uv = uv * u.content_scale;
+  out.win = clip;
+  return out;
+}
+
 @fragment
 fn fs_present(in: VSOut) -> @location(0) vec4f {
   // Content lives in [0, content_scale); padded texels past the canvas are 0.
-  // Linear filter at the right/bottom content edge otherwise bleeds those zeros
-  // → dark fringe on the prev_screen inset during zoom-out (looks like z-fight).
+  // Clamp keeps the underlay on the edge texel when zoom-out / pan maps outside
+  // the baked view, and stops the right/bottom edge from bleeding padded zeros.
   let dims = vec2f(textureDimensions(tex));
   let half = 0.5 / dims;
   let uv = clamp(in.tex_uv, half, max(half, u.content_scale - half));
@@ -748,13 +890,7 @@ fn fs_present(in: VSOut) -> @location(0) vec4f {
 `;
 
 function arithFor(opts) {
-  const base = !opts.ext
-    ? ARITH_F32
-    : (opts.f16 ? buildArithF32eh() : buildArithF32ei());
-  if (!opts.tinyz) return base;
-  if (!opts.ext) return base + MAKE_FLOAT_F32;
-  if (opts.f16) return base + MAKE_FLOAT_F32EH;
-  return base + MAKE_FLOAT_F32EI;
+  return buildFloatWgsl(opts);
 }
 
 /**
@@ -775,19 +911,27 @@ export function buildPresentShader(coloringId = DEFAULT_COLORING) {
 /**
  * Build a single compute WGSL variant on demand (avoids assembling unused variants).
  * @param {string} [coloringId]
- * @param {{ ext?: boolean, f16?: boolean, scout?: boolean, bla?: boolean, tinyz?: boolean }} [opts]
+ * @param {{ ext?: boolean, f16?: boolean, scout?: boolean, algo?: 'PT'|'BLA'|'BQA', bla?: boolean, tinyz?: boolean }} [opts]
  */
 export function buildComputeVariant(
   coloringId = DEFAULT_COLORING,
-  { ext = false, f16 = false, scout = false, bla = true, tinyz = false } = {},
+  optsIn = {},
 ) {
   const color = resolveColoring(coloringId);
-  const opts = { ext: !!ext, f16: !!(ext && f16), scout: !!scout, bla: !!bla, tinyz: !!(ext && tinyz) };
+  const ext = !!optsIn.ext;
+  const algo = normalizeShaderAlgo(optsIn);
+  const opts = {
+    ext,
+    f16: !!(ext && optsIn.f16),
+    scout: !!optsIn.scout,
+    algo,
+    tinyz: !!(ext && optsIn.tinyz),
+  };
   return buildComputeShader(arithFor(opts), color, opts);
 }
 
 /**
- * Build compute (f32 + f32e) and present WGSL for one coloring mode.
+ * Build compute (f32 + f32e) and present WGSL for one coloring mode across PT, BLA, and BQA.
  * Extended always includes f32ei; with f16 also builds f32eh for mid-deep σ.
  * `tinyz` splices tinyz.wgsl.js (packed |Z| < 2^-124). Off by default.
  * @param {string} [coloringId]
@@ -802,36 +946,46 @@ export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false, tinyz
     n: pres.n,
     bytesPerPixel: 8,
     f16: !!f16,
-    compute: mk({ ext: false, bla: true }),
-    computeExt: mk({ ext: true, f16: false, bla: true }),
-    computeExtF16: f16 ? mk({ ext: true, f16: true, bla: true }) : null,
-    // PT-only variants omit BLA lookups/bindings to minimize register pressure.
-    computePt: mk({ ext: false, bla: false }),
-    computePtExt: mk({ ext: true, f16: false, bla: false }),
-    computePtExtF16: f16 ? mk({ ext: true, f16: true, bla: false }) : null,
+    // BQA (32 B/entry quadratic skip)
+    compute: mk({ ext: false, algo: 'BQA' }),
+    computeExt: mk({ ext: true, f16: false, algo: 'BQA' }),
+    computeExtF16: f16 ? mk({ ext: true, f16: true, algo: 'BQA' }) : null,
+    // BLA (24 B/entry linear skip)
+    computeBla: mk({ ext: false, algo: 'BLA' }),
+    computeBlaExt: mk({ ext: true, f16: false, algo: 'BLA' }),
+    computeBlaExtF16: f16 ? mk({ ext: true, f16: true, algo: 'BLA' }) : null,
+    // PT-only variants omit skip lookups/bindings completely.
+    computePt: mk({ ext: false, algo: 'PT' }),
+    computePtExt: mk({ ext: true, f16: false, algo: 'PT' }),
+    computePtExtF16: f16 ? mk({ ext: true, f16: true, algo: 'PT' }) : null,
     // Scout pipelines include winner atomics (absent from progressive WGSL).
-    computeScout: mk({ ext: false, scout: true, bla: true }),
-    computeScoutExt: mk({ ext: true, f16: false, scout: true, bla: true }),
-    computeScoutExtF16: f16 ? mk({ ext: true, f16: true, scout: true, bla: true }) : null,
-    computeScoutPt: mk({ ext: false, scout: true, bla: false }),
-    computeScoutPtExt: mk({ ext: true, f16: false, scout: true, bla: false }),
-    computeScoutPtExtF16: f16 ? mk({ ext: true, f16: true, scout: true, bla: false }) : null,
+    computeScout: mk({ ext: false, scout: true, algo: 'BQA' }),
+    computeScoutExt: mk({ ext: true, f16: false, scout: true, algo: 'BQA' }),
+    computeScoutExtF16: f16 ? mk({ ext: true, f16: true, scout: true, algo: 'BQA' }) : null,
+    computeScoutBla: mk({ ext: false, scout: true, algo: 'BLA' }),
+    computeScoutBlaExt: mk({ ext: true, f16: false, scout: true, algo: 'BLA' }),
+    computeScoutBlaExtF16: f16 ? mk({ ext: true, f16: true, scout: true, algo: 'BLA' }) : null,
+    computeScoutPt: mk({ ext: false, scout: true, algo: 'PT' }),
+    computeScoutPtExt: mk({ ext: true, f16: false, scout: true, algo: 'PT' }),
+    computeScoutPtExtF16: f16 ? mk({ ext: true, f16: true, scout: true, algo: 'PT' }) : null,
     present: pres.present,
   };
 }
 
 /**
  * Lazily built f32ei + tiny-Z compute shaders (used automatically at scale ≤ 1e-151
- * or when ?tinyz forces tiny-Z packing). Only f32ei variants are needed.
+ * or when tinyz=1 forces tiny-Z packing). Only f32ei variants are needed.
  */
 export function buildTinyZExtShaders(coloringId = DEFAULT_COLORING) {
   const color = resolveColoring(coloringId);
   const mk = (opts) => buildComputeVariant(coloringId, { ...opts, ext: true, f16: false, tinyz: true });
   return {
     id: color.id,
-    computeExt: mk({ bla: true }),
-    computePtExt: mk({ bla: false }),
-    computeScoutExt: mk({ scout: true, bla: true }),
-    computeScoutPtExt: mk({ scout: true, bla: false }),
+    computeExt: mk({ algo: 'BQA' }),
+    computeBlaExt: mk({ algo: 'BLA' }),
+    computePtExt: mk({ algo: 'PT' }),
+    computeScoutExt: mk({ scout: true, algo: 'BQA' }),
+    computeScoutBlaExt: mk({ scout: true, algo: 'BLA' }),
+    computeScoutPtExt: mk({ scout: true, algo: 'PT' }),
   };
 }

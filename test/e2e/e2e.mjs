@@ -57,13 +57,24 @@ function installTmpCleanup() {
 }
 
 function capturedPng(dir, id) {
-  const bla = `${id}-BLA.png`;
-  const pt = `${id}-PT.png`;
-  const hasBla = fs.existsSync(path.join(dir, bla));
-  const hasPt = fs.existsSync(path.join(dir, pt));
-  if (hasBla && !hasPt) return bla;
-  if (hasPt && !hasBla) return pt;
+  const candidates = [`${id}-BQA.png`, `${id}-BLA.png`, `${id}-PT.png`];
+  const found = candidates.filter((f) => fs.existsSync(path.join(dir, f)));
+  return found.length === 1 ? found[0] : null;
+}
+
+function goldenPng(dir, id, preferredName) {
+  if (preferredName && fs.existsSync(path.join(dir, preferredName))) return preferredName;
+  for (const name of [`${id}-BQA.png`, `${id}-BLA.png`, `${id}-PT.png`]) {
+    if (fs.existsSync(path.join(dir, name))) return name;
+  }
   return null;
+}
+
+function algoFromFilename(name) {
+  if (!name) return '?';
+  if (name.includes('-BQA.')) return 'BQA';
+  if (name.includes('-BLA.')) return 'BLA';
+  return 'PT';
 }
 
 function compareGray(oldImg, newImg) {
@@ -123,16 +134,17 @@ function regressionVsPrev(fixtures, newDir) {
 
   for (const f of fixtures) {
       const name = capturedPng(newDir, f.id);
-      const label = name ? `${f.id}[${name.includes('-BLA.') ? 'BLA' : 'PT'}]` : f.id;
+      const label = name ? `${f.id}[${algoFromFilename(name)}]` : f.id;
 
       if (!name) {
         failed++;
         console.log(`  FAIL ${label}  missing new capture`);
         continue;
       }
-      const oldPath = path.join(DIR, name);
+      const goldenName = goldenPng(DIR, f.id, name);
+      const oldPath = goldenName ? path.join(DIR, goldenName) : path.join(DIR, name);
       const newPath = path.join(newDir, name);
-      if (!fs.existsSync(oldPath)) {
+      if (!goldenName || !fs.existsSync(oldPath)) {
         failed++;
         console.log(`  FAIL ${label}  no golden (run make-screenshots)`);
         continue;
@@ -176,7 +188,7 @@ function runNode(script, extraArgs = []) {
 function forwardArgs() {
   return process.argv.slice(2).filter((a) => {
     if (a === '--strict' || a.startsWith('--strict=')) return false;
-    if (a.startsWith('--out=') || a.startsWith('--modes=')) return false;
+    if (a.startsWith('--out=') || a.startsWith('--algo=')) return false;
     if (a === '--timings' || a === '--skip-timings') return false;
     return true;
   });

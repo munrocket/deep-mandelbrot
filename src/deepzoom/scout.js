@@ -9,7 +9,7 @@
  * with center/size in absolute complex units (view.offsetX/Y, view.hx/hy)
  * relative to the seed reference origin.
  */
-import { add, bd, rounding, sub, toNumber } from './bd.js';
+import { add, bd, rounding, sub, toNumber } from './float.js';
 
 /**
  * @param {number} pixelIndex linear index y*width + x

@@ -1,29 +1,44 @@
 {
-  "l1-e16": {
-    "scale": 1e-16,
+  "l1-e5": {
+    "scale": 0.00005,
     "BLA": {
-      "cpu": 1640,
-      "gpu": 1007,
-      "gpuTimer": 14.295,
-      "ref": 469,
-      "bla": 1099,
-      "lognuMin": 37.5,
-      "lognuMax": 41.21875,
-      "lognuSpan": 3.71875,
-      "unique": 40,
+      "cpu": 62,
+      "gpu": 11,
+      "gpuTimer": 2.251,
+      "ref": 58,
+      "bla": 3,
+      "lognuMin": 19.53125,
+      "lognuMax": 31.15625,
+      "lognuSpan": 11.625,
+      "unique": 228,
       "exterior": 19200
     },
     "PT": {
-      "cpu": 472,
-      "gpu": 730,
-      "gpuTimer": 6.437,
-      "ref": 414,
-      "bla": 6,
-      "lognuMin": 37.5,
-      "lognuMax": 41.21875,
-      "lognuSpan": 3.71875,
-      "unique": 39,
+      "cpu": 367,
+      "gpu": 760,
+      "gpuTimer": 1.238,
+      "ref": 157,
+      "bla": 49,
+      "lognuMin": 19.53125,
+      "lognuMax": 31.140625,
+      "lognuSpan": 11.609375,
+      "unique": 224,
       "exterior": 19200
+    }
+  },
+  "l1-e12": {
+    "scale": 1.286e-12,
+    "BQA": {
+      "cpu": 4147,
+      "gpu": 313,
+      "gpuTimer": 48.705,
+      "ref": 1939,
+      "bla": 2076,
+      "lognuMin": 54.4375,
+      "lognuMax": 68.0625,
+      "lognuSpan": 13.625,
+      "unique": 228,
+      "exterior": 18531
     }
   },
   "l1-e14": {
@@ -41,10 +56,10 @@
       "exterior": 19200
     },
     "PT": {
-      "cpu": 276,
-      "gpu": 209,
-      "gpuTimer": 11.982,
-      "ref": 178,
+      "cpu": 158,
+      "gpu": 42,
+      "gpuTimer": 11.266,
+      "ref": 105,
       "bla": 0,
       "lognuMin": 40,
       "lognuMax": 41.5625,
@@ -53,58 +68,58 @@
       "exterior": 19200
     }
   },
-  "l3-e28": {
-    "scale": 1e-28,
+  "l1-e16": {
+    "scale": 1e-16,
     "BLA": {
-      "cpu": 1488,
-      "gpu": 342,
-      "gpuTimer": 35.016,
-      "ref": 237,
-      "bla": 1221,
-      "lognuMin": 51.15625,
-      "lognuMax": 51.71875,
-      "lognuSpan": 0.5625,
-      "unique": 19,
+      "cpu": 1640,
+      "gpu": 1007,
+      "gpuTimer": 14.295,
+      "ref": 469,
+      "bla": 1099,
+      "lognuMin": 37.5,
+      "lognuMax": 41.21875,
+      "lognuSpan": 3.71875,
+      "unique": 40,
       "exterior": 19200
     },
     "PT": {
-      "cpu": 313,
-      "gpu": 141,
-      "gpuTimer": 58.562,
-      "ref": 274,
-      "bla": 4,
-      "lognuMin": 51.15625,
-      "lognuMax": 51.6875,
-      "lognuSpan": 0.53125,
-      "unique": 18,
+      "cpu": 190,
+      "gpu": 30,
+      "gpuTimer": 8.647,
+      "ref": 166,
+      "bla": 22,
+      "lognuMin": 37.5,
+      "lognuMax": 41.21875,
+      "lognuSpan": 3.71875,
+      "unique": 39,
       "exterior": 19200
     }
   },
-  "l1-e5": {
-    "scale": 0.00005,
+  "l2-e19-mbrot": {
+    "scale": 3.565e-19,
     "BLA": {
-      "cpu": 62,
-      "gpu": 11,
-      "gpuTimer": 2.251,
-      "ref": 58,
-      "bla": 3,
-      "lognuMin": 19.53125,
-      "lognuMax": 31.15625,
-      "lognuSpan": 11.625,
-      "unique": 228,
-      "exterior": 19200
+      "cpu": 259,
+      "gpu": 93,
+      "gpuTimer": 27.06,
+      "ref": 181,
+      "bla": 48,
+      "lognuMin": 39.375,
+      "lognuMax": 55.53125,
+      "lognuSpan": 16.15625,
+      "unique": 236,
+      "exterior": 17486
     },
     "PT": {
-      "cpu": 65,
-      "gpu": 9,
-      "gpuTimer": 1.161,
-      "ref": 24,
-      "bla": 40,
-      "lognuMin": 19.53125,
-      "lognuMax": 31.140625,
-      "lognuSpan": 11.609375,
-      "unique": 224,
-      "exterior": 19200
+      "cpu": 526,
+      "gpu": 253,
+      "gpuTimer": 74.844,
+      "ref": 525,
+      "bla": 0,
+      "lognuMin": 39.375,
+      "lognuMax": 55.53125,
+      "lognuSpan": 16.15625,
+      "unique": 236,
+      "exterior": 17488
     }
   },
   "l3-e21": {
@@ -132,33 +147,57 @@
       "lognuSpan": 15.375,
       "unique": 153,
       "exterior": 18776
+    },
+    "BQA": {
+      "cpu": 650,
+      "gpu": 58,
+      "gpuTimer": 20.75,
+      "ref": 151,
+      "bla": 495,
+      "lognuMin": 41.9375,
+      "lognuMax": 57.375,
+      "lognuSpan": 15.4375,
+      "unique": 153,
+      "exterior": 18776
     }
   },
-  "l2-e19-mbrot": {
-    "scale": 3.565e-19,
+  "l3-e28": {
+    "scale": 1e-28,
     "BLA": {
-      "cpu": 259,
-      "gpu": 93,
-      "gpuTimer": 27.06,
-      "ref": 181,
-      "bla": 48,
-      "lognuMin": 39.375,
-      "lognuMax": 55.53125,
-      "lognuSpan": 16.15625,
-      "unique": 236,
-      "exterior": 17486
+      "cpu": 1488,
+      "gpu": 342,
+      "gpuTimer": 35.016,
+      "ref": 237,
+      "bla": 1221,
+      "lognuMin": 51.15625,
+      "lognuMax": 51.71875,
+      "lognuSpan": 0.5625,
+      "unique": 19,
+      "exterior": 19200
     },
     "PT": {
-      "cpu": 227,
-      "gpu": 179,
-      "gpuTimer": 54.16,
-      "ref": 213,
-      "bla": 0,
-      "lognuMin": 39.375,
-      "lognuMax": 55.53125,
-      "lognuSpan": 16.15625,
-      "unique": 236,
-      "exterior": 17488
+      "cpu": 313,
+      "gpu": 141,
+      "gpuTimer": 58.562,
+      "ref": 274,
+      "bla": 4,
+      "lognuMin": 51.15625,
+      "lognuMax": 51.6875,
+      "lognuSpan": 0.53125,
+      "unique": 18,
+      "exterior": 19200
+    },
+    "BQA": {
+      "cpu": 977,
+      "gpu": 211,
+      "gpuTimer": 7.018,
+      "ref": 725,
+      "bla": 234,
+      "lognuMin": 51.15625,
+      "lognuMax": 51.71875,
+      "lognuSpan": 0.5625,
+      "unique": 19,
+      "exterior": 19200
     }
   },
   "l4-e39": {
@@ -181,6 +220,18 @@
       "gpuTimer": 74.871,
       "ref": 227,
       "bla": 0,
+      "lognuMin": 52.6875,
+      "lognuMax": 53.09375,
+      "lognuSpan": 0.40625,
+      "unique": 14,
+      "exterior": 19200
+    },
+    "BQA": {
+      "cpu": 934,
+      "gpu": 74,
+      "gpuTimer": 15.217,
+      "ref": 863,
+      "bla": 55,
       "lognuMin": 52.6875,
       "lognuMax": 53.09375,
       "lognuSpan": 0.40625,
@@ -213,6 +264,33 @@
       "lognuSpan": 6.28125,
       "unique": 124,
       "exterior": 16743
+    },
+    "BQA": {
+      "cpu": 1724,
+      "gpu": 91,
+      "gpuTimer": 21.81,
+      "ref": 1285,
+      "bla": 425,
+      "lognuMin": 60.09375,
+      "lognuMax": 66.375,
+      "lognuSpan": 6.28125,
+      "unique": 122,
+      "exterior": 16744
+    }
+  },
+  "l4-e49": {
+    "scale": 2.028e-49,
+    "BQA": {
+      "cpu": 4935,
+      "gpu": 1189,
+      "gpuTimer": 63.846,
+      "ref": 2780,
+      "bla": 2077,
+      "lognuMin": 70.5625,
+      "lognuMax": 79.625,
+      "lognuSpan": 9.0625,
+      "unique": 146,
+      "exterior": 18883
     }
   },
   "l4-e80": {
@@ -235,6 +313,18 @@
       "gpuTimer": 25.531,
       "ref": 122,
       "bla": 0,
+      "lognuMin": 46.8125,
+      "lognuMax": 47.21875,
+      "lognuSpan": 0.40625,
+      "unique": 14,
+      "exterior": 19200
+    },
+    "BQA": {
+      "cpu": 675,
+      "gpu": 60,
+      "gpuTimer": 17.804,
+      "ref": 530,
+      "bla": 121,
       "lognuMin": 46.8125,
       "lognuMax": 47.21875,
       "lognuSpan": 0.40625,
@@ -267,6 +357,18 @@
       "lognuSpan": 0.34375,
       "unique": 12,
       "exterior": 19200
+    },
+    "BQA": {
+      "cpu": 307,
+      "gpu": 36,
+      "gpuTimer": 15.285,
+      "ref": 266,
+      "bla": 32,
+      "lognuMin": 50.03125,
+      "lognuMax": 50.375,
+      "lognuSpan": 0.34375,
+      "unique": 12,
+      "exterior": 19200
     }
   },
   "l4-e146": {
@@ -294,16 +396,28 @@
       "lognuSpan": 0.09375,
       "unique": 4,
       "exterior": 19200
+    },
+    "BQA": {
+      "cpu": 69,
+      "gpu": 62,
+      "gpuTimer": 3.171,
+      "ref": 62,
+      "bla": 5,
+      "lognuMin": 37.5,
+      "lognuMax": 37.59375,
+      "lognuSpan": 0.09375,
+      "unique": 4,
+      "exterior": 19200
     }
   },
   "l5-e180": {
     "scale": 1e-180,
     "BLA": {
-      "cpu": 364,
-      "gpu": 33,
-      "gpuTimer": 11.916,
-      "ref": 202,
-      "bla": 13,
+      "cpu": 1052,
+      "gpu": 77,
+      "gpuTimer": 4.87,
+      "ref": 262,
+      "bla": 596,
       "lognuMin": 48.03125,
       "lognuMax": 48.09375,
       "lognuSpan": 0.0625,
@@ -326,11 +440,11 @@
   "l5-e220": {
     "scale": 1e-220,
     "BLA": {
-      "cpu": 457,
-      "gpu": 37,
-      "gpuTimer": 13.293,
-      "ref": 361,
-      "bla": 31,
+      "cpu": 697,
+      "gpu": 44,
+      "gpuTimer": 11.339,
+      "ref": 353,
+      "bla": 268,
       "lognuMin": 49.875,
       "lognuMax": 49.96875,
       "lognuSpan": 0.09375,
@@ -350,14 +464,29 @@
       "exterior": 19200
     }
   },
+  "l5-e228": {
+    "scale": 2.638e-228,
+    "BLA": {
+      "cpu": 1886,
+      "gpu": 276,
+      "gpuTimer": 114.704,
+      "ref": 1449,
+      "bla": 372,
+      "lognuMin": 69.625,
+      "lognuMax": 69.875,
+      "lognuSpan": 0.25,
+      "unique": 5,
+      "exterior": 19200
+    }
+  },
   "l5-e318": {
     "scale": "6.667e-319",
     "BLA": {
-      "cpu": 1103,
-      "gpu": 168,
-      "gpuTimer": 20.316,
-      "ref": 667,
-      "bla": 343,
+      "cpu": 557,
+      "gpu": 43,
+      "gpuTimer": 12.766,
+      "ref": 475,
+      "bla": 66,
       "lognuMin": 57.84375,
       "lognuMax": 57.96875,
       "lognuSpan": 0.125,
@@ -380,11 +509,11 @@
   "l5-e693": {
     "scale": "1e-693",
     "BLA": {
-      "cpu": 1510,
-      "gpu": 82,
-      "gpuTimer": 21.692,
-      "ref": 1260,
-      "bla": 188,
+      "cpu": 1251,
+      "gpu": 187,
+      "gpuTimer": 26.858,
+      "ref": 988,
+      "bla": 195,
       "lognuMin": 60.1875,
       "lognuMax": 60.25,
       "lognuSpan": 0.0625,
@@ -407,11 +536,11 @@
   "l5-e1000": {
     "scale": "2.667e-1000",
     "BLA": {
-      "cpu": 659,
-      "gpu": 65,
-      "gpuTimer": 15.025,
-      "ref": 482,
-      "bla": 172,
+      "cpu": 811,
+      "gpu": 28,
+      "gpuTimer": 6.519,
+      "ref": 690,
+      "bla": 116,
       "lognuMin": 48.5625,
       "lognuMax": 48.625,
       "lognuSpan": 0.0625,
@@ -429,6 +558,22 @@
       "lognuSpan": 0.0625,
       "unique": 3,
       "exterior": 19200
+    }
+  },
+  "l4-e80-2": {
+    "scale": 1e-80,
+    "BQA": {
+      "cpu": 1210,
+      "gpu": 31,
+      "gpuTimer": 0.265,
+      "ref": 0,
+      "bla": 0,
+      "lognuMin": 0,
+      "lognuMax": 0,
+      "lognuSpan": 0,
+      "unique": 1,
+      "exterior": 0,
+      "error": "unexpected black screen (not written)"
     }
   },
   "l11-rust": {

@@ -26,6 +26,7 @@ const FIXTURES = JSON.parse(
 const TOL = Number(arg('tol', 16));
 const MASK_MAX = Number(arg('mask-max', 0.02));
 const SPEED_MIN = Number(arg('speed-min', 1.5));
+const SKIP_ALGO = String(arg('skip-algo', 'BQA')).toUpperCase() === 'BLA' ? 'BLA' : 'BQA';
 const ONLY = onlyIds(arg('only', ''));
 const TMP_DIR = path.join(ROOT, 'test/.tmp/bla');
 
@@ -44,7 +45,7 @@ function installTmpCleanup() {
 }
 
 let timingsCache = null;
-function readTiming(id, mode) {
+function readTiming(id, algo) {
   if (!timingsCache) {
     const p = path.join(ROOT, 'test/timings.json');
     if (!fs.existsSync(p)) {
@@ -57,14 +58,14 @@ function readTiming(id, mode) {
       }
     }
   }
-  const entry = timingsCache[id] && timingsCache[id][mode];
+  const entry = timingsCache[id] && timingsCache[id][algo];
   if (!entry) return null;
   return { cpuMs: entry.cpu ?? entry.prep, gpuMs: entry.gpu };
 }
 
 function comparePair(fixture) {
   const id = fixture.id;
-  const blaPath = path.join(TMP_DIR, `${id}-BLA.png`);
+  const blaPath = path.join(TMP_DIR, `${id}-${SKIP_ALGO}.png`);
   const ptPath = path.join(TMP_DIR, `${id}-PT.png`);
   const errors = [];
 
@@ -122,12 +123,12 @@ function comparePair(fixture) {
     errors.push(`exterior MAE ${mae.toFixed(2)} > tol ${TOL} (maxΔ=${maxAbs})`);
   }
 
-  const tBla = readTiming(id, 'BLA');
+  const tBla = readTiming(id, SKIP_ALGO) || readTiming(id, 'BLA');
   const tPt = readTiming(id, 'PT');
   let speedNote = '';
   if (tBla && tPt && tBla.gpuMs > 0 && tPt.gpuMs > 0) {
     const ratio = tPt.gpuMs / tBla.gpuMs;
-    speedNote = `gpu PT/BLA=${ratio.toFixed(2)}x (BLA ${tBla.gpuMs}ms, PT ${tPt.gpuMs}ms)`;
+    speedNote = `gpu PT/${SKIP_ALGO}=${ratio.toFixed(2)}x (${SKIP_ALGO} ${tBla.gpuMs}ms, PT ${tPt.gpuMs}ms)`;
     const band = bandFromId(fixture);
     const bandNum = /^L(\d+)/i.test(band) ? Number(RegExp.$1) : 0;
     // Soft-s from the first iter (σ ≲ 2^-126 ≈ 1e-38) disables BLA skips — BLA≈PT expected.
@@ -153,24 +154,24 @@ function comparePair(fixture) {
   };
 }
 
-/** Capture BLA and PT into the temp dir. Goldens are left alone. */
+/** Capture skip-algo (BQA or BLA) and PT into the temp dir. Goldens are left alone. */
 function capturePairs(fixtures) {
   for (const f of fixtures) {
     if (f.expectedBlack) continue;
-    for (const mode of ['BLA', 'PT']) {
-      const file = path.join(TMP_DIR, `${f.id}-${mode}.png`);
-      console.log(`  capture ${f.id} [${mode}]`);
+    for (const algo of [SKIP_ALGO, 'PT']) {
+      const file = path.join(TMP_DIR, `${f.id}-${algo}.png`);
+      console.log(`  capture ${f.id} [${algo}]`);
       const r = spawnSync(process.execPath, [
         '--experimental-detect-module',
         path.join('test/e2e/make-screenshots.mjs'),
         `--only=${f.id}`,
-        `--modes=${mode}`,
+        `--algo=${algo}`,
         `--out=${TMP_DIR}`,
         '--skip-timings',
       ], { cwd: ROOT, stdio: 'inherit', env: process.env });
       if (r.error) throw r.error;
       if ((r.status ?? 1) !== 0 || !fs.existsSync(file)) {
-        console.error(`  capture failed for ${f.id} [${mode}]`);
+        console.error(`  capture failed for ${f.id} [${algo}]`);
         process.exit(r.status || 1);
       }
     }

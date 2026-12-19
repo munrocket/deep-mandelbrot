@@ -7,3 +7,4 @@ reference
 test/screenshots/*
 # e2e / bla recapture scratch; removed at start, finish, and Ctrl-C
 test/.tmp/
+.gpu-history*

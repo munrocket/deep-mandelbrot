@@ -15,7 +15,9 @@
  * skipInterior: 8 coarse perimeter taps fill safe interiors without PT.
  * reuseEscaped: copy exterior from prev_screen when only imax grew.
  *
- * Transition: VS forward_clip places quads. Zoom-in: prev under, new over.
+ * Transition: bottom layer is a fullscreen inverse-mapped quad with clamp-to-edge
+ * so zoom-out / pan fills exposed borders from the previous frame. Overlay
+ * layers stay forward-mapped content quads. Zoom-in: prev under, new over.
  * Zoom-out: new under, prev over (old view shrinks as inset).
  */
 import {
@@ -27,7 +29,8 @@ import {
   WORKGROUP_Y,
 } from './shaders.wgsl.js';
 import { DEFAULT_COLORING, resolveColoring } from './color.wgsl.js';
-import { bd, bdFrexp, bdDeltaDivScale } from './bd.js';
+import { skipBufferAlgo } from './perturbation.js';
+import { bd, bdFrexp, bdDeltaDivScale } from './float.js';
 
 // Rollup replaces __ENABLE_GPU_TIMESTAMPS__ with true locally, false when GPU_TIMERS=0.
 // Requesting timestamp-query changes backend scheduling, so deploys leave it off.
@@ -79,9 +82,80 @@ function useExtendedScale(scale) {
   return scale > 0 && scale < EXTENDED_SCALE_THRESHOLD;
 }
 
+/** Include DOMException.name — messages alone often omit "InvalidState" / "lost". */
+export function gpuErrorText(err) {
+  if (err == null) return '';
+  if (typeof err === 'string') return err;
+  const name = err.name ? String(err.name) : '';
+  const message = err.message ? String(err.message) : String(err);
+  return name && message.indexOf(name) < 0 ? `${name}: ${message}` : message;
+}
+
+export function isGpuLostError(err) {
+  return /is lost|DeviceLost|device lost|Unable to finish|InvalidState|OperationError/i
+    .test(gpuErrorText(err));
+}
+
+export function isGpuStorageError(err) {
+  if (err && err.name === 'GpuStorageLimitError') return true;
+  return /GpuStorageLimitError|maxStorageBufferBindingSize|GPU storage/i
+    .test(gpuErrorText(err));
+}
+
+function formatGpuBytes(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  const mib = n / (1024 * 1024);
+  return `${mib.toFixed(2)} MiB (${Math.round(n).toLocaleString('en-US')} bytes)`;
+}
+
+function gpuStorageLimitError(kind, needBytes, limitBytes, limitName, extra = '') {
+  const err = new Error(
+    `${kind} needs ${formatGpuBytes(needBytes)}, but this GPU ${limitName} is ${formatGpuBytes(limitBytes)}${extra}`,
+  );
+  err.name = 'GpuStorageLimitError';
+  return err;
+}
+
 /** Prefer f32eh only while extended and still above the deep i32-exp gate. */
 function useF32ehExp(scale, canF16) {
   return canF16 && useExtendedScale(scale) && scale > F32EI_DEPTH_THRESHOLD;
+}
+
+/**
+ * Resolve GPU float tier. `force` is `'f32'|'f32eh'|'f32ei'` from URL `fgpu=`,
+ * or null/omit for auto. f32eh without shader-f16 falls back to f32ei.
+ * @returns {{ extended: boolean, extF16: boolean }}
+ */
+function resolveGpuTier(scale, hasTinyZ, subF64, canF16, force = null) {
+  if (force === 'f32') return { extended: false, extF16: false };
+  if (force === 'f32eh') {
+    return canF16
+      ? { extended: true, extF16: true }
+      : { extended: true, extF16: false };
+  }
+  if (force === 'f32ei') return { extended: true, extF16: false };
+  const extended = subF64 || useExtendedScale(scale);
+  const extF16 = !hasTinyZ && !subF64 && useF32ehExp(scale, canF16);
+  return { extended, extF16 };
+}
+
+/**
+ * Footer suffix for the active GPU float: `''` (f32), `'h'` (f32eh), `'i'` (f32ei).
+ * Uses the same gates as compute pipeline selection.
+ */
+export function gpuFloatSuffix({
+  scale = 1,
+  subF64 = false,
+  hasTinyZ = false,
+  hasF16 = false,
+  fgpu = null,
+} = {}) {
+  const force = fgpu || null;
+  const autoExtended = subF64 || useExtendedScale(scale);
+  const tiny = force !== 'f32' && !!hasTinyZ && (force != null || autoExtended);
+  const { extended, extF16 } = resolveGpuTier(scale, tiny, subF64, hasF16, force);
+  if (!extended) return '';
+  return extF16 && hasF16 ? 'h' : 'i';
 }
 
 export async function createRenderer(canvas, opts = {}) {
@@ -107,9 +181,21 @@ export async function createRenderer(canvas, opts = {}) {
   if (wantTimestamps && adapter.features.has('timestamp-query')) {
     requiredFeatures.push('timestamp-query');
   }
-  const device = await adapter.requestDevice(
-    requiredFeatures.length ? { requiredFeatures } : undefined,
-  );
+  // Default device caps are 128 MiB storage / 256 MiB buffer. BQA tables are
+  // ~32 B × orbit length, so M ≳ 4.19e6 already exceeds 128 MiB and the
+  // compute bind fails (black/white canvas). Request the adapter maxima.
+  const requiredLimits = {};
+  const adapterLimits = adapter.limits || {};
+  if (adapterLimits.maxStorageBufferBindingSize > 0) {
+    requiredLimits.maxStorageBufferBindingSize = adapterLimits.maxStorageBufferBindingSize;
+  }
+  if (adapterLimits.maxBufferSize > 0) {
+    requiredLimits.maxBufferSize = adapterLimits.maxBufferSize;
+  }
+  const device = await adapter.requestDevice({
+    requiredFeatures,
+    requiredLimits,
+  });
   const hasF16 = device.features.has('shader-f16');
   const hasTimestamps = wantTimestamps && device.features.has('timestamp-query');
   let gpuTimestampsEnabled = false;
@@ -201,11 +287,13 @@ export async function createRenderer(canvas, opts = {}) {
 
   let coloringId = resolveColoring(opts.coloring || DEFAULT_COLORING).id;
   let presentPipeline = null;
+  let presentClampPipeline = null;
   const computePipelines = new Map();
   const computePipelinePromises = new Map();
 
-  function computePipeKey(id, extended, extF16, scout, useBla, tinyz) {
-    return `${id}|${scout ? 's' : 'p'}|${useBla ? 'b' : 't'}|${extended ? (extF16 ? 'h' : 'i') : '0'}|${extended && tinyz ? 'z' : '0'}`;
+  function computePipeKey(id, extended, extF16, scout, blaAlgo, tinyz) {
+    const m = blaAlgo === 'BQA' ? 'q' : (blaAlgo === 'BLA' ? 'b' : 't');
+    return `${id}|${scout ? 's' : 'p'}|${m}|${extended ? (extF16 ? 'h' : 'i') : '0'}|${extended && tinyz ? 'z' : '0'}`;
   }
 
   async function formatCompilationMsgs(mod) {
@@ -220,13 +308,38 @@ export async function createRenderer(canvas, opts = {}) {
     }
   }
 
+  function presentBindGroupLayout() {
+    return device.createBindGroupLayout({
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+          buffer: { type: 'uniform' },
+        },
+        {
+          binding: 1,
+          visibility: GPUShaderStage.FRAGMENT,
+          texture: { sampleType: 'unfilterable-float' },
+        },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.FRAGMENT,
+          sampler: { type: 'non-filtering' },
+        },
+      ],
+    });
+  }
+
   async function compilePresentPipeline(id) {
     const pres = buildPresentShader(id);
     device.pushErrorScope('validation');
     const mod = device.createShaderModule({ code: pres.present });
-    const pipe = await device.createRenderPipelineAsync({
-      layout: 'auto',
-      vertex: { module: mod, entryPoint: 'vs_quad' },
+    const layout = device.createPipelineLayout({
+      bindGroupLayouts: [presentBindGroupLayout()],
+    });
+    const pipeDesc = (entryPoint) => ({
+      layout,
+      vertex: { module: mod, entryPoint },
       fragment: {
         module: mod,
         entryPoint: 'fs_present',
@@ -234,6 +347,8 @@ export async function createRenderer(canvas, opts = {}) {
       },
       primitive: { topology: 'triangle-list' },
     });
+    const pipe = await device.createRenderPipelineAsync(pipeDesc('vs_quad'));
+    const clampPipe = await device.createRenderPipelineAsync(pipeDesc('vs_fullscreen'));
     const err = await device.popErrorScope();
     if (err) {
       const msgs = await formatCompilationMsgs(mod);
@@ -242,14 +357,14 @@ export async function createRenderer(canvas, opts = {}) {
         + (msgs ? `\n${msgs}` : ''),
       );
     }
-    return pipe;
+    return { pipe, clampPipe };
   }
 
-  async function ensureComputePipeline(extended, extF16, scout, useBla, tinyz = false) {
+  async function ensureComputePipeline(extended, extF16, scout, blaAlgo, tinyz = false) {
     const id = coloringId;
-    const useF16 = !!(extended && !tinyz && extF16 && hasF16);
+    const useF16 = !!(extended && extF16 && hasF16);
     const useTz = !!(extended && tinyz);
-    const key = computePipeKey(id, extended, useF16, scout, useBla, useTz);
+    const key = computePipeKey(id, extended, useF16, scout, blaAlgo, useTz);
     const existing = computePipelines.get(key);
     if (existing) return existing;
     const inflight = computePipelinePromises.get(key);
@@ -261,7 +376,7 @@ export async function createRenderer(canvas, opts = {}) {
         ext: extended,
         f16: useF16,
         scout,
-        bla: useBla,
+        algo: blaAlgo,
         tinyz: useTz,
       });
       const mod = device.createShaderModule({ code });
@@ -287,18 +402,18 @@ export async function createRenderer(canvas, opts = {}) {
     return promise;
   }
 
-  function getComputePipelineSync(extended, extF16, scout, useBla, tinyz = false) {
+  function getComputePipelineSync(extended, extF16, scout, blaAlgo, tinyz = false) {
     const id = coloringId;
-    const useF16 = !!(extended && !tinyz && extF16 && hasF16);
+    const useF16 = !!(extended && extF16 && hasF16);
     const useTz = !!(extended && tinyz);
-    const key = computePipeKey(id, extended, useF16, scout, useBla, useTz);
+    const key = computePipeKey(id, extended, useF16, scout, blaAlgo, useTz);
     let pipe = computePipelines.get(key);
     if (pipe) return pipe;
     const code = buildComputeVariant(id, {
       ext: extended,
       f16: useF16,
       scout,
-      bla: useBla,
+      algo: blaAlgo,
       tinyz: useTz,
     });
     const mod = device.createShaderModule({ code });
@@ -320,36 +435,36 @@ export async function createRenderer(canvas, opts = {}) {
       : (frame && frame.pixelScale != null
         ? frame.pixelScale
         : Math.max(Math.abs(hx), Math.abs(hy), 1e-300));
-    const extended = subF64 || useExtendedScale(scale);
-    const hasTinyZ = extended && !!(frame && frame.orbit && frame.orbit.hasTinyZ);
-    const extF16 = !hasTinyZ && !subF64 && useF32ehExp(scale, hasF16);
-    const hasBla = !!(
-      frame
-      && frame.blaBuffer instanceof Float32Array
-      && frame.blaBuffer.byteLength >= 16
-      && new Uint32Array(frame.blaBuffer.buffer, frame.blaBuffer.byteOffset, 2)[1] > 0
-    );
+    const force = frame && frame.fgpu ? frame.fgpu : null;
+    const autoExtended = subF64 || useExtendedScale(scale);
+    const orbitTiny = !!(frame && frame.orbit && frame.orbit.hasTinyZ);
+    const hasTinyZ = force !== 'f32' && orbitTiny && (force != null || autoExtended);
+    const { extended, extF16 } = resolveGpuTier(scale, hasTinyZ, subF64, hasF16, force);
+    const blaAlgo = skipBufferAlgo(frame && frame.blaBuffer);
     const scout = !!(opts && (opts.scout || opts.trackWinner));
-    return { extended, extF16, scout, hasBla, hasTinyZ };
+    return { extended, extF16, scout, blaAlgo, hasTinyZ };
   }
 
   /** Pre-compile the exact single compute pipeline needed for a pass (keeps compile out of gpuMs). */
   async function ensurePipelineForFrame(frame, opts = {}) {
     const c = classifyFramePipeline(frame, opts);
-    await ensureComputePipeline(c.extended, c.extF16, c.scout, c.hasBla, c.hasTinyZ);
+    await ensureComputePipeline(c.extended, c.extF16, c.scout, c.blaAlgo, c.hasTinyZ);
   }
 
   async function ensureTinyZ(frame) {
     await ensurePipelineForFrame(frame, { scout: true, trackWinner: true });
   }
 
-  function pipelineForPass(extended, extF16, scout, useBla, tinyz = false) {
-    return getComputePipelineSync(extended, extF16, scout, useBla, tinyz);
+  function pipelineForPass(extended, extF16, scout, blaAlgo, tinyz = false) {
+    return getComputePipelineSync(extended, extF16, scout, blaAlgo, tinyz);
   }
 
-  presentPipeline = await compilePresentPipeline(coloringId);
+  {
+    const present = await compilePresentPipeline(coloringId);
+    presentPipeline = present.pipe;
+    presentClampPipeline = present.clampPipe;
+  }
 
-  // Two compute UBO slots so batched 4+1 can share one submit with distinct uniforms.
   const computeUniformBuffers = Array.from({ length: COMPUTE_UNIFORM_SLOTS }, () =>
     device.createBuffer({
       size: COMPUTE_UNIFORM_SIZE,
@@ -494,7 +609,11 @@ export async function createRenderer(canvas, opts = {}) {
     if (next.id === coloringId) {
       return { id: coloringId, format: GBUFFER_FORMAT, changed: false };
     }
-    presentPipeline = await compilePresentPipeline(next.id);
+    {
+      const present = await compilePresentPipeline(next.id);
+      presentPipeline = present.pipe;
+      presentClampPipeline = present.clampPipe;
+    }
     coloringId = next.id;
     computePipelines.clear();
     computePipelinePromises.clear();
@@ -772,12 +891,27 @@ export async function createRenderer(canvas, opts = {}) {
     return (v + 1) >>> 0;
   }
 
-  function storageLimit() {
+  function storageLimitInfo() {
     const limits = device.limits || {};
-    const a = limits.maxStorageBufferBindingSize || 0;
-    const b = limits.maxBufferSize || 0;
-    if (a > 0 && b > 0) return Math.min(a, b);
-    return a || b || 0;
+    const storage = limits.maxStorageBufferBindingSize || 0;
+    const buffer = limits.maxBufferSize || 0;
+    if (storage > 0 && buffer > 0 && buffer < storage) {
+      return { limit: buffer, name: 'maxBufferSize' };
+    }
+    if (storage > 0) return { limit: storage, name: 'maxStorageBufferBindingSize' };
+    if (buffer > 0) return { limit: buffer, name: 'maxBufferSize' };
+    return { limit: 0, name: 'maxStorageBufferBindingSize' };
+  }
+
+  function storageLimit() {
+    return storageLimitInfo().limit;
+  }
+
+  function assertStorageFits(kind, bytes, extra = '') {
+    const { limit, name } = storageLimitInfo();
+    if (limit > 0 && bytes > limit) {
+      throw gpuStorageLimitError(kind, bytes, limit, name, extra);
+    }
   }
 
   function pow2Capacity(bytes, unit) {
@@ -791,30 +925,52 @@ export async function createRenderer(canvas, opts = {}) {
     return Math.max(need, cap);
   }
 
-  function ensureOrbitBuffer(byteLength) {
+  function ensureOrbitBuffer(byteLength, extra = '') {
     const bytes = Math.max(16, (byteLength + 15) & ~15);
     if (orbitBuffer && orbitCapacity >= bytes) return;
+    assertStorageFits('Reference orbit buffer', bytes, extra);
     const cap = pow2Capacity(bytes, 16);
     if (orbitBuffer) orbitBuffer.destroy();
     clearBindGroupCaches();
-    orbitBuffer = device.createBuffer({
-      size: cap,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
+    try {
+      orbitBuffer = device.createBuffer({
+        size: cap,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+    } catch (err) {
+      throw gpuStorageLimitError(
+        'Reference orbit buffer',
+        bytes,
+        storageLimit() || cap,
+        storageLimitInfo().name,
+        extra || ` (${gpuErrorText(err)})`,
+      );
+    }
     orbitCapacity = cap;
     uploadedOrbit = null;
   }
 
-  function ensureBlaBuffer(byteLength) {
+  function ensureBlaBuffer(byteLength, kind = 'Skip table buffer', extra = '') {
     const bytes = Math.max(16, (byteLength + 15) & ~15);
     if (blaBuffer && blaCapacity >= bytes) return;
+    assertStorageFits(kind, bytes, extra);
     const cap = pow2Capacity(bytes, 16);
     if (blaBuffer) blaBuffer.destroy();
     clearBindGroupCaches();
-    blaBuffer = device.createBuffer({
-      size: cap,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
+    try {
+      blaBuffer = device.createBuffer({
+        size: cap,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+    } catch (err) {
+      throw gpuStorageLimitError(
+        kind,
+        bytes,
+        storageLimit() || cap,
+        storageLimitInfo().name,
+        extra || ` (${gpuErrorText(err)})`,
+      );
+    }
     blaCapacity = cap;
     uploadedBla = null;
   }
@@ -826,22 +982,20 @@ export async function createRenderer(canvas, opts = {}) {
       throw new Error('frame.orbit must be Float32Array');
     }
     const orbitLen = Math.max(1, (orbit.length / 4) | 0);
+    const orbitExtra = ` for ${orbitLen.toLocaleString('en-US')} orbit steps`;
 
-    ensureOrbitBuffer(orbit.byteLength);
+    ensureOrbitBuffer(orbit.byteLength, orbitExtra);
     const wroteOrbit = uploadedOrbit !== orbit;
     if (wroteOrbit) {
       device.queue.writeBuffer(orbitBuffer, 0, orbit.buffer, orbit.byteOffset, orbit.byteLength);
       uploadedOrbit = orbit;
     }
 
-    const hasBla = !!(
-      frame.blaBuffer instanceof Float32Array
-      && frame.blaBuffer.byteLength >= 16
-      && new Uint32Array(frame.blaBuffer.buffer, frame.blaBuffer.byteOffset, 2)[1] > 0
-    );
-    if (hasBla) {
+    const blaAlgo = skipBufferAlgo(frame.blaBuffer);
+    if (blaAlgo !== 'PT') {
       const bla = frame.blaBuffer;
-      ensureBlaBuffer(bla.byteLength);
+      const tableKind = blaAlgo === 'BLA' ? 'BLA table' : 'BQA table';
+      ensureBlaBuffer(bla.byteLength, tableKind, orbitExtra);
       if (uploadedBla !== bla) {
         device.queue.writeBuffer(blaBuffer, 0, bla.buffer, bla.byteOffset, bla.byteLength);
         uploadedBla = bla;
@@ -857,17 +1011,19 @@ export async function createRenderer(canvas, opts = {}) {
         ? frame.pixelScale
         : Math.max(Math.abs(hx), Math.abs(hy), 1e-300));
     const inv = subF64 ? 1 : 1 / scale;
-    const extended = subF64 || useExtendedScale(scale);
-    const hasTinyZ = extended && !!orbit.hasTinyZ;
+    const force = frame.fgpu || null;
+    const autoExtended = subF64 || useExtendedScale(scale);
+    const hasTinyZ = force !== 'f32' && !!orbit.hasTinyZ && (force != null || autoExtended);
+    const { extended, extF16 } = resolveGpuTier(scale, hasTinyZ, subF64, hasF16, force);
     return {
       orbitLen,
       scale,
-      sigma: subF64 ? frame.sigma : null,
+      sigma: extended && subF64 ? frame.sigma : null,
       extended,
-      hasBla,
+      blaAlgo,
       hasTinyZ,
-      /** Mid-deep f16 exp; false → f32ei (no f16, σ ≤ 1e-151, or tiny-Z orbit). */
-      extF16: !hasTinyZ && !subF64 && useF32ehExp(scale, hasF16),
+      /** Mid-deep f16 exp; false → f32ei (no f16, σ ≤ 1e-151, tiny-Z, or fgpu pin). */
+      extF16,
       center: [frame.center[0] * inv, frame.center[1] * inv],
       size: [hx * inv, hy * inv],
       squareRadius: frame.squareRadius != null ? frame.squareRadius : 65536,
@@ -878,8 +1034,8 @@ export async function createRenderer(canvas, opts = {}) {
     try {
       await buffer.mapAsync(GPUMapMode.READ);
     } catch (err) {
-      const msg = String(err && err.message ? err.message : err);
-      if (/is lost|DeviceLost|device lost/i.test(msg)) {
+      const msg = gpuErrorText(err);
+      if (isGpuLostError(err)) {
         lost = true;
         lostReason = msg;
         throw new Error(msg);
@@ -910,13 +1066,15 @@ export async function createRenderer(canvas, opts = {}) {
     u32[10] = width >>> 0;
     u32[11] = height >>> 0;
     const scale = pixelScale != null ? pixelScale : 1;
-    if (sigma && sigma.m) {
-      f32[12] = sigma.m;
-      f32[13] = sigma.e;
-    } else if (extended) {
-      const { m, e } = frexp64(scale);
-      f32[12] = m;
-      f32[13] = e;
+    if (extended) {
+      if (sigma && sigma.m) {
+        f32[12] = sigma.m;
+        f32[13] = sigma.e;
+      } else {
+        const { m, e } = frexp64(scale);
+        f32[12] = m;
+        f32[13] = e;
+      }
     } else {
       f32[12] = scale;
       f32[13] = 0;
@@ -1158,10 +1316,10 @@ export async function createRenderer(canvas, opts = {}) {
     pendingScreenClear = false;
   }
 
-  function getComputeBindGroups(extended, extF16, storeView, prevView, lastFrameView, uboSlot, scout = false, useBla = true, tinyz = false) {
+  function getComputeBindGroups(extended, extF16, storeView, prevView, lastFrameView, uboSlot, scout = false, blaAlgo = 'BQA', tinyz = false) {
     const slot = uboSlot % COMPUTE_UNIFORM_SLOTS;
-    const pipeKey = computePipeKey(coloringId, extended, extF16, scout, useBla, tinyz);
-    const pipeline = getComputePipelineSync(extended, extF16, scout, useBla, tinyz);
+    const pipeKey = computePipeKey(coloringId, extended, extF16, scout, blaAlgo, tinyz);
+    const pipeline = getComputePipelineSync(extended, extF16, scout, blaAlgo, tinyz);
 
     const key0 = `${pipeKey}|${viewCacheId(storeView)}|${slot}`;
     let bg0 = computeBgCache0.get(key0);
@@ -1194,13 +1352,14 @@ export async function createRenderer(canvas, opts = {}) {
       computeBgCache1.set(key1, bg1);
     }
 
-    // Orbit/BLA buffer objects are stable until ensure* realloc; one entry per pipe.
+    // Orbit + skip-table buffer objects are stable until ensure* realloc; one entry per pipe.
+    // PT omits @group(2) @binding(1) completely; BLA and BQA bind blaBuffer (24B / 32B AoS).
     let bg2 = computeBgCache2.get(pipeKey);
     if (!bg2) {
       const entries2 = [
         { binding: 0, resource: { buffer: orbitBuffer } },
       ];
-      if (useBla) {
+      if (blaAlgo !== 'PT') {
         entries2.push({ binding: 1, resource: { buffer: blaBuffer } });
       }
       bg2 = device.createBindGroup({
@@ -1325,8 +1484,8 @@ export async function createRenderer(canvas, opts = {}) {
 
     const prep = uploadFrame(frame);
     const imax = trackWinner
-      ? Math.max(1, Math.min(SCOUT_IMAX_CAP, frame.imax | 0))
-      : Math.max(1, frame.imax | 0);
+      ? Math.max(1, Math.min(SCOUT_IMAX_CAP, Math.floor(frame.imax) || 0))
+      : Math.max(1, Math.floor(frame.imax) || 0);
 
     if (doClearWinner) clearWinnerBuffer();
 
@@ -1358,7 +1517,7 @@ export async function createRenderer(canvas, opts = {}) {
 
     const useScoutPipe = trackWinner; // winner atomics live only in scout WGSL
     const [bg0, bg1, bg2] = getComputeBindGroups(
-      prep.extended, prep.extF16, storeView, prevView, lastFrameView, slot, useScoutPipe, prep.hasBla, prep.hasTinyZ,
+      prep.extended, prep.extF16, storeView, prevView, lastFrameView, slot, useScoutPipe, prep.blaAlgo, prep.hasTinyZ,
     );
 
     let passDesc;
@@ -1382,7 +1541,7 @@ export async function createRenderer(canvas, opts = {}) {
     const pass = passDesc
       ? encoder.beginComputePass(passDesc)
       : encoder.beginComputePass();
-    pass.setPipeline(pipelineForPass(prep.extended, prep.extF16, useScoutPipe, prep.hasBla, prep.hasTinyZ));
+    pass.setPipeline(pipelineForPass(prep.extended, prep.extF16, useScoutPipe, prep.blaAlgo, prep.hasTinyZ));
     pass.setBindGroup(0, bg0);
     pass.setBindGroup(1, bg1);
     pass.setBindGroup(2, bg2);
@@ -1434,15 +1593,15 @@ export async function createRenderer(canvas, opts = {}) {
   /**
    * Initial strip height sized by pixel×iter work so GPUs stay saturated.
    * Mobile stays conservative so Metal/Android watchdogs fence frequently;
-   * desktop uses larger tiles and scales up when BLA skips most iterations.
+   * desktop uses larger tiles scaled by shader skip throughput (PT: 1, BLA: 16, BQA: 64).
    */
-  function tileRowsForPass(width, height, imax, stride, hasBla = false) {
+  function tileRowsForPass(width, height, imax, stride, blaAlgo = 'PT') {
     const w = Math.max(1, width);
     const h = Math.max(1, height);
     const pixels = w * h;
     // Small passes (scout / stride 16) fit in one CB.
     if (pixels <= 96 * 96) return h;
-    const iter = Math.max(1, imax | 0);
+    const iter = Math.max(1, Math.floor(imax) || 0);
     const mobile = isCoarsePointer();
     let rows;
     if (mobile) {
@@ -1455,11 +1614,11 @@ export async function createRenderer(canvas, opts = {}) {
     } else {
       // Desktop: keep small passes (e.g. 160x120 or coarse) in 1-2 submits so
       // GPU shader cores reach full occupancy instead of stalling on 8-row strips.
-      // BLA skips ~95%+ of iterations, so allow larger tiles before splitting.
-      const blaFactor = hasBla ? 16 : 1;
+      // BQA skips ~99%+ of iterations; linear BLA skips ~90%+; PT steps every iter.
+      const skipFactor = blaAlgo === 'BQA' ? 64 : (blaAlgo === 'BLA' ? 16 : 1);
       const totalWork = pixels * iter;
-      if (pixels <= 65536 && totalWork <= 1.6e10 * blaFactor) return h;
-      const targetWork = (stride >= 4 ? 6e9 : 3e9) * blaFactor;
+      if (pixels <= 65536 && totalWork <= 1.6e10 * skipFactor) return h;
+      const targetWork = (stride >= 4 ? 6e9 : 3e9) * skipFactor;
       rows = Math.floor(targetWork / Math.max(1, w * iter));
       // Guarantee >= ~128 workgroups (8192 px) per tile where height allows.
       const minRowsForOcc = Math.ceil(8192 / w);
@@ -1474,7 +1633,7 @@ export async function createRenderer(canvas, opts = {}) {
   function tileColsForPass(width, tileH, imax) {
     const mobile = isCoarsePointer();
     if (!mobile) return width;
-    const work = Math.max(1, width) * Math.max(1, tileH) * Math.max(1, imax | 0);
+    const work = Math.max(1, width) * Math.max(1, tileH) * Math.max(1, Math.floor(imax) || 0);
     // Rough budget: split X when a strip is still a huge iter×pixel product.
     if (work > 8e7 && width > WORKGROUP_X * 4) {
       const cols = Math.max(WORKGROUP_X * 4, Math.ceil(width / 4));
@@ -1496,8 +1655,8 @@ export async function createRenderer(canvas, opts = {}) {
     try {
       device.queue.submit([encoder.finish()]);
     } catch (err) {
-      const msg = String(err && err.message ? err.message : err);
-      if (/is lost|DeviceLost|device lost|Unable to finish|InvalidState/i.test(msg)) {
+      const msg = gpuErrorText(err);
+      if (isGpuLostError(err)) {
         lost = true;
         lostReason = msg;
         throw new Error(lostReason || 'GPU device lost');
@@ -1555,15 +1714,11 @@ export async function createRenderer(canvas, opts = {}) {
     const geo = resolvePassGeometry(frame, opts);
     const { width, height, scout, outStride } = geo;
     const imax = geo.trackWinner
-      ? Math.max(1, Math.min(SCOUT_IMAX_CAP, frame.imax | 0))
-      : Math.max(1, frame.imax | 0);
+      ? Math.max(1, Math.min(SCOUT_IMAX_CAP, Math.floor(frame.imax) || 0))
+      : Math.max(1, Math.floor(frame.imax) || 0);
     const strideHint = scout ? 16 : (opts.stride | 0 || 1);
-    const hasBla = !!(
-      frame.blaBuffer instanceof Float32Array
-      && frame.blaBuffer.byteLength >= 16
-      && new Uint32Array(frame.blaBuffer.buffer, frame.blaBuffer.byteOffset, 2)[1] > 0
-    );
-    let tileH = tileRowsForPass(width, height, imax, strideHint, hasBla);
+    const blaAlgo = skipBufferAlgo(frame.blaBuffer);
+    let tileH = tileRowsForPass(width, height, imax, strideHint, blaAlgo);
     let tileW = tileColsForPass(width, tileH, imax);
     const mobile = isCoarsePointer();
     // Soft CB budget. Exceed → shrink; under 40% → grow multiplicatively.
@@ -1678,8 +1833,8 @@ export async function createRenderer(canvas, opts = {}) {
     try {
       device.queue.submit(commandBuffers);
     } catch (err) {
-      const msg = String(err && err.message ? err.message : err);
-      if (/is lost|DeviceLost|device lost|Unable to finish|InvalidState/i.test(msg)) {
+      const msg = gpuErrorText(err);
+      if (isGpuLostError(err)) {
         lost = true;
         lostReason = msg;
         throw new Error(lostReason || 'GPU device lost');
@@ -1796,6 +1951,7 @@ export async function createRenderer(canvas, opts = {}) {
     discardEmpty,
     contentScale,
     fm,
+    clampUnderlay = false,
   }) {
     writePresentUniforms(slot, {
       time,
@@ -1804,9 +1960,9 @@ export async function createRenderer(canvas, opts = {}) {
       fm,
     });
     const bindGroup = getPresentBindGroup(slot, texView, sampler);
-    pass.setPipeline(presentPipeline);
+    pass.setPipeline(clampUnderlay ? presentClampPipeline : presentPipeline);
     pass.setBindGroup(0, bindGroup);
-    pass.draw(6); // two-triangle content quad
+    pass.draw(6); // two-triangle content quad, or fullscreen clamp underlay
   }
 
   /**
@@ -1883,7 +2039,9 @@ export async function createRenderer(canvas, opts = {}) {
       for (let i = 0; i < candidates.length; i++) {
         const c = candidates[i];
         const fm = resolveForwardMap(i, c.bakedAim, displayAim, aspect);
-        if (isQuadVisible(fm)) {
+        // Underlay always draws: fullscreen clamp fills zoom-out / pan borders
+        // even when the mapped inset is tiny or offscreen.
+        if (i === 0 || isQuadVisible(fm)) {
           drawList.push({ texView: c.texView, fm });
         }
       }
@@ -1898,19 +2056,19 @@ export async function createRenderer(canvas, opts = {}) {
       if (startIdx > 0) drawList.splice(0, startIdx);
     } else if (canShowScreen && screenSampleView) {
       const fm = resolveForwardMap(0, screenAim, displayAim, aspect);
-      if (isQuadVisible(fm)) drawList.push({ texView: screenSampleView, fm });
+      drawList.push({ texView: screenSampleView, fm });
     } else if (canShowCoarse) {
       const cIdx = coarseIndexForStride(bestPassStride);
       if (cIdx >= 0 && coarseSampleViews[cIdx]) {
         const fm = resolveForwardMap(0, coarseAim, displayAim, aspect);
-        if (isQuadVisible(fm)) drawList.push({ texView: coarseSampleViews[cIdx], fm });
+        drawList.push({ texView: coarseSampleViews[cIdx], fm });
       }
     } else if (canShowPrevCoarse) {
       const fm = resolveForwardMap(0, prevCoarseAim, displayAim, aspect);
-      if (isQuadVisible(fm)) drawList.push({ texView: prevCoarseSampleViews[prevCoarseIdx], fm });
+      drawList.push({ texView: prevCoarseSampleViews[prevCoarseIdx], fm });
     } else if (hasPrevScreen && prevScreenView) {
       const fm = resolveForwardMap(0, prevAim, displayAim, aspect);
-      if (isQuadVisible(fm)) drawList.push({ texView: prevScreenView, fm });
+      drawList.push({ texView: prevScreenView, fm });
     }
 
     let encoder;
@@ -1926,8 +2084,8 @@ export async function createRenderer(canvas, opts = {}) {
         }],
       });
     } catch (err) {
-      const msg = String(err && err.message ? err.message : err);
-      if (/is lost|DeviceLost|device lost|InvalidState/i.test(msg)) {
+      const msg = gpuErrorText(err);
+      if (isGpuLostError(err)) {
         lost = true;
         lostReason = msg;
         return { width, height };
@@ -1943,6 +2101,7 @@ export async function createRenderer(canvas, opts = {}) {
         discardEmpty: false,
         contentScale,
         fm: drawList[i].fm,
+        clampUnderlay: i === 0,
       });
     }
 

@@ -130,7 +130,7 @@ function cleanup(root, worktree, parent) {
 	}
 }
 
-function main() {
+async function main() {
 	const args = parseArgs(process.argv.slice(2));
 	if (args.help) {
 		usage();
@@ -168,6 +168,9 @@ function main() {
 			throw new Error(`Commit ${short} has no npm build script`);
 		}
 
+		const { ensureScreenshotsIfNeeded } = require('./predeploy-screenshots');
+		await ensureScreenshotsIfNeeded({ cwd: worktree, commit: sha });
+
 		console.log('Building…');
 		run('npm', ['run', 'build'], {
 			cwd: worktree,
@@ -194,9 +197,7 @@ function main() {
 	}
 }
 
-try {
-	main();
-} catch (err) {
+main().catch((err) => {
 	console.error(err.message || err);
 	process.exit(1);
-}
+});

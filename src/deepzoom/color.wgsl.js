@@ -141,9 +141,21 @@ export const COLORING = {
     stateInit: /* wgsl */ `
   var dz_dc = vec2f(1.0, 0.0);
 `,
+    // Linear BLA derivative update (no Q fields in BlaHit).
     onBla: /* wgsl */ `
           {
-            let Ad = vec2f(b.ax, b.ay);
+            dz_dc = cmul(vec2f(b.ax, b.ay), dz_dc);
+            let d2 = dot(dz_dc, dz_dc);
+            dz_dc = select(dz_dc, dz_dc * inverseSqrt(max(d2, 1e-30)) * 1e6, d2 > 1e20);
+          }
+`,
+    // Quadratic BQA derivative update: d/dδ (A·δ + Q·δ²) = A + 2·Q·δ.
+    onBqa: /* wgsl */ `
+          {
+            var Ad = vec2f(b.ax, b.ay);
+            if (!st.underflow) {
+              Ad += 2.0 * cmul(vec2f(b.qx, b.qy), w) * st.f32_val;
+            }
             dz_dc = cmul(Ad, dz_dc);
             let d2 = dot(dz_dc, dz_dc);
             dz_dc = select(dz_dc, dz_dc * inverseSqrt(max(d2, 1e-30)) * 1e6, d2 > 1e20);
@@ -308,9 +320,21 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
     stateInit: /* wgsl */ `
   var dz_dc = vec2f(0.0, 0.0);
 `,
+    // Linear BLA derivative update: dz_{n+l}/dc ≈ A·dz_n/dc + B.
     onBla: /* wgsl */ `
           {
             let Ad = vec2f(b.ax, b.ay);
+            let Bd = vec2f(b.bx, b.by);
+            dz_dc = cmul(Ad, dz_dc) + Bd;
+          }
+`,
+    // Quadratic BQA derivative update: dz_{n+l}/dc ≈ (A + 2·Q·δ)·dz_n/dc + B.
+    onBqa: /* wgsl */ `
+          {
+            var Ad = vec2f(b.ax, b.ay);
+            if (!st.underflow) {
+              Ad += 2.0 * cmul(vec2f(b.qx, b.qy), w) * st.f32_val;
+            }
             let Bd = vec2f(b.bx, b.by);
             dz_dc = cmul(Ad, dz_dc) + Bd;
           }

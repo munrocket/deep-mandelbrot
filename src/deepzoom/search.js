@@ -7,8 +7,8 @@
  *   Scale-only formulas cannot pick an ideal maxiter.
  */
 import {
-  BD0, add, sub, mul, div, bd, rounding, digitsForScale, cmp, toNumber,
-} from './bd.js';
+  ZERO, add, sub, mul, div, bd, createFloat, rounding, digitsForScale, cmp, toNumber,
+} from './float.js';
 import { itersForScale } from './reference.js';
 
 /** Neighbors (4-connected) for local DE filament checks. */
@@ -103,11 +103,11 @@ function filamentCandidates(grid, distThresh) {
  * }} [opts]
  */
 export function autoIterations(aim, _prevIters = 2048, opts = {}) {
-  const cap = opts.maxIters != null ? opts.maxIters : 10000000;
+  const cap = opts.maxIters != null ? opts.maxIters : Infinity;
   const minIters = opts.minIters != null ? opts.minIters : 2048;
   const pixels = opts.pixels != null ? opts.pixels : undefined;
   const scaleFloor = itersForScale(aim.hx, { minIters, maxIters: cap, pixels });
-  const seed = opts.seedIters != null ? (opts.seedIters | 0) : 0;
+  const seed = opts.seedIters != null ? Math.floor(opts.seedIters) : 0;
   let n = Math.max(minIters, scaleFloor, seed);
   const hxN = Math.abs(toNumber(bd(aim.hx)));
   // Deep zoom: skip float Mandelbrot probes (would force BigDecimal DE).
@@ -115,16 +115,16 @@ export function autoIterations(aim, _prevIters = 2048, opts = {}) {
   if (!(hxN > 1e-12)) {
     const peak = opts.peakHint != null ? Number(opts.peakHint) : 0;
     if (peak > 0 && Number.isFinite(peak)) {
-      n = Math.max(n, (peak * 1.25) | 0);
+      n = Math.max(n, Math.floor(peak * 1.25));
     }
-    return Math.max(minIters, Math.min(cap, n | 0));
+    return Math.max(minIters, Math.min(cap, Math.floor(n)));
   }
 
   const maxDoubles = opts.maxDoubles != null ? opts.maxDoubles : 8;
   // DE below this fraction of probe spacing ⇒ filament through the tile.
   const deFrac = opts.deFrac != null ? opts.deFrac : 0.5;
 
-  let budget = Math.min(cap, n | 0);
+  let budget = Math.min(cap, Math.floor(n));
   const divisions = opts.grid ?? 8;
   if (!Number.isFinite(hxN) || !Number.isInteger(divisions) || divisions <= 0) {
     return Math.max(minIters, Math.min(cap, budget));
@@ -149,7 +149,7 @@ export function autoIterations(aim, _prevIters = 2048, opts = {}) {
   }
 
   // Honor escaped-probe peak (with light headroom).
-  const withHeadroom = Math.min(cap, (grid.peak * 1.25) | 0);
+  const withHeadroom = Math.min(cap, Math.floor(grid.peak * 1.25));
   if (withHeadroom > budget) {
     budget = withHeadroom;
     advanceDEGrid(grid, budget);
@@ -335,21 +335,20 @@ function newtonNucleusF(cx, cy, period, maxSteps, stepTol) {
 }
 
 function estimatePeriodBD(Cx, Cy, maxIters, r) {
-  let zx = BD0;
-  let zy = BD0;
-  const two = bd(2);
+  const F = createFloat('auto', r.digits);
+  const cx = F.scalar(Cx);
+  const cy = F.scalar(Cy);
+  const zx = F.zero();
+  const zy = F.zero();
+  const step = F.csqrAdd;
   const r2s = new Float64Array(maxIters + 1);
   let best = Infinity;
   let bestN = 1;
   let nDone = 0;
   for (let n = 1; n <= maxIters; n++) {
-    const xx = mul(zx, zx, r);
-    const yy = mul(zy, zy, r);
-    const xy2 = mul(mul(zx, zy, r), two, r);
-    zx = add(sub(xx, yy, r), Cx, r);
-    zy = add(xy2, Cy, r);
-    const fx = toNumber(zx);
-    const fy = toNumber(zy);
+    step(zx, zy, cx, cy);
+    const fx = zx.toNumber();
+    const fy = zy.toNumber();
     const r2 = fx * fx + fy * fy;
     r2s[n] = r2;
     nDone = n;
@@ -367,17 +366,16 @@ function estimatePeriodBD(Cx, Cy, maxIters, r) {
 }
 
 function dwellBD(Cx, Cy, maxIters, r) {
-  let zx = BD0;
-  let zy = BD0;
-  const two = bd(2);
+  const F = createFloat('auto', r.digits);
+  const cx = F.scalar(Cx);
+  const cy = F.scalar(Cy);
+  const zx = F.zero();
+  const zy = F.zero();
+  const step = F.csqrAdd;
   for (let n = 1; n <= maxIters; n++) {
-    const xx = mul(zx, zx, r);
-    const yy = mul(zy, zy, r);
-    const xy2 = mul(mul(zx, zy, r), two, r);
-    zx = add(sub(xx, yy, r), Cx, r);
-    zy = add(xy2, Cy, r);
-    const fx = toNumber(zx);
-    const fy = toNumber(zy);
+    step(zx, zy, cx, cy);
+    const fx = zx.toNumber();
+    const fy = zy.toNumber();
     const r2 = fx * fx + fy * fy;
     if (!(r2 <= 256) || !Number.isFinite(r2)) return n;
   }
@@ -385,17 +383,16 @@ function dwellBD(Cx, Cy, maxIters, r) {
 }
 
 function orbitResidualBD(x, y, period, r) {
-  let zx = BD0;
-  let zy = BD0;
-  const two = bd(2);
+  const F = createFloat('auto', r.digits);
+  const cx = F.scalar(x);
+  const cy = F.scalar(y);
+  const zx = F.zero();
+  const zy = F.zero();
+  const step = F.csqrAdd;
   for (let i = 0; i < period; i++) {
-    const xx = mul(zx, zx, r);
-    const yy = mul(zy, zy, r);
-    const xy2 = mul(mul(zx, zy, r), two, r);
-    zx = add(sub(xx, yy, r), x, r);
-    zy = add(xy2, y, r);
+    step(zx, zy, cx, cy);
   }
-  return Math.hypot(toNumber(zx), toNumber(zy));
+  return Math.hypot(zx.toNumber(), zy.toNumber());
 }
 
 function newtonNucleusBD(Cx, Cy, period, r, maxSteps, stepTol) {
@@ -404,10 +401,10 @@ function newtonNucleusBD(Cx, Cy, period, r, maxSteps, stepTol) {
   const two = bd(2);
   const one = bd(1);
   for (let s = 0; s < maxSteps; s++) {
-    let zx = BD0;
-    let zy = BD0;
-    let dx = BD0;
-    let dy = BD0;
+    let zx = ZERO;
+    let zy = ZERO;
+    let dx = ZERO;
+    let dy = ZERO;
     let diverged = false;
     for (let i = 0; i < period; i++) {
       const ndx = add(mul(two, sub(mul(zx, dx, r), mul(zy, dy, r), r), r), one, r);
@@ -427,7 +424,7 @@ function newtonNucleusBD(Cx, Cy, period, r, maxSteps, stepTol) {
     }
     if (diverged) return null;
     const denom = add(mul(dx, dx, r), mul(dy, dy, r), r);
-    if (cmp(denom, BD0) === 0) return null;
+    if (cmp(denom, ZERO) === 0) return null;
     const sx = div(add(mul(zx, dx, r), mul(zy, dy, r), r), denom, r);
     const sy = div(sub(mul(zy, dx, r), mul(zx, dy, r), r), denom, r);
     const step = Math.hypot(toNumber(sx), toNumber(sy));

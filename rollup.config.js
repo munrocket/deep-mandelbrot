@@ -24,18 +24,6 @@ function livereloadOptions() {
 	};
 }
 
-/** Resolve @naviary/bigdecimal before the svelte plugin, which probes package.json. */
-function resolveNaviaryBigdecimal() {
-	const entry = path.resolve(__dirname, 'node_modules/@naviary/bigdecimal/dist/index.js');
-	return {
-		name: 'resolve-naviary-bigdecimal',
-		resolveId(id) {
-			if (id === '@naviary/bigdecimal') return entry;
-			return null;
-		}
-	};
-}
-
 /** `__ENABLE_GPU_TIMESTAMPS__` → false when GPU_TIMERS=0 (npm run deploy). */
 function defineGpuTimestamps() {
 	const enabled = process.env.GPU_TIMERS !== '0';
@@ -128,7 +116,6 @@ export default {
 	plugins: [
 		production && cleanBuildDir(),
 		defineGpuTimestamps(),
-		resolveNaviaryBigdecimal(),
 		production && minifyWgsl(),
 
 		// Allow `import data from './file.json'`.

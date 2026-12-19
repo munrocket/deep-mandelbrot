@@ -8,7 +8,8 @@
 	let showLoc = 'center (-0.75, 0) scale 2';
 	let onReset = () => {};
 	let showIters = 2048;
-	let showMode = 'PT';
+	let showAlgo = 'PT';
+	let showFloat = '';
 	let showTiming = '…';
 	let coloring = 'smooth';
 	let onBumpIters = (_dir) => {};
@@ -62,7 +63,8 @@
 		bind:showLoc
 		bind:onReset
 		bind:showIters
-		bind:showMode
+		bind:showAlgo
+		bind:showFloat
 		bind:showTiming
 		bind:coloring
 		bind:onBumpIters
@@ -72,7 +74,8 @@
 	/>
 	<Footer
 		{showIters}
-		{showMode}
+		{showAlgo}
+		{showFloat}
 		{showTiming}
 		bind:coloring
 		{onBumpIters}

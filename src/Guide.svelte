@@ -1,7 +1,7 @@
 <script>
   import { onMount, onDestroy } from 'svelte';
   import landmarks from './landmarks.json';
-  import { bd } from './deepzoom/bd.js';
+  import { bd } from './deepzoom/float.js';
   import { serializeAim } from './deepzoom/urlAim.js';
 
   export let open = false;

@@ -10,7 +10,7 @@
  *   --out=test/screenshots
  *   --only=l1-spine,l4-spine-interior   (exact ids)
  *   --only=l1                  (band shorthand → all L1 fixtures)
- *   --modes=BLA,PT          (default: one capture, mode chosen by the app)
+ *   --algo=BLA,PT          (default: render the raw fixture URL; fills JSON "algo"; leaves url unchanged)
  *   --timings               compare cpu/gpu averages to timings.json; do not write PNGs
  *   --skip-timings          write PNGs but leave timings.json unchanged
  *   --browser=chrome|safari (default: chrome; safari uses system Safari + safaridriver)
@@ -54,12 +54,10 @@ function formatScale(v) {
   return String(+n.toFixed(3));
 }
 
-/** `?export=lognu#x=&y=&scale=&phi=&iters=&mode=` — no in-app fixture table. */
-function captureUrl(base, f, mode) {
-  const root = String(base || '').replace(/\/$/, '');
-  const q = new URLSearchParams();
-  q.set('export', 'lognu');
-  q.set('_', String(Date.now()));
+function hashFromFixture(f) {
+  const raw = String(f?.url || '');
+  const hashAt = raw.indexOf('#');
+  if (hashAt >= 0 && raw.slice(hashAt + 1)) return raw.slice(hashAt + 1);
   const hash = new URLSearchParams();
   hash.set('x', String(f.x));
   hash.set('y', String(f.y));
@@ -67,19 +65,34 @@ function captureUrl(base, f, mode) {
   const phi = Number(f.phi);
   if (Number.isFinite(phi) && phi !== 0) hash.set('phi', formatScale(phi));
   if (f.iters != null) hash.set('iters', String(f.iters | 0));
-  // Omit mode so the app renders the same auto choice as an interactive view.
-  // --modes=BLA or --modes=PT pins the hash for the BLA↔PT check.
-  if (mode) hash.set('mode', String(mode).toUpperCase() === 'PT' ? 'pt' : 'bla');
-  return `${root}/?${q.toString()}#${hash.toString()}`;
+  return hash.toString();
+}
+
+/** `?export=lognu` plus the raw fixture URL hash. `--algo` is the only capture-time pin. */
+function captureUrl(base, f, algo) {
+  const root = String(base || '').replace(/\/$/, '');
+  const q = new URLSearchParams();
+  q.set('export', 'lognu');
+  q.set('_', String(Date.now()));
+  let hash = hashFromFixture(f);
+  if (algo) {
+    const p = new URLSearchParams(hash);
+    const up = String(algo).toUpperCase();
+    p.set('algo', up === 'PT' ? 'pt' : (up === 'BLA' ? 'bla' : 'bqa'));
+    hash = p.toString();
+  }
+  return `${root}/?${q.toString()}#${hash}`;
 }
 
 const BASE = arg('base', process.env.FIXTURE_BASE || 'https://localhost:8443');
 const OUT_DIR = path.resolve(ROOT, arg('out', 'test/screenshots'));
 const TIMINGS_PATH = path.join(ROOT, 'test/timings.json');
+const FIXTURES_PATH = path.join(ROOT, 'test/fixtures.json');
+const DEFAULT_OUT_DIR = path.resolve(ROOT, 'test/screenshots');
 const ONLY = onlyIds(arg('only', '') || '');
 const TIMINGS = !!arg('timings', false);
 const SKIP_TIMINGS = !!arg('skip-timings', false);
-const MODES_ARG = arg('modes', null);
+const ALGOS_ARG = arg('algo', null);
 const HEADED = Boolean(arg('headed', false));
 const BROWSER_RAW = String(arg('browser', process.env.FIXTURE_BROWSER || 'chrome')).toLowerCase();
 const BROWSER = BROWSER_RAW === 'safari' || BROWSER_RAW === 'webkit' ? 'safari' : 'chrome';
@@ -87,7 +100,7 @@ if (BROWSER_RAW !== 'chrome' && BROWSER !== 'safari') {
   console.error(`Invalid --browser=${BROWSER_RAW} (use chrome or safari)`);
   process.exit(1);
 }
-/** Safety caps — ready signal is footer `.hud` showing `PT: 12ms cpu + 34ms gpu` (or `20.2s`). */
+/** Safety caps — ready signal is footer `.hud` showing `PT: 12ms cpu + 34ms gpu` or `PT.h: …` (or `20.2s`). */
 const TIMEOUT_OVERRIDE_MS = arg('timeout-ms', null);
 const TIMEOUT_DEFAULT_MS = 180_000; // L1–L3
 const TIMEOUT_DEEP_MS = 900_000;    // L4+ soft / high-iter (retries + Metal TDR recovery)
@@ -121,18 +134,18 @@ const byId = new Map(allFixtures.map((f) => [f.id, f]));
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
-function parseModes(raw) {
+function parseAlgos(raw) {
   return String(raw || '')
     .split(',')
     .map((s) => s.trim().toUpperCase())
-    .filter((m) => m === 'BLA' || m === 'PT');
+    .filter((m) => m === 'BQA' || m === 'BLA' || m === 'PT');
 }
 
-function modesForFixture(f) {
-  if (MODES_ARG) {
-    const ms = parseModes(MODES_ARG);
+function algosForFixture(f) {
+  if (ALGOS_ARG) {
+    const ms = parseAlgos(ALGOS_ARG);
     if (!ms.length) {
-      console.error(`Invalid --modes=${MODES_ARG} (use BLA,PT)`);
+      console.error(`Invalid --algo=${ALGOS_ARG} (use BQA,BLA,PT)`);
       process.exit(1);
     }
     return ms;
@@ -206,8 +219,8 @@ function chromeSession(page, state = {}) {
         }
         const hudEl = document.querySelector('footer.statusbar .hud');
         const hud = hudEl ? hudEl.textContent.trim() : '';
-        // Desktop HUD is `BLA: 12ms cpu + 34ms gpu` (space after colon from formatTiming).
-        const hudReady = /^(?:BLA|PT):\s*\d+(?:\.\d+)?(?:ms|s)(?:\s+scout\s*\+\s*\d+(?:\.\d+)?(?:ms|s))?\s+cpu\s*\+\s*\d+(?:\.\d+)?(?:ms|s)\s+gpu$/.test(hud);
+        // Desktop HUD is `BQA: 12ms cpu + 34ms gpu`, or with float suffix `PT.h:` / `BLA.i:`.
+        const hudReady = /^(?:BQA|BLA|PT)(?:\.[hi])?:\s*\d+(?:\.\d+)?(?:ms|s)(?:\s+scout\s*\+\s*\d+(?:\.\d+)?(?:ms|s))?\s+cpu\s*\+\s*\d+(?:\.\d+)?(?:ms|s)\s+gpu$/.test(hud);
         const cap = window.__gbufferCapture;
         return {
           lost: false,
@@ -243,7 +256,7 @@ function chromeSession(page, state = {}) {
           width: c.width,
           height: c.height,
           maxIters: c.maxIters,
-          mode: c.mode,
+          algo: c.algo,
           cpuMs: c.cpuMs,
           gpuMs: c.gpuMs,
           gpuTimerMs: c.gpuTimer,
@@ -286,7 +299,7 @@ function sleep(ms) {
 }
 
 /** One live line while the footer is still working. Ready/fail lines stay. */
-async function waitWithProgress(session, id, mode, timeoutMs) {
+async function waitWithProgress(session, id, algo, timeoutMs) {
   const t0 = Date.now();
   let lastAt = 0;
   let lastHud = null;
@@ -313,7 +326,7 @@ async function waitWithProgress(session, id, mode, timeoutMs) {
     if (hudChanged || (now - lastAt >= gap && elapsed >= gap)) {
       lastAt = now;
       lastHud = hud;
-      const line = `  ${id} [${mode}]  ${fmtDur(elapsed)}  ${hud}`;
+      const line = `  ${id} [${algo}]  ${fmtDur(elapsed)}  ${hud}`;
       if (process.stdout.isTTY) live(line);
       else console.log(line);
     }
@@ -323,26 +336,26 @@ async function waitWithProgress(session, id, mode, timeoutMs) {
   throw new Error(`waitForCapture: Timeout ${timeoutMs}ms exceeded.`);
 }
 
-async function captureOne(session, fixture, mode) {
+async function captureOne(session, fixture, algo) {
   const id = fixture.id;
-  const url = captureUrl(BASE, fixture, mode);
-  console.log(`\n→ ${id}${mode ? ` [${mode}]` : ''}`);
+  const url = captureUrl(BASE, fixture, algo);
+  console.log(`\n→ ${id}${algo ? ` [${algo}]` : ''}`);
 
   const t0 = Date.now();
   const timeoutMs = timeoutForFixture(fixture);
   await session.goto(url);
-  await waitWithProgress(session, id, mode, timeoutMs);
+  await waitWithProgress(session, id, algo, timeoutMs);
   const raw = await session.readCapture();
 
   const rgba = new Float32Array(raw.rgba);
   const { gray, lognuMin, lognuMax, exterior } = gbufferLognuToGray8(rgba, raw.width, raw.height);
   const stats = grayStats(gray);
-  const detected = String(raw.mode || mode || '').toUpperCase();
-  if (detected !== 'BLA' && detected !== 'PT') {
-    throw new Error(`capture mode not detected (got ${raw.mode || mode || 'empty'})`);
+  const detected = String(raw.algo || algo || '').toUpperCase();
+  if (detected !== 'BQA' && detected !== 'BLA' && detected !== 'PT') {
+    throw new Error(`capture algo not detected (got ${raw.algo || algo || 'empty'})`);
   }
-  const modeTag = detected;
-  const filename = `${id}-${modeTag}.png`;
+  const algoTag = detected;
+  const filename = `${id}-${algoTag}.png`;
   const outPath = path.join(OUT_DIR, filename);
 
   const expectedBlack = Boolean(byId.get(id)?.expectedBlack);
@@ -382,7 +395,7 @@ async function captureOne(session, fixture, mode) {
       width: raw.width,
       height: raw.height,
       maxIters: raw.maxIters,
-      mode: modeTag,
+      algo: algoTag,
       lognuMin,
       lognuMax,
       lognuSpan,
@@ -410,7 +423,7 @@ async function captureOne(session, fixture, mode) {
       width: raw.width,
       height: raw.height,
       maxIters: raw.maxIters,
-      mode: modeTag,
+      algo: algoTag,
       lognuMin,
       lognuMax,
       lognuSpan,
@@ -450,7 +463,7 @@ async function captureOne(session, fixture, mode) {
     width: raw.width,
     height: raw.height,
     maxIters: raw.maxIters,
-    mode: modeTag,
+    algo: algoTag,
     lognuMin,
     lognuMax,
     lognuSpan,
@@ -552,7 +565,7 @@ function printIncrease(label, pairs) {
 
 /**
  * Compare this capture to timings.json. Paired samples only.
- * Increases are the mean of per-screenshot deltas across every mode.
+ * Increases are the mean of per-screenshot deltas across every algo.
  */
 function reportTimingDelta(results) {
   const prev = loadTimings();
@@ -561,15 +574,16 @@ function reportTimingDelta(results) {
   const timerPairs = [];
   console.log(`\nTimings vs ${path.relative(ROOT, TIMINGS_PATH)} (screenshots unchanged)`);
   for (const r of results) {
-    const mode = String(r.mode || '').toUpperCase() === 'PT' ? 'PT' : 'BLA';
+    const up = String(r.algo || '').toUpperCase();
+    const algo = up === 'PT' ? 'PT' : (up === 'BQA' ? 'BQA' : 'BLA');
     if (r.cpuMs == null || r.gpuMs == null) {
-      console.log(`  skip ${r.id} [${r.mode || mode}]  ${r.error || 'no timing'}`);
+      console.log(`  skip ${r.id} [${r.algo || algo}]  ${r.error || 'no timing'}`);
       continue;
     }
-    const old = prev[r.id] && prev[r.id][mode];
+    const old = (prev[r.id] && prev[r.id][algo]) || (algo === 'BQA' && prev[r.id] && prev[r.id].BLA);
     const note = r.flat ? ' flat' : (r.error ? ` ${r.error}` : '');
     if (!old || !(old.gpu > 0)) {
-      console.log(`  ${r.id} [${mode}]  cpu ${r.cpuMs}ms  gpu ${r.gpuMs}ms  (no baseline)${note}`);
+      console.log(`  ${r.id} [${algo}]  cpu ${r.cpuMs}ms  gpu ${r.gpuMs}ms  (no baseline)${note}`);
       continue;
     }
     const cpuP = pctChange(old.cpu, r.cpuMs);
@@ -584,7 +598,7 @@ function reportTimingDelta(results) {
       timerStr = `gpuTimer ${newTimer}ms (no baseline)`;
     }
     console.log(
-      `  ${r.id} [${mode}]  cpu ${old.cpu}→${r.cpuMs}ms (${fmtPct(cpuP)})  gpu ${old.gpu}→${r.gpuMs}ms (${fmtPct(gpuP)})  ${timerStr}${note}`,
+      `  ${r.id} [${algo}]  cpu ${old.cpu}→${r.cpuMs}ms (${fmtPct(cpuP)})  gpu ${old.gpu}→${r.gpuMs}ms (${fmtPct(gpuP)})  ${timerStr}${note}`,
     );
     cpuPairs.push({ old: Number(old.cpu) || 0, neu: r.cpuMs });
     gpuPairs.push({ old: Number(old.gpu) || 0, neu: r.gpuMs });
@@ -620,7 +634,7 @@ function writeTimings(results) {
     };
     if (r.error) entry.error = r.error;
     if (r.flat) entry.flat = true;
-    next[r.mode] = entry;
+    next[r.algo] = entry;
     timings[r.id] = next;
   }
   for (const f of allFixtures) {
@@ -632,6 +646,41 @@ function writeTimings(results) {
   const sorted = sortTimings(timings);
   fs.writeFileSync(TIMINGS_PATH, JSON.stringify(sorted, null, 2) + '\n');
   console.log(`  timings: ${path.relative(ROOT, TIMINGS_PATH)}`);
+}
+
+/** Fill JSON "algo" from the live render of each raw fixture URL. Leave `url` unchanged. */
+function writeFixtureAlgos(results) {
+  if (TIMINGS || ALGOS_ARG) return;
+  if (OUT_DIR !== DEFAULT_OUT_DIR) return;
+  const detected = new Map();
+  for (const r of results) {
+    if (r.error || r.flat) continue;
+    const algo = String(r.algo || '').toUpperCase();
+    if (algo !== 'BQA' && algo !== 'BLA' && algo !== 'PT') continue;
+    detected.set(r.id, algo);
+  }
+  if (!detected.size) return;
+
+  const ladderNow = JSON.parse(fs.readFileSync(FIXTURES_PATH, 'utf8'));
+  const list = Array.isArray(ladderNow) ? ladderNow : ladderNow.fixtures;
+  if (!Array.isArray(list)) return;
+  let changed = 0;
+  const nextList = list.map((f) => {
+    const algo = detected.get(f.id);
+    if (!algo) return f;
+    if (f.algo === algo) return f;
+    changed += 1;
+    const ordered = { id: f.id, name: f.name, url: f.url, algo };
+    for (const [k, v] of Object.entries(f)) {
+      if (k === 'id' || k === 'name' || k === 'url' || k === 'algo') continue;
+      ordered[k] = v;
+    }
+    return ordered;
+  });
+  if (!changed) return;
+  const out = Array.isArray(ladderNow) ? nextList : { ...ladderNow, fixtures: nextList };
+  fs.writeFileSync(FIXTURES_PATH, JSON.stringify(out, null, 2) + '\n');
+  console.log(`  fixtures algo: ${changed} updated in ${path.relative(ROOT, FIXTURES_PATH)}`);
 }
 
 async function runChrome(jobs) {
@@ -668,11 +717,11 @@ async function runChrome(jobs) {
         const fixture = byId.get(job.id);
         state.deviceLost = null;
         try {
-          results.push(await captureOne(session, fixture, job.mode));
+          results.push(await captureOne(session, fixture, job.algo));
           index++;
         } catch (err) {
           const msg = String(err.message || err);
-          console.error(`  FAIL ${job.id}[${job.mode}]:`, msg);
+          console.error(`  FAIL ${job.id}[${job.algo}]:`, msg);
           if ((isDeviceLostMessage(msg) || state.deviceLost) && recoveries < maxRecoveries) {
             recoveries++;
             console.error(
@@ -681,7 +730,7 @@ async function runChrome(jobs) {
             restart = true;
             break;
           }
-          results.push({ id: job.id, mode: job.mode, error: msg });
+          results.push({ id: job.id, algo: job.algo, error: msg });
           index++;
           if (isDeviceLostMessage(msg) || state.deviceLost) {
             console.error('  aborting: GPU device lost — no retries left');
@@ -736,11 +785,11 @@ async function runSafari(jobs) {
     for (const job of jobs) {
       const fixture = byId.get(job.id);
       try {
-        results.push(await captureOne(session, fixture, job.mode));
+        results.push(await captureOne(session, fixture, job.algo));
       } catch (err) {
         const msg = String(err.message || err);
-        console.error(`  FAIL ${job.id}[${job.mode}]:`, msg);
-        results.push({ id: job.id, mode: job.mode, error: msg });
+        console.error(`  FAIL ${job.id}[${job.algo}]:`, msg);
+        results.push({ id: job.id, algo: job.algo, error: msg });
         if (isDeviceLostMessage(msg)) {
           console.error('  aborting: GPU device lost — closing Safari session (no black dump)');
           break;
@@ -805,8 +854,8 @@ async function main() {
 
   const jobs = [];
   for (const f of fixtures) {
-    for (const mode of modesForFixture(f)) {
-      jobs.push({ id: f.id, mode });
+    for (const algo of algosForFixture(f)) {
+      jobs.push({ id: f.id, algo });
     }
   }
 
@@ -819,6 +868,7 @@ async function main() {
 
   if (TIMINGS) reportTimingDelta(results);
   else if (!SKIP_TIMINGS) writeTimings(results);
+  if (!TIMINGS) writeFixtureAlgos(results);
 
   const failed = results.filter((r) => r.error && !r.flat);
   const flat = results.filter((r) => r.flat);
@@ -828,18 +878,18 @@ async function main() {
   console.log('\nDone.');
   console.log(`  ok: ${results.length - failed.length}/${results.length}`);
   if (flat.length) {
-    console.log(`  flat: ${flat.map((r) => `${r.id}/${r.mode}`).join(', ')}`);
+    console.log(`  flat: ${flat.map((r) => `${r.id}/${r.algo}`).join(', ')}`);
   }
   if (blackExpected.length) {
-    console.log(`  black (expected): ${blackExpected.map((r) => `${r.id}/${r.mode}`).join(', ')}`);
+    console.log(`  black (expected): ${blackExpected.map((r) => `${r.id}/${r.algo}`).join(', ')}`);
   }
   if (blackUnexpected.length) {
     console.log(
-      `  black (unexpected): ${blackUnexpected.map((r) => `${r.id}/${r.mode}`).join(', ')}`,
+      `  black (unexpected): ${blackUnexpected.map((r) => `${r.id}/${r.algo}`).join(', ')}`,
     );
   }
   if (failed.length) {
-    console.log(`  failed: ${failed.map((r) => `${r.id}/${r.mode}`).join(', ')}`);
+    console.log(`  failed: ${failed.map((r) => `${r.id}/${r.algo}`).join(', ')}`);
   }
 
   // Timing mode reports the delta; a flat frame still has a measured time.

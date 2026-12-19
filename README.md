@@ -8,21 +8,23 @@
 
 ## Features
 
-- **Ultra-deep zoom to 10⁻⁵⁰⁰ and beyond** — extended-exponent WebGPU shaders paired with fast arbitrary-precision reference orbits on the CPU
-- **WebGPU compute** — WGSL shaders for perturbation rendering (PT) with optional **BLA** skips (auto when half-width ≤ 10⁻²⁰)
-- **Shareable views** — URL hashes encode centre, scale, iterations, and mode
+- **Ultra-deep zoom to 10⁻⁵⁰⁰ and beyond** — extended-exponent WebGPU shaders (`f32`, `f32eh`, `f32ei` + `tiny-Z`) paired with fast arbitrary-precision CPU reference orbits
+- **Three dedicated WebGPU compute shaders (`PT`, `BLA`, `BQA`)** — automatic tiered selection (`PT` shallow, 32 B quadratic `BQA` mid-deep / high-iter, 24 B linear `BLA` ultra-deep) with unified Zhuoran rebasing and optional URL `#algo=pt|bla|bqa` override
+- **Hybrid GPU scout + periodic nucleus detection** — coarse GPU scout finds the deepest pixel, running-minimum period detection + Newton refinement locks exact `Z_P = 0` minibrot nuclei (with zero-waste fallback to the raw scout orbit)
+- **Unified `double.js` + `fixed-point` stack** — zero-allocation 106-bit `Double` orbits up to 26 digits and 64-bit limb-aligned binary `FixedPoint` `BigInt` for deep orbits, camera math, and scales past \(10^{-1000}\)
+- **Shareable views** — URL hashes encode centre, scale, iterations, and optional forced algo / GPU float (`#algo=pt|bla|bqa`, `#fgpu=f32|f32eh|f32ei`; auto keeps URLs clean)
 - **Interactive controls** — pan/zoom, iteration and digit budgets, colouring modes (smooth, chromo, lollipop, grid, distance, stripe)
 - **Installable PWA** — runs locally in a WebGPU-capable browser
 
 ## How it works
 
-At shallow scales the explorer behaves like a normal Mandelbrot viewer. At deeper scales it:
+At shallow scales the explorer runs pure perturbation (`PT`). At deeper scales or high iteration counts it:
 
-1. Builds a high-precision **reference orbit** for one centre point (BigDecimal on the CPU)
-2. Renders the rest of the frame as **perturbation deltas** on the GPU
-3. Optionally uses **bivariate linear approximation (BLA)** to skip long stretches of the iteration when the view is deep enough
+1. Finds the deepest reference point via **coarse GPU scouting**, detects running-minimum periods, and refines exact **periodic nuclei** via Newton–Raphson (falling back to the raw scout orbit on filaments)
+2. Computes the reference orbit on the CPU using zero-allocation **106-bit `double.js`** (`digits <= 26`) or **fixed-point `BigInt`** (`digits > 26`)
+3. Renders the frame on the GPU using the dedicated **BQA** (32 B quadratic skip) or **BLA** (24 B linear skip) shader with unified **Zhuoran rebasing** (1 exact PT step at `m = 0` → `m = 1` after every rebase)
 
-That is the same family of techniques used by modern deep-zoom fractal software, adapted for the browser and WebGPU.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full technical reference (precision tiers, GPU float tiers, skip-table buffer layouts, rebasing invariants, hybrid scout workflow, and `double.js` API).
 
 ## Develop & deploy
 
@@ -30,7 +32,7 @@ That is the same family of techniques used by modern deep-zoom fractal software,
 npm run dev      # local HTTPS + live reload
 npm run build    # rollup → public/build
 npm run start    # HTTPS static server (https://localhost:8443)
-npm run deploy   # build + gh-pages
+npm run deploy   # make-screenshots if timings.json is not in HEAD, then build + gh-pages
 npm run deploy:commit -- HEAD          # deploy exact commit, leave this folder as-is
 npm run deploy:commit -- 7aa3274       # deploy that revision from a temp worktree
 ```
@@ -51,7 +53,8 @@ Needs a browser with [WebGPU](https://developer.mozilla.org/en-US/docs/Web/API/W
 - [x] BigDecimal library
 - [x] WebGPU rendering
 - [x] Auto iter count and precision
-- [x] Perturbation theory, bivariate linear approximation
+- [x] Perturbation theory, quadratic bivariate approximation (BQA/BLA), periodic nucleus detection
+- [x] Fast `double.js` double-double & fixed-point BigInt reference orbits
 - [x] Atomic search and interior optimization
 - [x] Progressive renderer and transitions
 - [x] Hitchhiker's guide

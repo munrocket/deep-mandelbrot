@@ -1,7 +1,7 @@
 /**
  * CPU-check golden G-buffer screenshots: 10×10 grid, GPU PNG vs CPU BD.
  *
- * For each fixture, loads the preferable-mode PNG (`<id>-BLA.png` or `<id>-PT.png`), probes a fixed 10×10 pixel-center
+ * For each fixture, loads the preferable-algo PNG (`<id>-BQA.png`, `<id>-BLA.png`, or `<id>-PT.png`), probes a fixed 10×10 pixel-center
  * grid, runs the BigDecimal lognu oracle (same points for stretch), and
  * compares gray within ±tol using the PNG's full-image lognu range.
  * If that misses but interior/exterior agrees, pairwise lognu order still passes.
@@ -20,7 +20,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { decodePngGray, sampleGray } from '../e2e/packing.mjs';
-import { arg, filterFixtures, onlyIds, preferredMode } from '../args.mjs';
+import { arg, filterFixtures, onlyIds, preferredAlgo } from '../args.mjs';
 import {
   EXPORT_W,
   EXPORT_H,
@@ -57,9 +57,9 @@ function loadTimings() {
 const TIMINGS = loadTimings();
 
 /** Full-image lognu range the PNG was stretched with. */
-function pngStretch(id, mode) {
+function pngStretch(id, algo) {
   const row = TIMINGS[id];
-  const e = row && row[mode];
+  const e = row && row[algo];
   if (!e || !(Number(e.lognuMax) > Number(e.lognuMin))) return null;
   return { min: Number(e.lognuMin), max: Number(e.lognuMax) };
 }
@@ -151,8 +151,8 @@ function printFixture(r) {
 
 function checkFixture(fixture) {
   const id = fixture.id;
-  const mode = preferredMode(fixture);
-  const file = `${id}-${mode}.png`;
+  const algo = preferredAlgo(fixture);
+  const file = `${id}-${algo}.png`;
   const full = path.join(DIR, file);
   const errors = [];
   if (!fs.existsSync(full)) {
@@ -179,7 +179,7 @@ function checkFixture(fixture) {
     gridW: GRID,
     gridH: GRID,
   });
-  const stretch = pngStretch(id, mode);
+  const stretch = pngStretch(id, algo);
   if (!stretch && !fixture.expectedBlack) {
     return {
       id,

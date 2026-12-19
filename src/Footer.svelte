@@ -2,7 +2,8 @@
   import { onMount } from 'svelte';
 
   export let showIters = 2048;
-  export let showMode = 'PT';
+  export let showAlgo = 'PT';
+  export let showFloat = '';
   export let showTiming = '…';
   export let coloring = 'smooth';
   export let onBumpIters = (_dir) => {};
@@ -12,7 +13,8 @@
   let hudText = '';
   let measureCtx;
 
-  $: hudLabel = `${showMode}:${showTiming}`;
+  $: algoHud = showFloat ? `${showAlgo}.${showFloat}` : showAlgo;
+  $: hudLabel = `${algoHud}:${showTiming}`;
 
   /** ` 12ms cpu + 34ms gpu` → `12ms+34ms` (already-compact strings stay put). */
   function compactTiming(timing) {
@@ -33,7 +35,7 @@
 
   /**
    * When the status line is narrower than the label, keep the tail:
-   * `BLA:12ms+34ms` → `…A:12ms+34ms`.
+   * `BLA.h:12ms+34ms` → `…h:12ms+34ms`.
    */
   function fitHudLabel(full) {
     if (!hudEl || typeof getComputedStyle !== 'function') return full;
@@ -42,7 +44,7 @@
     const cs = getComputedStyle(hudEl);
     const font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
     if (textWidth(full, font) <= max) return full;
-    const compact = `${showMode}:${compactTiming(showTiming)}`;
+    const compact = `${algoHud}:${compactTiming(showTiming)}`;
     if (textWidth(compact, font) <= max) return compact;
     const ell = '…';
     let lo = 0;
@@ -77,7 +79,7 @@
 
   /** Compact iters for the status bar: 21400 → 21.4k (PC) / 21k (mobile). */
   function formatIters(n) {
-    const v = Math.max(0, n | 0);
+    const v = Math.max(0, Math.floor(Number(n) || 0));
     const compact = isCompactItersUi();
     if (v >= 1000000) {
       const m = v / 1000000;

@@ -13,24 +13,26 @@ export function onlyIds(raw) {
     : null;
 }
 
-/** Same gate as the app's auto-BLA (`shouldAutoBla`). */
-const AUTO_BLA_SCALE = 1e-20;
+import { autoAlgoForView } from '../src/deepzoom/index.js';
 
 /**
- * Mode the interactive app would run for this fixture.
- * Uses fixture.mode when fixtures-fix recorded the live choice.
- * Otherwise BLA when |scale| ≤ 1e-20 (including f64 underflow).
+ * Algo the interactive app would run for this fixture.
+ * Uses JSON "algo" when make-screenshots recorded the live raw-URL render.
+ * Falls back to algo= in the fixture URL, then autoAlgoForView(scale, iters).
  */
-export function preferredMode(fixture) {
-  const pinned = String(fixture?.mode || '').toUpperCase();
-  if (pinned === 'BLA' || pinned === 'PT') return pinned;
-  const text = String(fixture?.scale ?? '').trim();
-  const s = Number(text);
-  if (!(s > 0) || !Number.isFinite(s)) {
-    if (/e\s*-/i.test(text)) return 'BLA';
-    return 'PT';
+export function preferredAlgo(fixture) {
+  const pinned = String(fixture?.algo || '').toUpperCase();
+  if (pinned === 'BQA' || pinned === 'BLA' || pinned === 'PT') return pinned;
+  const hash = String(fixture?.url || '').split('#')[1] || '';
+  if (hash) {
+    try {
+      const fromUrl = String(new URLSearchParams(hash).get('algo') || '').toUpperCase();
+      if (fromUrl === 'BQA' || fromUrl === 'BLA' || fromUrl === 'PT') return fromUrl;
+    } catch {
+      /* fall through */
+    }
   }
-  return s <= AUTO_BLA_SCALE ? 'BLA' : 'PT';
+  return autoAlgoForView(fixture?.scale, fixture?.iters | 0);
 }
 
 /** Band from id prefix: `l3-spine` → `L3`. */

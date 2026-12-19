@@ -3,8 +3,8 @@
  * return a complex point to steer the dive toward.
  */
 import {
-  BD0, add, bd, cmp, digitsForScale, mul, negLog10Abs, rounding, sub, toNumber,
-} from './bd.js';
+  add, bd, createFloat, digitsForScale, mul, negLog10Abs, rounding, sub, toNumber,
+} from './float.js';
 
 /** −log10 zoom increase required before picking a new target. */
 export const AUTOPILOT_LOG_STEP = 0.7;
@@ -42,17 +42,17 @@ function escapeFloat(cx, cy, maxIters) {
 }
 
 function escapeBigDecimal(Cx, Cy, maxIters, r) {
-  let zx = BD0;
-  let zy = BD0;
-  const er2 = bd(256);
-  const two = bd(2);
+  const F = createFloat('auto', r.digits);
+  const cx = F.scalar(Cx);
+  const cy = F.scalar(Cy);
+  const zx = F.zero();
+  const zy = F.zero();
+  const step = F.csqrAdd;
   for (let i = 0; i < maxIters; i++) {
-    const xx = mul(zx, zx, r);
-    const yy = mul(zy, zy, r);
-    if (cmp(add(xx, yy, r), er2) >= 0) return i;
-    const xy2 = mul(mul(zx, zy, r), two, r);
-    zx = add(sub(xx, yy, r), Cx, r);
-    zy = add(xy2, Cy, r);
+    const fx = zx.toNumber();
+    const fy = zy.toNumber();
+    if (fx * fx + fy * fy >= 256) return i;
+    step(zx, zy, cx, cy);
   }
   return maxIters;
 }

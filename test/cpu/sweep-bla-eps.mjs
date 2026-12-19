@@ -20,13 +20,12 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { computeReference } from '../../src/deepzoom/reference.js';
-import { buildBLA, decodeRFromKey } from '../../src/deepzoom/bla.js';
-import { perturbPixel } from '../../src/deepzoom/perturbation.js';
+import { buildBLA, buildBQA, decodeRFromKey, perturbPixel } from '../../src/deepzoom/perturbation.js';
 import {
   blaEpsForScale,
   blaMinLevelForScale,
 } from '../../src/deepzoom/index.js';
-import { digitsForScale, bd } from '../../src/deepzoom/bd.js';
+import { digitsForScale, bd } from '../../src/deepzoom/float.js';
 import {
   EXPORT_W,
   EXPORT_H,
@@ -59,6 +58,7 @@ function parseNumList(raw, fallback) {
 }
 
 const ONLY = onlyIds(arg('only', ''));
+const ALGO = String(arg('algo', 'BQA')).toUpperCase() === 'BLA' ? 'BLA' : 'BQA';
 const EPS_LIST = parseNumList(arg('eps', null), DEFAULT_EPS);
 const GRID = Math.max(2, Number(arg('grid', 4)) || 4);
 const MAX_ITERS_ARG = arg('max-iters', null);
@@ -86,11 +86,14 @@ function packedRadii(bla) {
   const Rs = [];
   if (!bla || !bla.entriesU32 || !bla.entryCount) return Rs;
   const u32 = bla.entriesU32;
+  const stride = bla.stride || (bla.algo === 'BLA' ? 6 : 8);
+  const lOff = stride === 8 ? 6 : 4;
+  const rOff = stride === 8 ? 7 : 5;
   for (let i = 0; i < bla.entryCount; i++) {
-    const o = i * 6;
-    const l = u32[o + 4];
+    const o = i * stride;
+    const l = u32[o + lOff];
     if (!(l > 0)) continue;
-    const r = decodeRFromKey(u32[o + 5]);
+    const r = decodeRFromKey(u32[o + rOff]);
     if (!(r > 0) || !Number.isFinite(r)) continue;
     Rs.push(r);
   }
@@ -258,7 +261,9 @@ function sweepFixture(fixture) {
   for (const eps of EPS_LIST) {
     for (const minLevel of minLevelsFor(ladderMin)) {
       const t1 = performance.now();
-      const bla = buildBLA(ref, { eps, cAbs, minLevel });
+      const bla = ALGO === 'BLA'
+        ? buildBLA(ref, { eps, cAbs, minLevel })
+        : buildBQA(ref, { eps, cAbs, minLevel });
       const buildMs = performance.now() - t1;
       const stats = tableStats(bla);
       const t2 = performance.now();

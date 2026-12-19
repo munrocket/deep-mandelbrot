@@ -5,19 +5,23 @@
     negLog10Abs, bdFrexp, bdDeltaDivScale,
     autoIterations, searchOriginNewtonRaphson,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep,
-    shouldAutoBla, shouldAutoTinyZ, preparedCacheKey,
+    autoAlgoForView, shouldAutoBla, shouldAutoTinyZ, preparedCacheKey, viewHalfExtent,
+    computeReference, findPeriodicNucleus,
   } from './deepzoom/index.js';
   import {
     createRenderer,
+    gpuFloatSuffix,
+    gpuErrorText,
+    isGpuLostError,
+    isGpuStorageError,
     PRESENT_MODE_STATIC,
     PRESENT_MODE_TRANSITION,
   } from './deepzoom/webgpu.js';
   import {
     readAimFromLocation, writeAimToLocation, parseAim, formatXY, formatScalePhi,
-    hashHasMode, hashHasTinyZ, defaultHomeHx, DEFAULT_SCALE_MIN,
+    hashHasAlgo, readTinyZOverride, hashFgpuOverride, defaultHomeHx, DEFAULT_SCALE_MIN,
   } from './deepzoom/urlAim.js';
 
-  const MAX_ITERS = 10000000;
   const MIN_DIGITS = 2; // allow very low precision for testing
   const MAX_DIGITS = 1100;
   /** Fixed compute size for `?export=lognu` console capture. */
@@ -52,7 +56,9 @@
   export let showLoc = `center (-0.75, 0) scale ${DEFAULT_SCALE_MIN}`;
   export let onReset = () => {};
   export let showIters = 2048;
-  export let showMode = 'PT';
+  export let showAlgo = 'PT';
+  /** Footer float suffix: `''` f32, `'h'` f32eh, `'i'` f32ei. */
+  export let showFloat = '';
   export let showTiming = '…';
   export let coloring = 'smooth';
   export let onBumpIters = (_dir) => {};
@@ -77,37 +83,55 @@
   let onRetryGpu = () => {};
 
   // Console capture: ?export=lognu forces 160×120.
-  // Hash mode= pins PT/BLA (BLA↔PT). Without mode=, use the same auto choice as interactive.
+  // Hash algo= pins PT/BLA/BQA. Without algo=, use the same auto choice as interactive.
   const searchParams = typeof location !== 'undefined'
     ? new URLSearchParams(location.search)
     : null;
   const exportLognu = !!(searchParams && searchParams.get('export') === 'lognu');
-  const hashPinsMode = typeof location !== 'undefined' && hashHasMode(location.hash);
-  const lockMode = exportLognu && hashPinsMode;
+  const hashPinsAlgo = typeof location !== 'undefined' && hashHasAlgo(location.hash);
+  const lockAlgo = exportLognu && hashPinsAlgo;
 
   const loadedAim = readAimFromLocation();
   let aim = loadedAim || DEFAULT_AIM();
   coloring = exportLognu ? 'smooth' : (aim.coloring || coloring || 'smooth');
   const loadedIters = loadedAim && loadedAim.iters != null ? loadedAim.iters : null;
   if (loadedIters != null) showIters = loadedIters;
-  // Hash mode= pins; else auto by |hx| ≤ 1e-20.
-  let modePinned = !lockMode && hashPinsMode;
-  if (lockMode || modePinned) {
-    showMode = loadedAim && loadedAim.mode === 'BLA' ? 'BLA' : 'PT';
+  // Hash algo= pins PT|BLA|BQA; otherwise automatic tiered selection (algo= omitted from URL).
+  let algoPinned = !lockAlgo && hashPinsAlgo;
+  if (lockAlgo || algoPinned) {
+    showAlgo = (loadedAim && loadedAim.algo) || 'PT';
   } else {
-    showMode = shouldAutoBla(aim.hx) ? 'BLA' : 'PT';
+    showAlgo = autoAlgoForView(aim.hx, showIters);
   }
 
-  /** ?tinyz or hash tinyz forces the path for this navigation. */
-  function urlRequestsTinyZ() {
-    if (typeof location === 'undefined') return false;
-    if (new URLSearchParams(location.search).has('tinyz')) return true;
-    return hashHasTinyZ(location.hash);
+  /** Hash/query tinyz=1|0 pins the path; omitted → auto by zoom, URL stays clean. */
+  function urlTinyZOverride() {
+    if (typeof location === 'undefined') return null;
+    return readTinyZOverride(location.hash, location.search);
   }
-  // Pinned when the loaded URL already has tinyz. Auto (past 1e-151) writes
-  // the param while deep and drops it again on zoom-out unless pinned.
-  let tinyzPinned = urlRequestsTinyZ();
-  let useTinyZ = tinyzPinned || shouldAutoTinyZ(aim.hx, aim.hy);
+  function resolveTinyZ(hx, hy, force = tinyzForce) {
+    // Plain f32 cannot read tiny-Z packed orbit words.
+    if (fgpuForce === 'f32') return false;
+    if (force === true) return true;
+    if (force === false) return false;
+    return shouldAutoTinyZ(hx, hy);
+  }
+  // tinyzForce is null unless the URL pins tinyz=1 or tinyz=0.
+  let tinyzForce = urlTinyZOverride();
+  /** Hash fgpu=f32|f32eh|f32ei pins the GPU float tier; omitted → auto by zoom. */
+  function urlFgpuOverride() {
+    if (typeof location === 'undefined') return null;
+    return hashFgpuOverride(location.hash);
+  }
+  // fgpuForce is null unless the URL pins fgpu=f32|f32eh|f32ei.
+  let fgpuForce = urlFgpuOverride();
+  let useTinyZ = resolveTinyZ(aim.hx, aim.hy, tinyzForce);
+
+  function scaleFlushedToZero(v) {
+    const x = bd(v);
+    const n = Math.abs(toNumber(x));
+    return !x.isZero() && !(n !== 0 && Number.isFinite(n));
+  }
 
   /** Cached aspect updated by ResizeObserver / onResize (avoids DOM reflow in syncLocLabels). */
   let cachedStageAspect = 0;
@@ -145,6 +169,20 @@
 
   onMount(() => {
     let renderer = null;
+
+    /** Keep the footer float suffix in sync with the pipeline the next frame will use. */
+    function refreshShowFloat(hx, hy = hx, tiny = useTinyZ) {
+      const subF64 = scaleFlushedToZero(hx) || scaleFlushedToZero(hy);
+      const scale = subF64 ? 0 : viewHalfExtent(hx, hy);
+      showFloat = gpuFloatSuffix({
+        scale,
+        subF64,
+        hasTinyZ: tiny,
+        hasF16: !!(renderer && renderer.hasF16),
+        fgpu: fgpuForce,
+      });
+    }
+    refreshShowFloat(aim.hx, aim.hy, useTinyZ);
     let redrawTimer = null;
     let resizeRequestId = 0;
     let dead = false;
@@ -153,6 +191,8 @@
     let prevIters = loadedIters != null ? loadedIters : MIN_ITERS;
     /** Last unscaled autoIterations result (before itersMult). */
     let prevAuto = loadedIters != null ? loadedIters : MIN_ITERS;
+    /** Auto budget from the last finished frame; zoom-in seeds from this. */
+    let committedAuto = prevAuto;
     /** User magnification of the auto heuristic: imax ≈ round(auto · itersMult). Default 1. */
     const ITERS_MULT_DEFAULT = 1;
     let itersMult = ITERS_MULT_DEFAULT;
@@ -278,6 +318,64 @@
 
     function currentDigits(hx = aim.hx) {
       return Math.max(MIN_DIGITS, Math.min(MAX_DIGITS, autoDigitsFor(hx)));
+    }
+
+    function zoomInFromPrev(snap) {
+      const hxNow = Math.abs(toNumber(bd(snap.hx)));
+      return Number.isFinite(prevHx) && prevHx > 0 && Number.isFinite(hxNow)
+        && hxNow > 0 && (hxNow / prevHx) < ZOOM_IN_RATIO;
+    }
+
+    /** Iteration budget for a view: auto heuristic × user mult, or a hash/export pin. */
+    function computeBudget(snap, { reuseSameView = false } = {}) {
+      const key = aimKey(snap);
+      const sameView = !!(reuseSameView && cachedOrigin && cachedAimKey === key);
+      let autoBase = prevAuto;
+      if (!sameView) {
+        const peakHint = pendingWinner && pendingWinner.maxIter > 0
+          ? pendingWinner.maxIter
+          : 0;
+        autoBase = autoIterations(snap, committedAuto, {
+          minIters: MIN_ITERS,
+          grid: 8,
+          pixels: digitPixels(),
+          seedIters: zoomInFromPrev(snap) ? committedAuto : 0,
+          peakHint,
+        });
+      }
+      let imax;
+      let hashItersThisDraw = null;
+      if (exportItersExact != null) {
+        imax = exportItersExact;
+      } else if (pendingHashIters != null) {
+        imax = Math.floor(pendingHashIters);
+        hashItersThisDraw = imax;
+      } else {
+        imax = Math.round(autoBase * itersMult);
+      }
+      imax = Math.max(MIN_ITERS, Math.floor(imax) || 0);
+      return { autoBase, imax, hashItersThisDraw, sameView };
+    }
+
+    /**
+     * Show the new budget as soon as the aim changes. Draw still commits the
+     * finished-frame value; this keeps footer/URL from sitting on the old count
+     * while a zoom-out orbit is still computing.
+     */
+    function previewBudget() {
+      if (exportLognu) return;
+      const ratio = viewAspect();
+      const snap = snapshotAim(aim);
+      snap.hy = div(snap.hx, bd(ratio), rounding(currentDigits(snap.hx)));
+      const { autoBase, imax } = computeBudget(snap);
+      if (pendingHashIters == null) prevAuto = autoBase;
+      prevIters = imax;
+      showIters = imax;
+      if (!lockAlgo && !algoPinned) {
+        const nextAlgo = autoAlgoForView(snap.hx, imax);
+        if (nextAlgo !== showAlgo) showAlgo = nextAlgo;
+      }
+      refreshShowFloat(snap.hx, snap.hy, resolveTinyZ(snap.hx, snap.hy));
     }
 
     /**
@@ -423,7 +521,7 @@
     }
 
     function startAutopilot() {
-      if (dead || deviceLostMarked || !renderer || renderer.lost) return;
+      if (syncDeviceLost() || dead || deviceLostMarked || !renderer) return;
       autopilotOn = true;
       autopilotActive = true;
       autopilotTarget = { x: bd(aim.x), y: bd(aim.y) };
@@ -849,6 +947,17 @@
     function runDraw() {
       return draw().catch((err) => {
         console.error(err);
+        if (isGpuStorageError(err)) {
+          markGpuStorageLimit(gpuErrorText(err));
+          return;
+        }
+        if (deviceLostMarked || (renderer && renderer.lost)) {
+          markDeviceLost(renderer && renderer.lostReason
+            ? renderer.lostReason
+            : gpuErrorText(err));
+          showTiming = 'GPU lost';
+          return;
+        }
         showTiming = String(err.message || err);
       });
     }
@@ -858,7 +967,8 @@
      * start draw only when idle (finally restarts if needsDraw).
      */
     scheduleDraw = () => {
-      if (!renderer || dead || deviceLostMarked || renderer.lost) return;
+      if (syncDeviceLost()) return;
+      if (!renderer || dead || deviceLostMarked) return;
       clearTimeout(redrawTimer);
       needsDraw = true;
       if (drawInFlight) {
@@ -891,9 +1001,17 @@
     }
 
     /**
-     * Seed → GPU scout → optional origin upgrade.
+     * Optimal Hybrid Scout Workflow:
+     *   1. Coarse GPU scout pass seeded from the previous frame's reference (or viewport
+     *      center on cold start / zoom-in) to find the winning pixel (deepest orbit).
+     *   2. Trace the winning scout coordinate's probe orbit (`<= 65536`) and record
+     *      running-minimum (atom-domain) candidate periods `P`.
+     *   3. Run Newton–Raphson refinement on `f_c^P(0) = 0`:
+     *      - Converges in view → lock periodic nucleus (`M = P`, exact `Z_P = 0` wrap).
+     *      - Diverges (chaos / filament) → fall back directly to the raw winning scout
+     *        coordinate and reuse its already-computed probe orbit via `extendReference`.
+     *
      * Export/fixtures skip this and keep pickOriginCenter() for determinism.
-     * Zoom-in seeds from view center (reload quality); pan keeps temporal/cached seed.
      * @param viewAim aim snapshot for this pass (live `aim` may move during awaits)
      */
     async function pickOriginViaScout(imax, dig, viewAim = aim) {
@@ -932,9 +1050,21 @@
         seedOrigin = centerOrigin;
       }
 
-      // Scout timer: GPU scout + CPU orbit for the seed (folded into scoutMs).
+      // Step 1: Prepare seed orbit (without running Newton yet) & run coarse GPU scout.
       const t0 = performance.now();
-      const seedPrepared = prepareForOrigin(seedOrigin, scoutImax, dig, viewAim);
+      const seedPrepared = prepareForOrigin(seedOrigin, scoutImax, dig, viewAim, 0);
+      // If the seed itself is already a cached periodic nucleus, reuse it directly.
+      if (seedPrepared.ref && seedPrepared.ref.periodic) {
+        pendingWinner = null;
+        return {
+          origin: seedPrepared.origin,
+          method: 'scout-nucleus',
+          probes: [{ x: seedPrepared.origin.x, y: seedPrepared.origin.y }],
+          scoutMs: performance.now() - t0,
+          peakIters: imax,
+          seedPrepared,
+        };
+      }
       const rotor = [Math.sin(viewAim.phi || 0), Math.cos(viewAim.phi || 0)];
       const scoutFrame = {
         rotor,
@@ -943,6 +1073,7 @@
         orbit: seedPrepared.orbit,
         blaBuffer: seedPrepared.blaBuffer,
         squareRadius: 65536.0,
+        fgpu: fgpuForce,
       };
       if (renderer.ensurePipelineForFrame) {
         await renderer.ensurePipelineForFrame(scoutFrame, { scout: true, trackWinner: true });
@@ -978,6 +1109,64 @@
         pixelIndex: winner.pixelIndex,
       };
 
+      // Decide whether the winning scout pixel is strictly better than the seed.
+      const hitScoutCeil = winner.maxIter >= scoutImax - 1;
+      const seedSurvived = seedPrepared.ref && seedPrepared.ref.M >= scoutImax;
+      const preferWinner = shouldUpgradeOrigin(winner, scoutImax) || (!seedSurvived && hitScoutCeil);
+
+      // Step 2 & 3: Running-minimum period detection + Newton nucleus lock-in on the
+      // deepest surviving candidate (when imax >= 65536 and precision <= 160 digits).
+      const wantNucleusSearch = imax >= 65536 && dig <= 160 && (seedSurvived || hitScoutCeil);
+      if (wantNucleusSearch) {
+        if (!preferWinner && seedSurvived) {
+          const nuc = findPeriodicNucleus(seedPrepared.origin, viewAim, seedPrepared.ref, dig, imax);
+          if (nuc) {
+            pendingWinner = null;
+            return {
+              origin: nuc.origin,
+              method: 'scout-nucleus',
+              probes: [{ x: nuc.origin.x, y: nuc.origin.y }],
+              scoutMs: performance.now() - t0,
+              peakIters: imax,
+              precomputedRef: nuc.ref,
+            };
+          }
+        } else {
+          // Trace probe orbit at the winning scout coordinate (<= 65536 steps) and test
+          // running-minimum periods via Newton; on divergence reuse `probe` directly.
+          const probeCap = Math.min(imax, 65536);
+          const probe = computeReference(pendingWinner.origin.x, pendingWinner.origin.y, probeCap, {
+            digits: dig,
+            scale: bd(viewAim.hx),
+          });
+          if (probe.M >= probeCap) {
+            const nuc = findPeriodicNucleus(pendingWinner.origin, viewAim, probe, dig, imax);
+            if (nuc) {
+              pendingWinner = null;
+              return {
+                origin: nuc.origin,
+                method: 'scout-nucleus',
+                probes: [{ x: nuc.origin.x, y: nuc.origin.y }],
+                scoutMs: performance.now() - t0,
+                peakIters: imax,
+                precomputedRef: nuc.ref,
+              };
+            }
+          }
+          // Newton diverged (chaos/filament) → fall back to raw winning scout coordinate
+          // reusing its already-computed probe orbit via extendReference.
+          return {
+            origin: pendingWinner.origin,
+            method: 'scout',
+            probes: [{ x: found.x, y: found.y }],
+            scoutMs: performance.now() - t0,
+            peakIters: winner.maxIter,
+            precomputedRef: probe,
+            precomputedBudget: probeCap,
+          };
+        }
+      }
+
       // Attach seedPrepared so draw can warm preparedCache → extendReference
       // when full imax > scoutImax (same C/digits). Always use seedPrepared.origin
       // (trimmed) so preparedCacheKey matches the scout cache entry.
@@ -990,11 +1179,10 @@
         seedPrepared,
       });
 
-      const hitScoutCeil = winner.maxIter >= scoutImax - 1;
-      if (imax > scoutImax && hitScoutCeil) {
+      if (imax > scoutImax && hitScoutCeil && seedSurvived) {
         return { ...keepSeed(), method: 'scout-seed-cap' };
       }
-      if (shouldUpgradeOrigin(winner, scoutImax)) {
+      if (preferWinner) {
         return {
           origin: pendingWinner.origin,
           method: 'scout',
@@ -1007,14 +1195,11 @@
       return keepSeed();
     }
 
-    function markDeviceLost(reason) {
-      if (deviceLostMarked) return;
-      deviceLostMarked = true;
+    function stopGpuUi(reason) {
       const msg = String(reason || 'GPU device lost');
       try {
         window.__gpuDeviceLost = { reason: msg };
       } catch { /* ignore */ }
-      console.error('GPU device lost:', msg);
       // Stop rAF immediately — finish() throws every frame after loss and freezes
       // mobile tabs so even reload fails until the tab is discarded.
       // User retries via overlay (recreates GPU only; keeps preparedCache/aim).
@@ -1025,13 +1210,46 @@
       computeTileInFlight = false;
       drawGen += 1;
       needsDraw = false;
+      gpuLostMessage = msg;
+      gpuLostOpen = true;
+      gpuRetrying = false;
+      return msg;
+    }
+
+    function markDeviceLost(reason) {
+      if (deviceLostMarked) return;
+      deviceLostMarked = true;
+      const msg = stopGpuUi(reason || 'GPU device lost');
+      console.error('GPU device lost:', msg);
       showTiming = 'GPU lost';
       gpuLostTitle = 'GPU device lost';
       gpuLostBody =
         'Rendering was interrupted — common on phones when zooming before a frame finishes.';
-      gpuLostMessage = msg;
-      gpuLostOpen = true;
-      gpuRetrying = false;
+    }
+
+    function markGpuStorageLimit(reason) {
+      if (deviceLostMarked) return;
+      deviceLostMarked = true;
+      const msg = stopGpuUi(String(reason || 'GPU storage is too small for this view').replace(/^GpuStorageLimitError:\s*/, ''));
+      console.error('GPU storage limit:', msg);
+      showTiming = 'GPU storage';
+      gpuLostTitle = 'GPU storage too small';
+      gpuLostBody = msg;
+    }
+
+    /** present() can set renderer.lost without throwing; surface that in the UI. */
+    function syncDeviceLost() {
+      if (deviceLostMarked || !renderer || !renderer.lost) return false;
+      markDeviceLost(renderer.lostReason || 'GPU device lost');
+      return true;
+    }
+
+    function watchDeviceLost(gpu) {
+      if (!gpu || !gpu.device) return;
+      gpu.device.lost.then((info) => {
+        if (dead || renderer !== gpu) return;
+        markDeviceLost((info && info.message) || gpu.lostReason || 'GPU device lost');
+      });
     }
 
     /**
@@ -1069,6 +1287,7 @@
           renderer = null;
           return;
         }
+        refreshShowFloat(aim.hx, aim.hy, useTinyZ);
         // Allow applyColoring / scheduleDraw (they guard on deviceLostMarked).
         deviceLostMarked = false;
         const ok = await applyColoring(coloring);
@@ -1082,10 +1301,7 @@
             ? renderer.lostReason
             : 'GPU still unavailable');
         }
-        renderer.device.lost.then((info) => {
-          if (dead) return;
-          markDeviceLost((info && info.message) || 'GPU device lost');
-        });
+        watchDeviceLost(renderer);
         gpuLostOpen = false;
         gpuLostMessage = '';
         try { delete window.__gpuDeviceLost; } catch { /* ignore */ }
@@ -1096,8 +1312,16 @@
       } catch (err) {
         console.error('GPU retry failed:', err);
         gpuLostOpen = true;
-        gpuLostMessage = 'Still unavailable — try again in a moment';
-        showTiming = 'GPU lost';
+        if (isGpuStorageError(err)) {
+          const storageMsg = gpuErrorText(err).replace(/^GpuStorageLimitError:\s*/, '');
+          gpuLostTitle = 'GPU storage too small';
+          gpuLostBody = storageMsg;
+          gpuLostMessage = storageMsg;
+          showTiming = 'GPU storage';
+        } else {
+          gpuLostMessage = 'Still unavailable — try again in a moment';
+          showTiming = 'GPU lost';
+        }
         deviceLostMarked = true;
         if (renderer) {
           try { renderer.destroy(); } catch { /* ignore */ }
@@ -1109,13 +1333,15 @@
     }
     onRetryGpu = () => { retryAfterGpuLoss(); };
 
-    function prepareForOrigin(origin, imax, dig, viewAim = aim) {
+    function prepareForOrigin(origin, imax, dig, viewAim = aim, tryNucleusIters = 0, extraOpts = null) {
       return prepareView(viewAim, imax, {
         digits: dig,
         origin,
         cache: preparedCache,
-        useBla: showMode === 'BLA',
+        algo: showAlgo,
         tinyz: useTinyZ,
+        tryNucleusIters,
+        ...(extraOpts || {}),
       });
     }
 
@@ -1153,7 +1379,8 @@
 
     /** One present with fresh displayAim + time (keeps coloring alive between GPU waits). */
     function presentOnce(now = performance.now()) {
-      if (!renderer || dead || deviceLostMarked || renderer.lost) return;
+      if (syncDeviceLost()) return;
+      if (!renderer || dead || deviceLostMarked) return;
       // Mobile: skip presents while a compute tile is fenced — less Metal queue pressure.
       if (computeTileInFlight && isCompactTimingUi()) return;
       try {
@@ -1169,10 +1396,14 @@
           screenAim: screenAim || transitionTo || disp,
           coarseAim: coarseAim || transitionTo || disp,
         });
+        if (syncDeviceLost()) return;
       } catch (err) {
-        const msg = String(err && err.message ? err.message : err);
-        if (/is lost|DeviceLost|device lost|Unable to finish|InvalidState/i.test(msg)
-          || (renderer && renderer.lost)) {
+        const msg = gpuErrorText(err);
+        if (isGpuStorageError(err)) {
+          markGpuStorageLimit(msg);
+          return;
+        }
+        if (isGpuLostError(err) || (renderer && renderer.lost)) {
           markDeviceLost(renderer && renderer.lostReason ? renderer.lostReason : msg);
           return;
         }
@@ -1183,7 +1414,8 @@
     async function applyColoring(nextId) {
       const id = exportLognu ? 'smooth' : (nextId || 'smooth');
       coloring = id;
-      if (!renderer || dead || deviceLostMarked || renderer.lost) return false;
+      if (syncDeviceLost()) return false;
+      if (!renderer || dead || deviceLostMarked) return false;
       try {
         const res = await renderer.setColoring(id);
         if (res && res.changed) {
@@ -1199,8 +1431,12 @@
         }
         return true;
       } catch (err) {
-        const msg = String(err && err.message ? err.message : err);
-        if (/is lost|DeviceLost|device lost/i.test(msg) || (renderer && renderer.lost)) {
+        const msg = gpuErrorText(err);
+        if (isGpuStorageError(err)) {
+          markGpuStorageLimit(msg);
+          return false;
+        }
+        if (isGpuLostError(err) || (renderer && renderer.lost)) {
           markDeviceLost(renderer && renderer.lostReason ? renderer.lostReason : msg);
           return false;
         }
@@ -1231,6 +1467,7 @@
         orbit: prepared.orbit,
         blaBuffer: prepared.blaBuffer,
         squareRadius: 65536.0,
+        fgpu: fgpuForce,
       };
       // Keep last full-res in prev_screen for underlay + exterior reuse.
       if (reuseEscaped) {
@@ -1247,7 +1484,10 @@
       if (renderer.resetGpuTiming) renderer.resetGpuTiming();
       // Fixture capture must match full PT (no solid-guess fill).
       const skipInterior = !exportLognu;
-      const stillCurrent = () => !dead && gen === drawGen && renderer && !renderer.lost;
+      const stillCurrent = () => {
+        if (renderer && renderer.lost) syncDeviceLost();
+        return !dead && gen === drawGen && renderer && !renderer.lost && !deviceLostMarked;
+      };
 
       // Pre-compile the exact single compute pipeline needed outside GPU pass timing.
       if (renderer.ensurePipelineForFrame) {
@@ -1307,6 +1547,10 @@
           coarseAim = bakedViewAim;
         }
         presentOnce();
+        if (deviceLostMarked || (renderer && renderer.lost)) {
+          syncDeviceLost();
+          return -1;
+        }
         // Only yield an animation frame after slower coarse passes so fast
         // frames don't stall 16ms per stride between 16 → 4 → 1.
         if (stride > 1 && passMs >= 8) {
@@ -1362,7 +1606,8 @@
     }
 
     async function draw() {
-      if (!renderer || dead || deviceLostMarked || renderer.lost) return;
+      if (syncDeviceLost()) return;
+      if (!renderer || dead || deviceLostMarked) return;
       const gen = ++drawGen;
       drawInFlight = true;
       try {
@@ -1386,61 +1631,30 @@
       snap.hy = div(snap.hx, bd(ratio), rDig);
 
       const key = aimKey(snap);
-      const sameView = cachedOrigin && cachedAimKey === key;
-
-      // Local only until this progressive finishes — cancel must not ratchet
-      // prevAuto/showIters or the footer/URL drift apart (2M on screen, 172k in hash).
-      let autoBase = prevAuto;
-      if (!sameView) {
-        const peakHint = pendingWinner && pendingWinner.maxIter > 0
-          ? pendingWinner.maxIter
-          : 0;
-        // Zoom-in: seed probes from last *committed* auto (not multiplied budget).
-        const hxNow = Math.abs(toNumber(bd(snap.hx)));
-        const zoomIn = Number.isFinite(prevHx) && prevHx > 0 && Number.isFinite(hxNow)
-          && hxNow > 0 && (hxNow / prevHx) < ZOOM_IN_RATIO;
-        autoBase = autoIterations(snap, prevAuto, {
-          maxIters: MAX_ITERS,
-          minIters: MIN_ITERS,
-          grid: 8,
-          pixels: digitPixels(),
-          seedIters: zoomIn ? prevAuto : 0,
-          peakHint,
-        });
-      }
       // Export (`?export=lognu`): hash iters exactly so fixtures stay reproducible.
       // Interactive: apply user mult; on hash load use exact iters once and set
       // magnifier = hashIters / auto so later +/- stay relative to the heuristic.
-      let imax;
-      let hashItersThisDraw = null;
-      if (exportItersExact != null) {
-        imax = exportItersExact;
-      } else if (pendingHashIters != null) {
-        imax = pendingHashIters | 0;
-        hashItersThisDraw = imax;
-      } else {
-        imax = Math.round(autoBase * itersMult);
-      }
-      imax = Math.max(MIN_ITERS, Math.min(MAX_ITERS, imax | 0));
-      // Auto PT↔BLA by zoom depth (|hx| ≤ 1e-20); skipped when hash mode= pins the choice.
-      if (!lockMode && !modePinned) {
-        const nextMode = shouldAutoBla(snap.hx) ? 'BLA' : 'PT';
-        if (nextMode !== showMode) {
-          showMode = nextMode;
+      const budget = computeBudget(snap, { reuseSameView: true });
+      const { autoBase, imax, hashItersThisDraw, sameView } = budget;
+      // Automatic tiered shader routing (PT / BQA / BLA); skipped when hash algo= pins.
+      if (!lockAlgo && !algoPinned) {
+        const nextAlgo = autoAlgoForView(snap.hx, imax);
+        if (nextAlgo !== showAlgo) {
+          showAlgo = nextAlgo;
           preparedCache.key = null;
           preparedCache.entry = null;
         }
       }
-      // Past 1e-151, turn tinyz on (persistUrl adds it). A loaded ?tinyz / #tinyz
-      // stays on at any depth. Zooming out removes an auto-added flag.
+      // Auto tiny-Z past 1e-151 without writing the URL. tinyz=1 / tinyz=0 pin it.
       {
-        const nextTiny = tinyzPinned || shouldAutoTinyZ(snap.hx, snap.hy);
+        const nextTiny = resolveTinyZ(snap.hx, snap.hy);
         if (nextTiny !== useTinyZ) {
           useTinyZ = nextTiny;
           preparedCache.key = null;
           preparedCache.entry = null;
         }
       }
+      refreshShowFloat(snap.hx, snap.hy, useTinyZ);
 
       // Same view + higher imax → skip already-escaped pixels from last frame.
       const refineEscaped = sameView && screenImax > 0 && imax > screenImax && !exportLognu;
@@ -1470,10 +1684,10 @@
       let cpuMs = 0;
       let gpuMs = 0;
       try {
-        // Deep views (BLA/heavy CPU prep): let the 150ms ease finish smoothly instead of
-        // freezing rAF mid-transition with synchronous BigDecimal orbit/BLA work.
+        // Deep views (BLA/BQA/heavy CPU prep): let the 150ms ease finish smoothly instead of
+        // freezing rAF mid-transition with synchronous BigDecimal orbit/table work.
         // Shallow views (<5ms prep) start immediately so new textures appear live in-transition.
-        if (transitionActive && !exportLognu && (showMode === 'BLA' || shouldAutoBla(snap.hx))) {
+        if (transitionActive && !exportLognu && (showAlgo !== 'PT' || shouldAutoBla(snap.hx, imax))) {
           while (transitionActive && !dead && gen === drawGen) {
             await yieldFrame();
           }
@@ -1493,7 +1707,19 @@
             preparedCache.entry = sp;
           }
         }
-        const preparedSnap = prepareForOrigin(originInfo.origin, imax, dig, snap);
+        const preparedSnap = prepareForOrigin(
+          originInfo.origin,
+          imax,
+          dig,
+          snap,
+          exportLognu ? imax : 0,
+          originInfo.precomputedRef
+            ? {
+                precomputedRef: originInfo.precomputedRef,
+                precomputedBudget: originInfo.precomputedBudget,
+              }
+            : null,
+        );
         cpuMs = sameView ? 0 : (performance.now() - tCpu0);
         // Scout/CPU done — show cpu only until the last progressive lands.
         showTiming = formatTiming(cpuMs, null);
@@ -1505,7 +1731,7 @@
         gpuMs = await gpuProgressive(preparedSnap, imax, snap, gen, refineEscaped);
         // Cancelled by a newer gesture/draw — do not reschedule (that raced pan and
         // inflated iters / broke the second pan).
-        if (gpuMs < 0 || dead || gen !== drawGen) {
+        if (syncDeviceLost() || gpuMs < 0 || dead || gen !== drawGen) {
           return;
         }
 
@@ -1534,8 +1760,11 @@
         }
         const hxCommitted = Math.abs(toNumber(bd(snap.hx)));
         if (Number.isFinite(hxCommitted) && hxCommitted > 0) prevHx = hxCommitted;
-        // Commit iters only after a finished frame so footer ↔ URL stay aligned.
-        if (!sameView) prevAuto = autoBase;
+        // Finished frame is the committed auto seed for the next zoom-in.
+        if (!sameView) {
+          prevAuto = autoBase;
+          committedAuto = autoBase;
+        }
         if (hashItersThisDraw != null) {
           if (autoBase > 0) {
             const raw = hashItersThisDraw / autoBase;
@@ -1561,7 +1790,7 @@
               width: buf.width,
               height: buf.height,
               maxIters: imax,
-              mode: showMode,
+              algo: showAlgo,
               cpuMs: cpuMs | 0,
               gpuMs: gpuMs | 0,
               gpuTimer: lastStepGpuTimerMs,
@@ -1575,8 +1804,12 @@
         showTiming = formatTiming(cpuMs, gpuMs);
         persistUrl({ replace: true });
       } catch (err) {
-        const msg = String(err && err.message ? err.message : err);
-        if (/is lost|DeviceLost|device lost/i.test(msg) || (renderer && renderer.lost)) {
+        const msg = gpuErrorText(err);
+        if (isGpuStorageError(err)) {
+          markGpuStorageLimit(msg);
+          return;
+        }
+        if (isGpuLostError(err) || (renderer && renderer.lost)) {
           markDeviceLost(renderer && renderer.lostReason ? renderer.lostReason : msg);
           return;
         }
@@ -1585,6 +1818,7 @@
       } finally {
         drawInFlight = false;
         computeTileInFlight = false;
+        syncDeviceLost();
         if (
           !dead
           && !deviceLostMarked
@@ -1619,7 +1853,7 @@
     }
 
     function presentLoop(now) {
-      if (dead || deviceLostMarked || !renderer || renderer.lost) {
+      if (syncDeviceLost() || dead || deviceLostMarked || !renderer) {
         presentRaf = 0;
         return;
       }
@@ -1637,6 +1871,7 @@
     function commitAimChrome(opts = {}) {
       const force = !interactiveWarp || !!opts.push || !!opts.replace;
       syncLocLabels(aim, force);
+      previewBudget();
       if (opts.push || opts.replace) persistUrl(opts);
       // Stale cache key would make the next draw look like sameView incorrectly.
       cachedAimKey = null;
@@ -2558,8 +2793,10 @@
         coloring,
         digits: currentDigits(),
         iters: prevIters,
-        mode: showMode,
-        tinyz: useTinyZ,
+        // Omit algo= in auto algo; only preserve algo= when explicitly forced in URL.
+        algo: (algoPinned || lockAlgo) ? showAlgo : null,
+        tinyz: tinyzForce,
+        fgpu: fgpuForce,
         push: !!opts.push,
         aspect: viewAspect(),
       });
@@ -2629,12 +2866,15 @@
       lastDrawnKey = '';
 
       aim = goHomeAim();
-      modePinned = false;
-      showMode = 'PT';
-      tinyzPinned = false;
+      algoPinned = false;
+      showAlgo = 'PT';
+      tinyzForce = null;
+      fgpuForce = null;
       useTinyZ = false;
+      refreshShowFloat(aim.hx, aim.hy, useTinyZ);
       prevIters = MIN_ITERS;
       prevAuto = MIN_ITERS;
+      committedAuto = MIN_ITERS;
       itersMult = ITERS_MULT_DEFAULT;
       pendingHashIters = null;
       exportItersExact = null;
@@ -2676,12 +2916,15 @@
           needsDraw = !!renderer;
           lastDrawnKey = '';
           aim = goHomeAim();
-          modePinned = false;
-          showMode = 'PT';
-          tinyzPinned = urlRequestsTinyZ();
-          useTinyZ = tinyzPinned;
+          algoPinned = false;
+          showAlgo = 'PT';
+          tinyzForce = urlTinyZOverride();
+          fgpuForce = urlFgpuOverride();
+          useTinyZ = resolveTinyZ(aim.hx, aim.hy, tinyzForce);
+          refreshShowFloat(aim.hx, aim.hy, useTinyZ);
           prevIters = MIN_ITERS;
           prevAuto = MIN_ITERS;
+          committedAuto = MIN_ITERS;
           itersMult = ITERS_MULT_DEFAULT;
           pendingHashIters = null;
           exportItersExact = null;
@@ -2720,16 +2963,19 @@
         exportItersExact = null;
         pendingHashIters = null;
         itersMult = ITERS_MULT_DEFAULT;
+        previewBudget();
       }
-      if (lockMode || hashHasMode(location.hash)) {
-        modePinned = !lockMode;
-        showMode = next.mode === 'BLA' ? 'BLA' : 'PT';
+      if (lockAlgo || hashHasAlgo(location.hash)) {
+        algoPinned = !lockAlgo;
+        showAlgo = next.algo || 'PT';
       } else {
-        modePinned = false;
-        showMode = shouldAutoBla(next.hx) ? 'BLA' : 'PT';
+        algoPinned = false;
+        showAlgo = autoAlgoForView(next.hx, next.iters || 0);
       }
-      tinyzPinned = urlRequestsTinyZ();
-      useTinyZ = tinyzPinned || shouldAutoTinyZ(next.hx, next.hy);
+      tinyzForce = urlTinyZOverride();
+      fgpuForce = urlFgpuOverride();
+      useTinyZ = resolveTinyZ(next.hx, next.hy, tinyzForce);
+      refreshShowFloat(next.hx, next.hy, useTinyZ);
       prevPhi = null;
       cachedOrigin = null;
       cachedAimKey = null;
@@ -2751,7 +2997,7 @@
       } else {
         itersMult = Math.max(Math.pow(ITER_STEP, -24), itersMult / ITER_STEP);
       }
-      const next = Math.max(MIN_ITERS, Math.min(MAX_ITERS, Math.round(prevAuto * itersMult)));
+      const next = Math.max(MIN_ITERS, Math.round(prevAuto * itersMult));
       prevIters = next;
       showIters = next;
       persistUrl({ replace: true });
@@ -2799,15 +3045,13 @@
           renderer.destroy();
           return;
         }
+        refreshShowFloat(aim.hx, aim.hy, useTinyZ);
         await applyColoring(coloring);
         if (dead) {
           renderer.destroy();
           return;
         }
-        renderer.device.lost.then((info) => {
-          if (dead) return;
-          markDeviceLost((info && info.message) || 'GPU device lost');
-        });
+        watchDeviceLost(renderer);
         presentRaf = requestAnimationFrame(presentLoop);
         scheduleDraw();
       } catch (err) {
@@ -2877,7 +3121,7 @@
         <div class="gpu-lost-panel">
           <h2 id="gpu-lost-title" class="gpu-lost-title">{gpuLostTitle}</h2>
           <p class="gpu-lost-body">{gpuLostBody}</p>
-          {#if gpuLostMessage && gpuLostMessage !== 'GPU device lost'}
+          {#if gpuLostMessage && gpuLostMessage !== 'GPU device lost' && gpuLostMessage !== gpuLostBody}
             <p class="gpu-lost-detail">{gpuLostMessage}</p>
           {/if}
           <button

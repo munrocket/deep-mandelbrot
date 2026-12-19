@@ -11,7 +11,7 @@ import {
   bd,
   rounding,
   digitsForScale,
-} from '../../src/deepzoom/bd.js';
+} from '../../src/deepzoom/float.js';
 import { mandelbrotLognu } from '../../src/deepzoom/reference.js';
 import { EXPORT_W, EXPORT_H, stretchGray } from '../e2e/packing.mjs';
 

@@ -1,11 +1,16 @@
 /**
- * Deep zoom Mandelbrot: BigDecimal reference → WebGPU storage buffer,
- * perturbation + BLA (GPU). Series approximation is intentionally omitted.
+ * Deep zoom Mandelbrot: BigDecimal/Double reference → WebGPU storage buffer,
+ * perturbation + Linear BLA (24 B) + Quadratic BQA (32 B).
+ * Series approximation is intentionally omitted.
  */
 export {
+  Double, Triple, Quad, FixedPoint, DD_MAX_DIGITS, TD_MAX_DIGITS, QD_MAX_DIGITS,
+  float, createFloat, csqrAdd,
+  getFloatMode, setFloatMode, backendTierFor, useDoubleFor, useTripleFor, useQuadFor,
+  frexp, deltaDivScale,
   bd, rounding, digitsForScale, toNumber, negLog10Abs,
   add, sub, mul, div, trimToDigits, bdFrexp, bdDeltaDivScale,
-} from './bd.js';
+} from './float.js';
 export { searchOriginNewtonRaphson, autoIterations } from './search.js';
 export {
   originFromScoutPixel,
@@ -13,12 +18,29 @@ export {
   pendingWinnerStillDeep,
 } from './scout.js';
 
-import { bd, sub, div, rounding, digitsForScale, toNumber, trimToDigits, bdFrexp, cmp } from './bd.js';
-import { computeReference, extendReference, packOrbitArray, itersForScale } from './reference.js';
-import { buildBLA, packBLABuffer } from './bla.js';
+import { ZERO, bd, sub, div, rounding, digitsForScale, toNumber, trimToDigits, bdFrexp, cmp } from './float.js';
+import {
+  computeReference,
+  extendReference,
+  packOrbitArray,
+  findPeriodicNucleus,
+  detectRunningMinPeriods,
+} from './reference.js';
+import { buildBLA, buildBQA, packBLABuffer, skipBufferAlgo } from './perturbation.js';
 import { EXTENDED_SCALE_THRESHOLD, F32EI_DEPTH_THRESHOLD } from './shaders.wgsl.js';
 
-/** Cache key for reusable reference orbit + BLA (view offsets recomputed separately). */
+export {
+  computeReference,
+  extendReference,
+  findPeriodicNucleus,
+  detectRunningMinPeriods,
+  buildBLA,
+  buildBQA,
+  packBLABuffer,
+  skipBufferAlgo,
+};
+
+/** Cache key for reusable reference orbit + skip table (view offsets recomputed separately). */
 export function preparedCacheKey(origin, digits) {
   // Use BD strings — bare toNumber(origin) collapses distinct ultra-deep centers.
   // maxIters is not part of the key: higher budgets extend the cached orbit.
@@ -26,31 +48,35 @@ export function preparedCacheKey(origin, digits) {
 }
 
 /**
- * BLA validity ε — f32 mantissa: 2^-24.
+ * Skip-table validity ε — f32 mantissa: 2^-24.
  * (No depth ladder; number-type ε, not zoom-dependent.)
  */
 export function blaEpsForScale(_hx) {
   return Math.pow(2, -24);
 }
 
-/** BLA minLevel: skip level 0 (1-step skips); verified 0% mask / 0 MAE via test:bla-eps. */
+/** Skip-table minLevel: omit level 0 (1-step skips); verified 0% mask / 0 MAE via test:bla-eps. */
 export function blaMinLevelForScale(_hx) {
   return 1;
 }
 
 /**
- * Auto-BLA when view |c| is small enough for skips to amortize O(M) table build.
- * Single-step R ≈ ε|A| − |c|/|A|; shallow |c| kills radii.
- * Depth gate (~L≥20), not iter budget — matches Very Plotter scale auto-BLA.
- * See README: Thompson BLA, Very Plotter.
+ * Automatic tiered shader algo thresholds (used whenever URL omits `algo=`):
+ *   - scale <= 1e-151 (or sub-f64) → 'BLA' (24 B linear; upper levels saturate Q in f32)
+ *   - scale <= 1e-20 OR (imax >= 100k & scale <= 1e-10) → 'BQA' (32 B quadratic)
+ *   - otherwise → 'PT' (pure perturbation, no skip table overhead)
  */
 export const AUTO_BLA_SCALE = 1e-20;
+export const AUTO_BQA_SCALE = 1e-20;
+export const AUTO_BQA_HIGH_ITER_SCALE = 1e-10;
+export const AUTO_BQA_HIGH_ITER_MIN = 100000;
+export const AUTO_LINEAR_BLA_SCALE = F32EI_DEPTH_THRESHOLD;
 
 /**
  * Auto tiny-Z once the larger half-extent hits the f32ei depth gate (1e-151).
  * Matches f32ei activation so f32eh never needs tiny-Z variants; l8 (1e-180)
  * and l9 (1e-220) pack |Z| < 2^-124 automatically, while shallower views stay
- * on lean plain shaders unless the URL has tinyz.
+ * on lean plain shaders unless tinyz is forced on.
  */
 export const TINYZ_AUTO_SCALE = F32EI_DEPTH_THRESHOLD;
 
@@ -64,38 +90,68 @@ export function viewHalfExtent(hx, hy = hx) {
   return Math.max(halfExtent(hx), halfExtent(hy), 1e-300);
 }
 
-/** True when zoom alone should turn tiny-Z on and write it into the URL. */
+/** True when zoom alone should turn tiny-Z on. Auto algo does not write the URL. */
 export function shouldAutoTinyZ(hx, hy = hx) {
   return viewHalfExtent(hx, hy) <= TINYZ_AUTO_SCALE;
 }
 
 /**
  * Pack the tiny-Z orbit encoding. Only in extended scale (the plain f32
- * shader would misread the packed words). `forced` is the URL flag.
+ * shader would misread the packed words).
+ * `forced`: `true` pins on, `false` pins off, `null`/`undefined` follows auto.
  */
-export function wantTinyZPack(hx, hy = hx, forced = false) {
+export function wantTinyZPack(hx, hy = hx, forced = null) {
   const s = viewHalfExtent(hx, hy);
   if (!(s > 0) || s >= EXTENDED_SCALE_THRESHOLD) return false;
-  return !!forced || s <= TINYZ_AUTO_SCALE;
+  if (forced === false) return false;
+  if (forced === true) return true;
+  return s <= TINYZ_AUTO_SCALE;
 }
 
-/** @param hx view half-width (number or BigDecimal) */
-export function shouldAutoBla(hx) {
+/**
+ * Tiered automatic shader selection when URL does not explicitly pin `algo=`.
+ * @param hx view half-width (number or BigDecimal)
+ * @param {number} [imax=0] active iteration budget
+ * @returns {'PT' | 'BLA' | 'BQA'}
+ */
+export function autoAlgoForView(hx, imax = 0) {
   const x = typeof hx === 'number' ? null : bd(hx);
   const s = Math.abs(typeof hx === 'number' ? hx : toNumber(x));
-  if (Number.isFinite(s) && s > 0) return s <= AUTO_BLA_SCALE;
-  // Nonzero half-extent that flushed to 0 in f64 is deeper than 1e-20.
-  return !!(x && x.bigint !== 0n);
+  if (Number.isFinite(s) && s > 0) {
+    if (s <= AUTO_LINEAR_BLA_SCALE) return 'BLA';
+    if (s <= AUTO_BQA_SCALE) return 'BQA';
+    if (imax >= AUTO_BQA_HIGH_ITER_MIN && s <= AUTO_BQA_HIGH_ITER_SCALE) return 'BQA';
+    return 'PT';
+  }
+  // Nonzero half-extent that flushed to 0 in f64 (~1e-324) is ultra-deep → linear BLA.
+  return (x && !x.isZero()) ? 'BLA' : 'PT';
+}
+
+/** Backwards-compatible predicate: true whenever auto algo uses a skip table (BLA or BQA). */
+export function shouldAutoBla(hx, imax = 0) {
+  return autoAlgoForView(hx, imax) !== 'PT';
+}
+
+/** Normalize requested shader algo from opts (`algo` takes precedence over legacy `useBla`). */
+function resolveRequestedAlgo(opts, maxIters) {
+  let m = null;
+  if (typeof opts.algo === 'string') {
+    const u = opts.algo.toUpperCase();
+    if (u === 'PT' || u === 'BLA' || u === 'BQA') m = u;
+  }
+  if (!m) {
+    m = opts.useBla === true ? 'BQA' : 'PT';
+  }
+  return maxIters >= 4096 ? m : 'PT';
 }
 
 /** True when a nonzero half-extent flushed to 0 in f64 (~1e-324). */
 function scaleBelowF64(xBd, n) {
-  return xBd.bigint !== 0n && !(n !== 0 && Number.isFinite(n));
+  return !xBd.isZero() && !(n !== 0 && Number.isFinite(n));
 }
 
 function absBd(x) {
-  if (x.bigint >= 0n) return x;
-  return { bigint: -x.bigint, divex: x.divex, sig: x.sig };
+  return cmp(x, ZERO) >= 0 ? x : x.abs();
 }
 
 /**
@@ -175,12 +231,15 @@ function viewCAbs(view) {
 
 /**
  * Prepare everything needed to draw a deep-zoom view.
- * Main reference defaults to view center (not peak-blob search).
  *
- * Pass `opts.cache` (object with `.entry` / `.key`) to reuse orbit+BLA when
- * origin+digits match; only view offsets are refreshed. Higher maxIters
- * extends the cached orbit. BLA is rebuilt if view |c| grows beyond the
- * cAbs used to build the cached table.
+ * Pass `opts.algo` (`'PT' | 'BLA' | 'BQA'`) to select the skip-table builder:
+ *   - `'PT'`  → `bla = null, blaBuffer = null`
+ *   - `'BLA'` → `buildBLA` (24 B/entry linear table, header tag 1)
+ *   - `'BQA'` → `buildBQA` (32 B/entry quadratic table, header tag 2)
+ *
+ * Pass `opts.cache` (object with `.entry` / `.key`) to reuse orbit+skip table when
+ * origin+digits match; only view offsets are refreshed. Higher maxIters extends
+ * the cached orbit; algo switches reuse the cached orbit and rebuild only the table.
  *
  * @param {{ x, y, hx, hy }} aim
  * @param {number} maxIters  reference + GPU iteration budget
@@ -188,42 +247,53 @@ function viewCAbs(view) {
 export function prepareView(aim, maxIters, opts = {}) {
   const scale = bd(aim.hx);
   const digits = opts.digits != null ? opts.digits : digitsForScale(scale);
+  const wantAlgo = resolveRequestedAlgo(opts, maxIters);
 
   let origin;
-  if (opts.origin) {
+  const precomputedRef = opts.precomputedRef || null;
+  const cache = opts.cache || null;
+  const rawOriginKey = opts.origin ? preparedCacheKey(opts.origin, digits) : null;
+  const keepPeriodicOrigin = !!(
+    opts.origin && (
+      (precomputedRef && precomputedRef.periodic)
+      || (cache && cache.entry && cache.entry.ref && cache.entry.ref.periodic && cache.key === rawOriginKey)
+    )
+  );
+  if (keepPeriodicOrigin) {
+    // Keep full precision of periodic nucleus origin so Z_P = 0 stays exact.
+    origin = { x: bd(opts.origin.x), y: bd(opts.origin.y) };
+  } else if (opts.origin) {
     origin = { x: trimToDigits(opts.origin.x, digits), y: trimToDigits(opts.origin.y, digits) };
   } else {
     origin = { x: trimToDigits(aim.x, digits), y: trimToDigits(aim.y, digits) };
   }
 
-  const key = preparedCacheKey(origin, digits);
-  const cache = opts.cache || null;
+  const key = keepPeriodicOrigin ? rawOriginKey : preparedCacheKey(origin, digits);
   const cacheMatch = !!(cache && cache.key === key && cache.entry);
   const cachedRef = cacheMatch ? cache.entry.ref : null;
-  const needExtend = !!(cachedRef && maxIters > cachedRef.M
+  const needExtend = !!(cachedRef && !cachedRef.periodic && maxIters > cachedRef.M
     && cachedRef.M >= (cache.entry.maxIters | 0));
+  const viewDigits = keepPeriodicOrigin ? Math.max(digits + 10, 34) : digits;
   const viewEarly = cacheMatch
-    ? viewFromAim(aim, cache.entry.origin, digits)
+    ? viewFromAim(aim, cache.entry.origin, viewDigits)
     : null;
   const cAbsEarly = viewEarly
     ? (opts.blaCAbs != null ? opts.blaCAbs : viewCAbs(viewEarly))
     : null;
-  // Reuse orbit+BLA only when |c| bound has not grown past the baked cAbs
-  // and the cached orbit is already long enough (no extend needed).
   const wantTinyZEarly = viewEarly
-    ? wantTinyZPack(viewEarly.hx, viewEarly.hy, opts.tinyz === true)
+    ? wantTinyZPack(viewEarly.hx, viewEarly.hy, opts.tinyz)
     : false;
   const tinyZModeOk = !(cachedRef && cachedRef.tinyZ && cachedRef.tinyZ.size > 0
     && wantTinyZEarly !== !!(cache.entry.orbit && cache.entry.orbit.hasTinyZ));
-  if (viewEarly && cAbsEarly != null && !needExtend && tinyZModeOk) {
+  if (viewEarly && cAbsEarly != null && !needExtend && tinyZModeOk && !precomputedRef) {
     const baked = cache.entry.blaCAbs ?? 0;
     const cAbsOk = !(cAbsEarly > baked * 1.25);
-    const wantBla = opts.useBla === true && maxIters >= 4096;
-    const cachedBla = !!(cache.entry.blaBuffer && cache.entry.bla);
-    // Honor PT↔BLA toggles even on orbit cache hits.
-    if (cAbsOk && wantBla === cachedBla) {
+    const cachedAlgo = cache.entry.algo || (cache.entry.bla ? (cache.entry.bla.algo || 'BQA') : 'PT');
+    // Honor PT↔BLA↔BQA algo switches even on orbit cache hits.
+    if (cAbsOk && wantAlgo === cachedAlgo) {
       return {
         ...cache.entry,
+        algo: wantAlgo,
         view: viewEarly,
         digits,
         maxIters,
@@ -232,9 +302,10 @@ export function prepareView(aim, maxIters, opts = {}) {
         blaMs: 0,
       };
     }
-    if (cAbsOk && !wantBla && cachedBla) {
+    if (cAbsOk && wantAlgo === 'PT' && cachedAlgo !== 'PT') {
       return {
         ...cache.entry,
+        algo: 'PT',
         bla: null,
         blaBuffer: null,
         view: viewEarly,
@@ -245,53 +316,88 @@ export function prepareView(aim, maxIters, opts = {}) {
         blaMs: 0,
       };
     }
-    // Same origin/orbit, but rebuild BLA with a larger cAbs / first-time BLA below.
+    // Same origin/orbit, but rebuild skip table for a different algo or larger cAbs below.
   }
 
   const t0 = performance.now();
   let ref;
   let orbit;
   let refMs;
-  const cacheHitRef = !!(cachedRef && !needExtend);
+  let finalKey = key;
+  let finalViewDigits = viewDigits;
+  let finalViewEarly = viewEarly;
+  const cacheHitRef = !!(cachedRef && !needExtend && !precomputedRef);
   if (cacheHitRef) {
-    // Orbit still valid; only BLA radii need a tighter |c| bound.
+    // Orbit still valid; only skip table needs rebuild for new algo / tighter |c| bound.
     ref = cachedRef;
     orbit = cache.entry.orbit;
     refMs = 0;
+  } else if (precomputedRef) {
+    // Reuse a scout-traced probe orbit (extend if it survived to probeCap < maxIters).
+    if (!precomputedRef.periodic && maxIters > precomputedRef.M && precomputedRef.M >= (opts.precomputedBudget || precomputedRef.M)) {
+      ref = extendReference(precomputedRef, maxIters, { escapeR2: opts.escapeR2 });
+      refMs = performance.now() - t0;
+    } else {
+      ref = precomputedRef;
+      refMs = 0;
+    }
   } else if (needExtend) {
     ref = extendReference(cachedRef, maxIters, { escapeR2: opts.escapeR2 });
     refMs = performance.now() - t0;
   } else {
-    ref = computeReference(origin.x, origin.y, maxIters, {
-      digits,
-      scale,
-      escapeR2: opts.escapeR2,
-    });
+    const nucleusBudget = opts.tryNucleusIters != null ? opts.tryNucleusIters : maxIters;
+    const probeCap = Math.min(maxIters, 65536);
+    const shouldProbeNucleus = nucleusBudget >= 65536 && digits <= 160 && probeCap >= 16384;
+    if (shouldProbeNucleus) {
+      const probe = computeReference(origin.x, origin.y, probeCap, {
+        digits,
+        scale,
+        escapeR2: opts.escapeR2,
+      });
+      let nuc = null;
+      if (probe.M >= probeCap) {
+        nuc = findPeriodicNucleus(origin, aim, probe, digits, nucleusBudget);
+      }
+      if (nuc) {
+        origin = nuc.origin;
+        ref = nuc.ref;
+        finalKey = preparedCacheKey(origin, digits);
+        finalViewDigits = Math.max(digits + 10, 34);
+        finalViewEarly = null;
+      } else if (probe.M >= probeCap && maxIters > probeCap) {
+        ref = extendReference(probe, maxIters, { escapeR2: opts.escapeR2 });
+      } else {
+        ref = probe;
+      }
+    } else {
+      ref = computeReference(origin.x, origin.y, maxIters, {
+        digits,
+        scale,
+        escapeR2: opts.escapeR2,
+      });
+    }
     refMs = performance.now() - t0;
   }
   const t1 = performance.now();
 
-  const view = viewEarly || viewFromAim(aim, origin, digits);
+  const view = finalViewEarly || viewFromAim(aim, origin, finalViewDigits);
   const cAbs = opts.blaCAbs != null ? opts.blaCAbs : viewCAbs(view);
   const blaEps = opts.blaEps != null ? opts.blaEps : blaEpsForScale(view.hx);
 
-  // BLA is opt-in (PT default). ε / minLevel: 2^-24, level 0.
-  // Build BLA before packing the orbit so Z[] stays cache-hot.
-  const useBla = opts.useBla === true && maxIters >= 4096;
+  // Build skip table before packing the orbit so Z[] stays cache-hot.
   const blaMinLevel = opts.blaMinLevel != null
     ? opts.blaMinLevel
     : blaMinLevelForScale(view.hx);
-  const bla = useBla
-    ? buildBLA(ref, {
-        eps: blaEps,
-        cAbs,
-        minLevel: blaMinLevel,
-      })
-    : null;
+  let bla = null;
+  if (wantAlgo === 'BQA') {
+    bla = buildBQA(ref, { eps: blaEps, cAbs, minLevel: blaMinLevel });
+  } else if (wantAlgo === 'BLA') {
+    bla = buildBLA(ref, { eps: blaEps, cAbs, minLevel: blaMinLevel });
+  }
   const blaBuffer = bla ? packBLABuffer(bla) : null;
   const t2 = performance.now();
 
-  const wantTinyZ = wantTinyZPack(view.hx, view.hy, opts.tinyz === true);
+  const wantTinyZ = wantTinyZPack(view.hx, view.hy, opts.tinyz);
   const needRepack = cacheHitRef
     && !!(ref.tinyZ && ref.tinyZ.size > 0)
     && (wantTinyZ !== !!(orbit && orbit.hasTinyZ));
@@ -300,6 +406,7 @@ export function prepareView(aim, maxIters, opts = {}) {
   }
 
   const entry = {
+    algo: wantAlgo,
     origin,
     ref,
     bla,
@@ -316,7 +423,7 @@ export function prepareView(aim, maxIters, opts = {}) {
   };
 
   if (cache) {
-    cache.key = key;
+    cache.key = finalKey;
     cache.entry = entry;
   }
 

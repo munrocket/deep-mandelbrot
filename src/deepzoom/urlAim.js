@@ -1,18 +1,31 @@
 /**
- * Persist view aim + coloring + iters + mode in the URL hash:
- *   #x=…&y=…&scale=…&phi=…&c=stripe&iters=…&mode=bla&tinyz=1
+ * Persist view aim + coloring + iters + optional forced algo in the URL hash:
+ *   #x=…&y=…&scale=…&phi=…&c=stripe&iters=…&algo=bqa&tinyz=1&fgpu=f32ei
  * scale is half-width. Aspect (hy) is fixed on draw.
- * Default view (-0.75, 0, min(hx,hy)=2, smooth, PT, no tinyz) → empty hash.
+ * Default view (-0.75, 0, min(hx,hy)=2, smooth, auto algo, no tinyz) → empty hash.
  * Half-extents use min: hx = 2·max(1,aspect) so the set fits any aspect.
- * Interactive auto-BLA is scale-based (|hx| ≤ 1e-20); hash mode= pins the choice.
- * tinyz is off unless the URL has it (forced) or the view is deep enough that
- * the app writes hash tinyz=1 last. A legacy ?tinyz is read once, then moved
- * into that hash param.
+ *
+ * Algo routing:
+ *   - By default (auto algo), `algo=` is OMITTED from the URL hash and chosen
+ *     automatically by `autoAlgoForView(hx, imax)` (`PT`, `BQA`, or `BLA`).
+ *   - When `#algo=pt`, `#algo=bla`, or `#algo=bqa` is explicitly present in the
+ *     URL hash, that exact shader is pinned and preserved in the URL.
+ *
+ * tinyz routing:
+ *   - By default, `tinyz=` is OMITTED and the renderer turns tiny-Z on
+ *     automatically past the f32ei depth gate.
+ *   - `#tinyz=1` forces tiny-Z on; `#tinyz=0` forces it off. Both stay in the URL.
+ *   - A legacy `?tinyz` / `?tinyz=0` is read once, then moved into the hash.
+ *
+ * fgpu routing:
+ *   - By default, `fgpu=` is OMITTED and the renderer picks f32 / f32eh / f32ei
+ *     from zoom depth (and shader-f16 availability).
+ *   - `#fgpu=f32`, `#fgpu=f32eh`, or `#fgpu=f32ei` pins that GPU float tier
+ *     and stays in the URL.
  */
-import { bd, BD0, add, rounding, digitsForScale, toNumber } from './bd.js';
+import { bd, ZERO, add, rounding, digitsForScale, toNumber } from './float.js';
 import { DEFAULT_COLORING, resolveColoring } from './color.wgsl.js';
 
-const DEFAULT_MODE = 'PT';
 const DEFAULT_X = '-0.75';
 const DEFAULT_Y = '0';
 /** min(hx, hy) on cold start / reset — whole Mandelbrot visible. */
@@ -31,30 +44,89 @@ function normalizeColoring(v) {
   return resolveColoring(v).id;
 }
 
-function normalizeMode(v) {
-  const s = String(v || '').toUpperCase();
-  return s === 'BLA' ? 'BLA' : DEFAULT_MODE;
+/** Normalize an algo string to `'PT' | 'BLA' | 'BQA'`, or `null` when absent. */
+export function normalizeAlgo(v) {
+  if (v == null || v === '') return null;
+  const s = String(v).trim().toUpperCase();
+  if (s === 'BQA') return 'BQA';
+  if (s === 'BLA') return 'BLA';
+  if (s === 'PT') return 'PT';
+  return 'PT';
 }
 
-/** True when the hash explicitly sets mode= (vs absent → auto by scale). */
-export function hashHasMode(hash) {
+/** True when the hash explicitly sets algo= (vs absent → automatic tiered algo). */
+export function hashHasAlgo(hash) {
   const raw = String(hash || '').replace(/^#/, '');
   if (!raw) return false;
   try {
-    return new URLSearchParams(raw).has('mode');
+    return new URLSearchParams(raw).has('algo');
   } catch {
     return false;
   }
 }
 
-/** True when the hash explicitly sets tinyz (presence forces the tiny-Z path). */
+/**
+ * Parse an explicit tinyz flag.
+ * Absent → `null` (auto). `1` / empty / true → on. `0` / false → off.
+ * @returns {boolean|null}
+ */
+export function parseTinyZFlag(raw) {
+  if (raw == null) return null;
+  const s = String(raw).trim().toLowerCase();
+  if (s === '0' || s === 'false' || s === 'no' || s === 'off') return false;
+  return true;
+}
+
+/** Explicit tinyz override from a hash or query string, or `null` when omitted. */
+export function tinyZOverrideFromParams(params) {
+  if (!params || typeof params.has !== 'function' || !params.has('tinyz')) return null;
+  return parseTinyZFlag(params.get('tinyz'));
+}
+
+/** True when the hash explicitly sets tinyz= (on or off). */
 export function hashHasTinyZ(hash) {
+  return hashTinyZOverride(hash) != null;
+}
+
+/** @returns {boolean|null} */
+export function hashTinyZOverride(hash) {
   const raw = String(hash || '').replace(/^#/, '');
-  if (!raw) return false;
+  if (!raw) return null;
   try {
-    return new URLSearchParams(raw).has('tinyz');
+    return tinyZOverrideFromParams(new URLSearchParams(raw));
   } catch {
-    return false;
+    return null;
+  }
+}
+
+/** Hash override, else legacy `?tinyz`. @returns {boolean|null} */
+export function readTinyZOverride(hash, search) {
+  const fromHash = hashTinyZOverride(hash);
+  if (fromHash != null) return fromHash;
+  try {
+    return tinyZOverrideFromParams(new URLSearchParams(String(search || '').replace(/^\?/, '')));
+  } catch {
+    return null;
+  }
+}
+
+/** Normalize a GPU float pin to `'f32' | 'f32eh' | 'f32ei'`, or `null` when absent/invalid. */
+export function normalizeFgpu(v) {
+  if (v == null || v === '') return null;
+  const s = String(v).trim().toLowerCase();
+  if (s === 'f32' || s === 'f32eh' || s === 'f32ei') return s;
+  return null;
+}
+
+/** Explicit fgpu override from a hash, or `null` when omitted / invalid. */
+export function hashFgpuOverride(hash) {
+  const raw = String(hash || '').replace(/^#/, '');
+  if (!raw) return null;
+  try {
+    const p = new URLSearchParams(raw);
+    return p.has('fgpu') ? normalizeFgpu(p.get('fgpu')) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -92,7 +164,7 @@ function formatScientific(plain) {
 
 /** x/y at the active significant-digit budget. */
 export function formatXY(v, digits) {
-  const rounded = add(bd(v), BD0, rounding(digits));
+  const rounded = add(bd(v), ZERO, rounding(digits));
   const plain = rounded.toString();
   const n = toNumber(rounded);
   // Small ordinates (this view's Y ~ 3e-22) otherwise print a long run of leading zeros.
@@ -129,20 +201,25 @@ function parseIters(raw) {
   if (raw == null || raw === '') return null;
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 1) return null;
-  return Math.min(10000000, Math.max(1, Math.floor(n)));
+  return Math.max(1, Math.floor(n));
 }
 
 /**
+ * Serialize view state to hash params (without leading `#`).
+ * `algo` is ONLY emitted when explicitly passed (pinned via URL `#algo=pt|bla|bqa`);
+ * passing `algo: null` / omitting `algo` keeps the URL clean for automatic algo.
+ *
  * @param aim
- * @param {{ coloring?: string, digits?: number, iters?: number|null, mode?: string, tinyz?: boolean, aspect?: number, push?: boolean }} [opts]
+ * @param {{ coloring?: string, digits?: number, iters?: number|null, algo?: string|null, tinyz?: boolean|null, fgpu?: string|null, aspect?: number, push?: boolean }} [opts]
  * @returns {string} query without `#`; empty string for the default home view
  */
 export function serializeAim(aim, {
   coloring = DEFAULT_COLORING,
   digits,
   iters = null,
-  mode = DEFAULT_MODE,
-  tinyz = false,
+  algo = null,
+  tinyz = null,
+  fgpu = null,
   aspect,
 } = {}) {
   const dig = Math.max(2, digits != null ? (digits | 0) : digitsForScale(aim.hx));
@@ -151,7 +228,8 @@ export function serializeAim(aim, {
   const ss = formatScalePhi(aim.hx);
   const phi = Number(aim.phi) || 0;
   const c = normalizeColoring(coloring);
-  const m = normalizeMode(mode);
+  const m = normalizeAlgo(algo); // null unless explicitly pinned
+  const g = normalizeFgpu(fgpu); // null unless explicitly pinned
   const i = iters != null && Number.isFinite(iters) ? Math.floor(iters) : null;
 
   const asp = aspect > 0 && Number.isFinite(aspect)
@@ -161,17 +239,17 @@ export function serializeAim(aim, {
       : 1);
   const homeScale = formatScalePhi(defaultHomeHx(asp));
 
-  // Home view with default/absent iters → no hash.
+  // Home view with default/absent iters & unpinned algo → no hash.
   const isDefaultHome =
     xs === DEFAULT_X
     && ys === DEFAULT_Y
     && (ss === homeScale || ss === formatScalePhi(DEFAULT_SCALE_MIN))
     && phi === 0
     && c === DEFAULT_COLORING
-    && m === DEFAULT_MODE
+    && m == null
     && (i == null || i === 2048);
 
-  if (isDefaultHome && !tinyz) return '';
+  if (isDefaultHome && tinyz == null && g == null) return '';
 
   const p = new URLSearchParams();
   p.set('x', xs);
@@ -180,12 +258,17 @@ export function serializeAim(aim, {
   if (phi !== 0) p.set('phi', formatScalePhi(phi));
   if (c !== DEFAULT_COLORING) p.set('c', c);
   if (i != null) p.set('iters', String(i));
-  if (m !== DEFAULT_MODE) p.set('mode', 'bla');
-  if (tinyz) p.set('tinyz', '1');
+  // Only serialize algo= when explicitly pinned; auto algo leaves URL clean.
+  if (m != null) p.set('algo', m.toLowerCase());
+  // Only serialize tinyz= when explicitly pinned; auto tiny-Z leaves URL clean.
+  if (tinyz === true) p.set('tinyz', '1');
+  else if (tinyz === false) p.set('tinyz', '0');
+  // Only serialize fgpu= when explicitly pinned; auto GPU float leaves URL clean.
+  if (g != null) p.set('fgpu', g);
   return p.toString();
 }
 
-/** @returns {null | { x, y, hx, hy, phi: number, coloring: string, iters: number|null, mode: string, tinyz: boolean }} */
+/** @returns {null | { x, y, hx, hy, phi: number, coloring: string, iters: number|null, algo: 'PT'|'BLA'|'BQA'|null, tinyz: boolean|null, fgpu: 'f32'|'f32eh'|'f32ei'|null }} */
 export function parseAim(hash) {
   const raw = String(hash || '').replace(/^#/, '');
   if (!raw) return null;
@@ -211,8 +294,9 @@ export function parseAim(hash) {
       phi,
       coloring: normalizeColoring(p.get('c')),
       iters: parseIters(p.get('iters')),
-      mode: normalizeMode(p.get('mode')),
-      tinyz: p.has('tinyz'),
+      algo: p.has('algo') ? normalizeAlgo(p.get('algo')) : null,
+      tinyz: tinyZOverrideFromParams(p),
+      fgpu: p.has('fgpu') ? normalizeFgpu(p.get('fgpu')) : null,
     };
   } catch {
     return null;
@@ -255,10 +339,11 @@ function locationWithoutQueryTinyZ(hash) {
 
 /**
  * @param aim
- * @param {{ coloring?: string, digits?: number, iters?: number|null, mode?: string, tinyz?: boolean, push?: boolean }} [opts]
+ * @param {{ coloring?: string, digits?: number, iters?: number|null, algo?: string|null, tinyz?: boolean|null, fgpu?: string|null, push?: boolean }} [opts]
  *   push: true → history.pushState (Back/Forward between zooms);
  *         false/omit → replaceState (live pan/wheel without spamming history).
- *   tinyz: true writes hash tinyz=1 last and drops a legacy ?tinyz.
+ *   tinyz: true/false writes hash tinyz=1/0; null/omit leaves auto tiny-Z out of the URL.
+ *   fgpu: 'f32'|'f32eh'|'f32ei' pins the GPU float tier; null/omit leaves auto out of the URL.
  */
 export function writeAimToLocation(aim, opts = {}) {
   if (typeof history === 'undefined' || typeof location === 'undefined') return;
