@@ -13,7 +13,7 @@
 - **Hybrid GPU scout + periodic nucleus detection** — coarse GPU scout finds the deepest pixel, running-minimum period detection + Newton refinement locks exact `Z_P = 0` minibrot nuclei (with zero-waste fallback to the raw scout orbit)
 - **[jampary](https://github.com/munrocket/jampary) CPU arithmetic** — one `Real` API for camera math and arbitrary-precision reference orbits, including scales past \(10^{-1000}\)
 - **Shareable views** — URL hashes encode centre, scale, iterations, and optional forced algo / GPU float (`#algo=pt|bla|bqa`, `#fgpu=f32|f32e`; auto keeps URLs clean)
-- **Interactive controls** — pan/zoom, iteration and digit budgets, colouring modes (smooth, chromo, lollipop, grid, distance, stripe)
+- **Interactive controls** — pan/zoom, iteration and digit budgets, colouring modes (smooth, lollipop, grid, distance, stripe)
 - **Installable PWA** — runs locally in a WebGPU-capable browser
 
 ## How it works
@@ -37,11 +37,24 @@ npm run deploy:commit -- HEAD          # deploy exact commit, leave this folder 
 npm run deploy:commit -- 7aa3274       # deploy that revision from a temp worktree
 ```
 
+## Paper
+
+The BQA technical report lives in `docs/bqa-paper.tex` and compiles to `docs/bqa-paper.pdf`:
+
+```bash
+npm run paper        # one-shot build
+npm run paper:watch  # rebuild on .tex change
+```
+
+The build script auto-detects `latexmk`, `pdflatex`, `xelatex`, `lualatex`, or `tectonic`. If none is installed it prints install instructions and exits non-zero. Auxiliary files are cleaned up after a successful build; set `LATEX_KEEP_AUX=1` to keep them.
+
 ## CI/AI harness
 
 ```bash
 npm run make-screenshots # capture goldens
+npm run make-screenshots -- --algo=all  # BQA + BLA + PT goldens per fixture
 npm run test:e2e         # regression test and BLA↔PT compare
+npm run test:algos       # compare every golden algo against PT
 npm run test:bla         # BLA↔PT compare only (no recapture)
 npm run test:cpu         # compare goldens to CPU BD oracle
 ```

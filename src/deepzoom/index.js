@@ -12,6 +12,7 @@ export {
   originFromScoutPixel,
   shouldUpgradeOrigin,
   pendingWinnerStillDeep,
+  originInView,
 } from './scout.js';
 
 import { clone } from 'jampary';

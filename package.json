@@ -5,6 +5,8 @@
     "css": "node scripts/build-css.js",
     "build": "npm run css && rollup -c && node scripts/inline-css.js",
     "dev": "npm run css && rollup -cw",
+    "paper": "node scripts/build-paper.js",
+    "paper:watch": "node scripts/build-paper.js --watch",
     "start": "node scripts/serve.js",
     "kill": "kill $(lsof -t -i:8443 -i:35729) 2>/dev/null; true",
     "deploy": "node scripts/deploy.js",
@@ -14,8 +16,8 @@
     "test:e2e": "node --experimental-detect-module test/e2e/e2e.mjs",
     "test:timings": "node --experimental-detect-module test/e2e/make-screenshots.mjs --timings",
     "test:bla": "node --experimental-detect-module test/e2e/compare-bla-pt.mjs",
-    "test:cpu": "node --experimental-detect-module test/cpu/check-screenshots.mjs",
-    "test:bla-eps": "node --experimental-detect-module test/cpu/sweep-bla-eps.mjs"
+    "test:algos": "node --experimental-detect-module test/e2e/compare-algos.mjs",
+    "test:cpu": "node --experimental-detect-module test/cpu/check-screenshots.mjs"
   },
   "dependencies": {
     "jampary": "^1.0.5",

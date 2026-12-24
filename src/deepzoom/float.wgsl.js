@@ -32,6 +32,11 @@ fn s_underflows_f32(s: float) -> bool { return s == 0.0; }
 fn s_near_f32_max(s: float) -> bool { return s > 3.4e10; }
 fn s_sq_below_fast_gate(s: float) -> bool { return s < 8.881784e-16; }
 fn s_is_zero(a: float) -> bool { return a == 0.0; }
+// Squaring-underflow predicate: |a| < 2^-63 means a*a flushes to 0 under FTZ, so a
+// zero mag2 cannot distinguish a true zero from a subnormal component.
+fn s_is_zero2(a: float) -> bool {
+  return abs(a) < 1.0842022e-19;
+}
 fn scale_m2(s: float) -> f32 { return s * s; }
 fn scale_e2(s: float) -> i32 { return 0; }
 
@@ -39,10 +44,12 @@ fn delta_r2_key(s: float, w_mag2: f32) -> u32 {
   if (!(w_mag2 > 0.0) || !(s > 0.0)) {
     return 0u;
   }
-  let p = (s * s) * w_mag2;
-  if (p >= 1.1754944e-38 && p < 1e38) {
-    let bits = bitcast<u32>(p) + 2u;
-    return (bits >> 7u) + 0x7f810000u; // (32768 - 127) << 16
+  if (s >= 1.0842022e-19) {
+    let p = (s * s) * w_mag2;
+    if (p >= 1.1754944e-38 && p < 1e38) {
+      let bits = bitcast<u32>(p) + 2u;
+      return (bits >> 7u) + 0x7f810000u; // (32768 - 127) << 16
+    }
   }
   if (w_mag2 > 1e35) {
     return 0xffffffffu;
@@ -235,6 +242,10 @@ fn s_sq_below_fast_gate(s: float) -> bool {
 }
 
 fn s_is_zero(a: float) -> bool {
+  return a.m == 0.0;
+}
+
+fn s_is_zero2(a: float) -> bool {
   return a.m == 0.0;
 }
 

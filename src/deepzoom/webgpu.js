@@ -50,8 +50,7 @@ const WINNER_BYTES = 8;
 const SCOUT_IMAX_CAP = 65535;
 const WIN_ITER_SHIFT = 16;
 const WIN_INDEX_MASK = 0xffff;
-const GBUFFER_FORMAT = 'rgba16float';
-const GBUFFER_BYTES_PER_PIXEL = 8;
+const FALLBACK_GBUFFER_FORMAT = 'rgba16float';
 /** Present: static = one content quad; transition = prev under + screen/coarse over. */
 export const PRESENT_MODE_STATIC = 1;
 export const PRESENT_MODE_TRANSITION = 2;
@@ -126,7 +125,7 @@ function resolveGpuTier(scale, subF64, force = null) {
 }
 
 /**
- * Footer suffix for the active GPU float: `''` (f32) or `'i'` (f32e).
+ * Footer suffix for the active GPU float: `''` (f32) or `'e'` (f32e).
  * Uses the same gates as compute pipeline selection.
  */
 export function gpuFloatSuffix({
@@ -135,7 +134,7 @@ export function gpuFloatSuffix({
   fgpu = null,
 } = {}) {
   const force = fgpu || null;
-  return resolveGpuTier(scale, subF64, force) ? 'i' : '';
+  return resolveGpuTier(scale, subF64, force) ? 'e' : '';
 }
 
 export async function createRenderer(canvas, opts = {}) {
@@ -156,6 +155,11 @@ export async function createRenderer(canvas, opts = {}) {
   if (wantTimestamps && adapter.features.has('timestamp-query')) {
     requiredFeatures.push('timestamp-query');
   }
+  // Enable `rg16float` STORAGE_BINDING + RENDER_ATTACHMENT for lean 2-channel
+  // coloring modes (`smooth`, `stripe`, `distance` → 4 B/px instead of 8 B/px).
+  if (adapter.features.has('texture-formats-tier1')) {
+    requiredFeatures.push('texture-formats-tier1');
+  }
   // Default device caps are 128 MiB storage / 256 MiB buffer. BQA tables are
   // ~32 B × orbit length, so M ≳ 4.19e6 already exceeds 128 MiB and the
   // compute bind fails (black/white canvas). Request the adapter maxima.
@@ -172,6 +176,7 @@ export async function createRenderer(canvas, opts = {}) {
     requiredLimits,
   });
   const hasTimestamps = wantTimestamps && device.features.has('timestamp-query');
+  const hasRg16Storage = device.features.has('texture-formats-tier1');
   let gpuTimestampsEnabled = false;
   let lost = false;
   let lostReason = '';
@@ -259,15 +264,25 @@ export async function createRenderer(canvas, opts = {}) {
     colorSpace = 'srgb';
   }
 
-  let coloringId = resolveColoring(opts.coloring || DEFAULT_COLORING).id;
+  function resolveActiveGbufferFormat(color) {
+    return hasRg16Storage && color.format === 'rg16float'
+      ? 'rg16float'
+      : FALLBACK_GBUFFER_FORMAT;
+  }
+
+  const initialColor = resolveColoring(opts.coloring || DEFAULT_COLORING);
+  let coloringId = initialColor.id;
+  let gbufferFormat = resolveActiveGbufferFormat(initialColor);
+  let gbufferBytesPerPixel = gbufferFormat === 'rg16float' ? 4 : 8;
   let presentPipeline = null;
   let presentClampPipeline = null;
   const computePipelines = new Map();
   const computePipelinePromises = new Map();
 
-  function computePipeKey(id, extended, scout, blaAlgo, tinyz) {
+  function computePipeKey(id, extended, scout, blaAlgo, tinyz, fmt = gbufferFormat) {
     const m = blaAlgo === 'BQA' ? 'q' : (blaAlgo === 'BLA' ? 'b' : 't');
-    return `${id}|${scout ? 's' : 'p'}|${m}|${extended ? 'i' : '0'}|${extended && tinyz ? 'z' : '0'}`;
+    const f = fmt === 'rg16float' ? '2' : '4';
+    return `${id}|${f}|${scout ? 's' : 'p'}|${m}|${extended ? 'i' : '0'}|${extended && tinyz ? 'z' : '0'}`;
   }
 
   async function formatCompilationMsgs(mod) {
@@ -282,26 +297,43 @@ export async function createRenderer(canvas, opts = {}) {
     }
   }
 
-  function presentBindGroupLayout() {
-    return device.createBindGroupLayout({
-      entries: [
+  /**
+   * Present bind group layout. `withTile` adds the tiling source image
+   * (bindings 3/4) for coloring modes that sample `tile_tex`.
+   */
+  function presentBindGroupLayout(withTile = false) {
+    const entries = [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: 'uniform' },
+      },
+      {
+        binding: 1,
+        visibility: GPUShaderStage.FRAGMENT,
+        texture: { sampleType: 'unfilterable-float' },
+      },
+      {
+        binding: 2,
+        visibility: GPUShaderStage.FRAGMENT,
+        sampler: { type: 'non-filtering' },
+      },
+    ];
+    if (withTile) {
+      entries.push(
         {
-          binding: 0,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'uniform' },
-        },
-        {
-          binding: 1,
+          binding: 3,
           visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'unfilterable-float' },
+          texture: { sampleType: 'float' },
         },
         {
-          binding: 2,
+          binding: 4,
           visibility: GPUShaderStage.FRAGMENT,
-          sampler: { type: 'non-filtering' },
+          sampler: { type: 'filtering' },
         },
-      ],
-    });
+      );
+    }
+    return device.createBindGroupLayout({ entries });
   }
 
   async function compilePresentPipeline(id) {
@@ -309,7 +341,7 @@ export async function createRenderer(canvas, opts = {}) {
     device.pushErrorScope('validation');
     const mod = device.createShaderModule({ code: pres.present });
     const layout = device.createPipelineLayout({
-      bindGroupLayouts: [presentBindGroupLayout()],
+      bindGroupLayouts: [presentBindGroupLayout(!!pres.tile)],
     });
     const pipeDesc = (entryPoint) => ({
       layout,
@@ -331,13 +363,14 @@ export async function createRenderer(canvas, opts = {}) {
         + (msgs ? `\n${msgs}` : ''),
       );
     }
-    return { pipe, clampPipe };
+    return { pipe, clampPipe, tile: !!pres.tile };
   }
 
   async function ensureComputePipeline(extended, scout, blaAlgo, tinyz = false) {
     const id = coloringId;
+    const fmt = gbufferFormat;
     const useTz = !!(extended && tinyz);
-    const key = computePipeKey(id, extended, scout, blaAlgo, useTz);
+    const key = computePipeKey(id, extended, scout, blaAlgo, useTz, fmt);
     const existing = computePipelines.get(key);
     if (existing) return existing;
     const inflight = computePipelinePromises.get(key);
@@ -350,6 +383,7 @@ export async function createRenderer(canvas, opts = {}) {
         scout,
         algo: blaAlgo,
         tinyz: useTz,
+        format: fmt,
       });
       const mod = device.createShaderModule({ code });
       const pipe = await device.createComputePipelineAsync({
@@ -365,7 +399,7 @@ export async function createRenderer(canvas, opts = {}) {
           + (msgs ? `\n${msgs}` : ''),
         );
       }
-      if (coloringId === id) {
+      if (coloringId === id && gbufferFormat === fmt) {
         computePipelines.set(key, pipe);
       }
       return pipe;
@@ -376,8 +410,9 @@ export async function createRenderer(canvas, opts = {}) {
 
   function getComputePipelineSync(extended, scout, blaAlgo, tinyz = false) {
     const id = coloringId;
+    const fmt = gbufferFormat;
     const useTz = !!(extended && tinyz);
-    const key = computePipeKey(id, extended, scout, blaAlgo, useTz);
+    const key = computePipeKey(id, extended, scout, blaAlgo, useTz, fmt);
     let pipe = computePipelines.get(key);
     if (pipe) return pipe;
     const code = buildComputeVariant(id, {
@@ -385,6 +420,7 @@ export async function createRenderer(canvas, opts = {}) {
       scout,
       algo: blaAlgo,
       tinyz: useTz,
+      format: fmt,
     });
     const mod = device.createShaderModule({ code });
     pipe = device.createComputePipeline({
@@ -429,10 +465,84 @@ export async function createRenderer(canvas, opts = {}) {
     return getComputePipelineSync(extended, scout, blaAlgo, tinyz);
   }
 
+  // Tiling source image: mipmapped, trilinear + anisotropic, mirrored in both axes.
+  // The Bottcher angle/potential coordinates map exactly one image across the
+  // band (u ∈ [-0.5, 0.5], v ∈ [0, 1]), so `repeat` would blend the opposite
+  // edges together at the seams. `mirror-repeat` reflects anything that spills
+  // past [0, 1] back into the image (mirror-clamp-to-edge), so the atan2 branch
+  // cut and the escape shell reflect instead of smearing the edge texel.
+  const tileSampler = device.createSampler({
+    magFilter: 'linear',
+    minFilter: 'linear',
+    mipmapFilter: 'linear',
+    addressModeU: 'mirror-repeat',
+    addressModeV: 'mirror-repeat',
+    maxAnisotropy: 4,
+  });
+  let mipGenPipeline = null;
+  let mipGenSampler = null;
+  function getMipGenPipeline() {
+    if (mipGenPipeline) return mipGenPipeline;
+    mipGenSampler = device.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+    });
+    const mod = device.createShaderModule({
+      code: /* wgsl */ `
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+struct VSOut {
+  @builtin(position) pos: vec4f,
+  @location(0) uv: vec2f,
+};
+@vertex fn vs_mip(@builtin(vertex_index) vi: u32) -> VSOut {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  var uv = array<vec2f, 3>(vec2f(0.0, 1.0), vec2f(2.0, 1.0), vec2f(0.0, -1.0));
+  var out: VSOut;
+  out.pos = vec4f(p[vi], 0.0, 1.0);
+  out.uv = uv[vi];
+  return out;
+}
+@fragment fn fs_mip(in: VSOut) -> @location(0) vec4f {
+  return textureSample(src_tex, src_samp, in.uv);
+}
+`,
+    });
+    mipGenPipeline = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: mod, entryPoint: 'vs_mip' },
+      fragment: {
+        module: mod,
+        entryPoint: 'fs_mip',
+        targets: [{ format: 'rgba8unorm' }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
+    return mipGenPipeline;
+  }
+  /** 1×1 white placeholder until the first tile image arrives. */
+  let tileTexture = device.createTexture({
+    size: [1, 1],
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  device.queue.writeTexture(
+    { texture: tileTexture },
+    new Uint8Array([255, 255, 255, 255]),
+    { bytesPerRow: 4 },
+    [1, 1],
+  );
+  let tileTextureView = tileTexture.createView();
+  /** True when the active present pipeline declares the tile bindings (3/4). */
+  let presentHasTile = false;
+
   {
     const present = await compilePresentPipeline(coloringId);
     presentPipeline = present.pipe;
     presentClampPipeline = present.clampPipe;
+    presentHasTile = present.tile;
   }
 
   const computeUniformBuffers = Array.from({ length: COMPUTE_UNIFORM_SLOTS }, () =>
@@ -576,15 +686,19 @@ export async function createRenderer(canvas, opts = {}) {
   async function setColoring(id) {
     if (lost) throw new Error(lostReason || 'GPU device lost');
     const next = resolveColoring(id);
-    if (next.id === coloringId) {
-      return { id: coloringId, format: GBUFFER_FORMAT, changed: false };
+    const nextFormat = resolveActiveGbufferFormat(next);
+    if (next.id === coloringId && nextFormat === gbufferFormat) {
+      return { id: coloringId, format: gbufferFormat, changed: false };
     }
     {
       const present = await compilePresentPipeline(next.id);
       presentPipeline = present.pipe;
       presentClampPipeline = present.clampPipe;
+      presentHasTile = present.tile;
     }
     coloringId = next.id;
+    gbufferFormat = nextFormat;
+    gbufferBytesPerPixel = gbufferFormat === 'rg16float' ? 4 : 8;
     computePipelines.clear();
     computePipelinePromises.clear();
     clearBindGroupCaches();
@@ -596,7 +710,76 @@ export async function createRenderer(canvas, opts = {}) {
       ensureTexturePool(keepW, keepH);
       configure();
     }
-    return { id: coloringId, format: GBUFFER_FORMAT, changed: true };
+    return { id: coloringId, format: gbufferFormat, changed: true };
+  }
+
+  /**
+   * Replace the tiling source image (used by the `tiling` coloring).
+   * Uploads mip 0 via copyExternalImageToTexture, then generates the full mip
+   * chain via GPU bilinear downsampling passes so minified tiles stay crisp.
+   * @param {ImageBitmap|HTMLImageElement|HTMLCanvasElement|OffscreenCanvas|ImageData} source
+   * @returns {boolean} true when the image was uploaded
+   */
+  function setTileImage(source) {
+    if (lost || !source) return false;
+    const w = Math.max(1, source.width | 0);
+    const h = Math.max(1, source.height | 0);
+    const levels = Math.floor(Math.log2(Math.max(w, h))) + 1;
+    const next = device.createTexture({
+      size: [w, h],
+      format: 'rgba8unorm',
+      mipLevelCount: levels,
+      usage: GPUTextureUsage.TEXTURE_BINDING
+        | GPUTextureUsage.COPY_DST
+        | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    try {
+      // copyExternalImageToTexture writes mip level 0 only; mip 1..N must be
+      // generated explicitly or minified tiles sample uninitialized black texels.
+      device.queue.copyExternalImageToTexture(
+        { source },
+        { texture: next, mipLevel: 0 },
+        [w, h],
+      );
+      if (levels > 1) {
+        const pipe = getMipGenPipeline();
+        const layout = pipe.getBindGroupLayout(0);
+        const enc = device.createCommandEncoder();
+        for (let mip = 1; mip < levels; mip++) {
+          const bg = device.createBindGroup({
+            layout,
+            entries: [
+              {
+                binding: 0,
+                resource: next.createView({ baseMipLevel: mip - 1, mipLevelCount: 1 }),
+              },
+              { binding: 1, resource: mipGenSampler },
+            ],
+          });
+          const pass = enc.beginRenderPass({
+            colorAttachments: [{
+              view: next.createView({ baseMipLevel: mip, mipLevelCount: 1 }),
+              loadOp: 'clear',
+              storeOp: 'store',
+            }],
+          });
+          pass.setPipeline(pipe);
+          pass.setBindGroup(0, bg);
+          pass.draw(3);
+          pass.end();
+        }
+        device.queue.submit([enc.finish()]);
+      }
+    } catch (err) {
+      next.destroy();
+      throw err;
+    }
+    const nextView = next.createView();
+    if (tileTexture) tileTexture.destroy();
+    tileTexture = next;
+    tileTextureView = nextView;
+    clearBindGroupCaches();
+    return true;
   }
 
   winnerBuffer = device.createBuffer({
@@ -610,7 +793,7 @@ export async function createRenderer(canvas, opts = {}) {
 
   dummyPrev = device.createTexture({
     size: [1, 1],
-    format: GBUFFER_FORMAT,
+    format: FALLBACK_GBUFFER_FORMAT,
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
   });
   dummyPrevView = dummyPrev.createView();
@@ -672,7 +855,7 @@ export async function createRenderer(canvas, opts = {}) {
   function createComputeTexture(w, h, extraUsage = 0) {
     return device.createTexture({
       size: [w, h],
-      format: GBUFFER_FORMAT,
+      format: gbufferFormat,
       mipLevelCount: 1,
       usage:
         GPUTextureUsage.STORAGE_BINDING |
@@ -708,7 +891,7 @@ export async function createRenderer(canvas, opts = {}) {
 
     prevScreen = device.createTexture({
       size: [texW, texH],
-      format: GBUFFER_FORMAT,
+      format: gbufferFormat,
       mipLevelCount: 1,
       usage:
         GPUTextureUsage.TEXTURE_BINDING |
@@ -719,7 +902,7 @@ export async function createRenderer(canvas, opts = {}) {
 
     screen = createComputeTexture(texW, texH, GPUTextureUsage.RENDER_ATTACHMENT);
     screenStoreView = screen.createView({
-      format: GBUFFER_FORMAT,
+      format: gbufferFormat,
       dimension: '2d',
       baseMipLevel: 0,
       mipLevelCount: 1,
@@ -739,7 +922,7 @@ export async function createRenderer(canvas, opts = {}) {
     for (let i = 0; i < 2; i++) {
       coarse[i] = createComputeTexture(sizes[i][0], sizes[i][1]);
       coarseStoreViews[i] = coarse[i].createView({
-        format: GBUFFER_FORMAT,
+        format: gbufferFormat,
         dimension: '2d',
         baseMipLevel: 0,
         mipLevelCount: 1,
@@ -747,7 +930,7 @@ export async function createRenderer(canvas, opts = {}) {
       coarseSampleViews[i] = coarse[i].createView();
       prevCoarse[i] = device.createTexture({
         size: [sizes[i][0], sizes[i][1]],
-        format: GBUFFER_FORMAT,
+        format: gbufferFormat,
         mipLevelCount: 1,
         usage:
           GPUTextureUsage.TEXTURE_BINDING |
@@ -824,7 +1007,7 @@ export async function createRenderer(canvas, opts = {}) {
   }
 
   function gbufferBytesPerRow(width) {
-    return (width * GBUFFER_BYTES_PER_PIXEL + 255) & ~255;
+    return (width * gbufferBytesPerPixel + 255) & ~255;
   }
 
   function f16ToF32(h) {
@@ -1898,7 +2081,8 @@ export async function createRenderer(canvas, opts = {}) {
 
   function getPresentBindGroup(slot, texView, sampler) {
     const sampId = sampler === nearestSampler ? 'n' : 'o';
-    const key = `${slot}|${viewCacheId(texView)}|${sampId}`;
+    const tileId = presentHasTile ? `t${viewCacheId(tileTextureView)}` : '';
+    const key = `${slot}|${viewCacheId(texView)}|${sampId}|${tileId}`;
     let bg = presentBindGroupCache.get(key);
     if (bg) return bg;
     bg = device.createBindGroup({
@@ -1907,6 +2091,12 @@ export async function createRenderer(canvas, opts = {}) {
         { binding: 0, resource: { buffer: presentUniformBuffers[slot] } },
         { binding: 1, resource: texView },
         { binding: 2, resource: sampler },
+        ...(presentHasTile
+          ? [
+            { binding: 3, resource: tileTextureView },
+            { binding: 4, resource: tileSampler },
+          ]
+          : []),
       ],
     });
     presentBindGroupCache.set(key, bg);
@@ -2109,15 +2299,28 @@ export async function createRenderer(canvas, opts = {}) {
     const view = new DataView(mapped.buffer, mapped.byteOffset, mapped.byteLength);
     const data = new Float32Array(readW * readH * 4);
     const rowFloats = readW * 4;
-    for (let y = 0; y < readH; y++) {
-      const rowOff = y * bytesPerRow;
-      const dstOff = y * rowFloats;
-      for (let i = 0; i < rowFloats; i++) {
-        data[dstOff + i] = f16ToF32(view.getUint16(rowOff + i * 2, true));
+    if (gbufferFormat === 'rg16float') {
+      for (let y = 0; y < readH; y++) {
+        const rowOff = y * bytesPerRow;
+        const dstRow = y * rowFloats;
+        for (let x = 0; x < readW; x++) {
+          const src = rowOff + x * 4;
+          const dst = dstRow + x * 4;
+          data[dst] = f16ToF32(view.getUint16(src, true));
+          data[dst + 1] = f16ToF32(view.getUint16(src + 2, true));
+        }
+      }
+    } else {
+      for (let y = 0; y < readH; y++) {
+        const rowOff = y * bytesPerRow;
+        const dstOff = y * rowFloats;
+        for (let i = 0; i < rowFloats; i++) {
+          data[dstOff + i] = f16ToF32(view.getUint16(rowOff + i * 2, true));
+        }
       }
     }
     gbufferReadBuffer.unmap();
-    return { width: readW, height: readH, data, coloring: coloringId, format: GBUFFER_FORMAT };
+    return { width: readW, height: readH, data, coloring: coloringId, format: gbufferFormat };
   }
 
   function destroy() {
@@ -2126,6 +2329,7 @@ export async function createRenderer(canvas, opts = {}) {
     if (gbufferReadBuffer) gbufferReadBuffer.destroy();
     destroyPool();
     if (dummyPrev) dummyPrev.destroy();
+    if (tileTexture) tileTexture.destroy();
     if (winnerBuffer) winnerBuffer.destroy();
     if (winnerReadBuffer) winnerReadBuffer.destroy();
     orbitBuffer = null;
@@ -2133,6 +2337,8 @@ export async function createRenderer(canvas, opts = {}) {
     gbufferReadBuffer = null;
     dummyPrev = null;
     dummyPrevView = null;
+    tileTexture = null;
+    tileTextureView = null;
     winnerBuffer = null;
     winnerReadBuffer = null;
     uploadedOrbit = null;
@@ -2176,6 +2382,7 @@ export async function createRenderer(canvas, opts = {}) {
     scout,
     present,
     setColoring,
+    setTileImage,
     getTextureSizes,
     readGbuffer,
     readWinner,
@@ -2183,7 +2390,7 @@ export async function createRenderer(canvas, opts = {}) {
       return coloringId;
     },
     get gbufferFormat() {
-      return GBUFFER_FORMAT;
+      return gbufferFormat;
     },
     configureDisplay,
     setForceSize,

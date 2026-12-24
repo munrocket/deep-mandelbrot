@@ -104,7 +104,7 @@ struct ComputeUniforms {
 //   1 — per progressive stage / frame: sampled inputs (+ scout winner)
 //   2 — per reference view: orbit (+ bla_table in BLA or bqa_table in BQA; omitted in PT)
 @group(0) @binding(0) var<uniform> u: ComputeUniforms;
-@group(0) @binding(1) var gbuffer: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(1) var gbuffer: texture_storage_2d<__GBUFFER_FORMAT__, write>;
 
 // Previous coarser pass (or 1×1 dummy). Sampled when reuse_prev != 0.
 @group(1) @binding(0) var prev_tex: texture_2d<f32>;
@@ -594,14 +594,16 @@ __TINYZ_LOAD__
     let sw = vec2f(to_f32(delta_re), to_f32(delta_im));
 __TINYZ_ZFULL__
     let z_mag2_s: float = s_mag2(z_re, z_im);
+    let z_is_zero = s_is_zero2(z_re) && s_is_zero2(z_im);
     z_mag2 = dot(z, z);
     let zf = to_f32(z_mag2_s);
-    let z_mag2_bad = !(z_mag2 == z_mag2) || (z_mag2 == 0.0 && !s_is_zero(z_mag2_s));
+    let z_mag2_bad = !(z_mag2 == z_mag2) || (z_mag2 == 0.0 && !z_is_zero);
     z_mag2 = select(z_mag2, zf, z_mag2_bad && zf > 0.0);
     z_esc = z;
 
     if (s_lt(from_f32(bailout_r2), delta_mag2) && (!(z_mag2 == z_mag2) || z_mag2 > 1e30)) {
-      z_mag2 = max(to_f32(delta_mag2), u.square_radius * 4.0);
+      let df = to_f32(delta_mag2);
+      z_mag2 = select(u.square_radius * 4.0, max(df, u.square_radius * 4.0), df == df);
       z_esc = w;
       break;
     }
@@ -618,14 +620,13 @@ __TINYZ_ZFULL__
     let want_rebase = (m + 1u >= u.orbit_len) || s_lt(z_mag2_s, delta_mag2) || (z_zero && w_live);
     if (want_rebase) {
 __WINNER_ON_REBASE__
-      let z_norm: float = s_sqrt(z_mag2_s);
-      let z_norm_zero = s_is_zero(z_norm);
-      let keep_w = z_norm_zero && w_live && (st.f32_val == 0.0 || st.underflow);
+      let keep_w = z_is_zero && w_live && (st.f32_val == 0.0 || st.underflow);
       var next_s: float = st.s;
-      if (z_norm_zero && !keep_w) {
+      if (z_is_zero && !keep_w) {
         next_s = sigma;
         w = vec2f(0.0);
-      } else if (!z_norm_zero) {
+      } else if (!z_is_zero) {
+        let z_norm: float = s_sqrt(z_mag2_s);
         next_s = s_max(z_norm, sigma);
         w = vec2f(to_f32(div(z_re, next_s)), to_f32(div(z_im, next_s)));
       }
@@ -650,7 +651,7 @@ __TINYZ_CLEAR_Z__
     if (need_exact_step) {
       let dc_re: float = mul_f(sigma, dc.x);
       let dc_im: float = mul_f(sigma, dc.y);
-      let bd = resume_at_z1 && s_is_zero(z_re) && s_is_zero(z_im) && w_live;
+      let bd = resume_at_z1 && z_is_zero && w_live;
       let use_z = resume_at_z1 && !bd;
       var U_re: float = delta_re;
       var U_im: float = delta_im;
@@ -667,24 +668,24 @@ __TINYZ_ZW__
       let U2_im: float = mul_f(mul(U_re, U_im), 2.0);
       let next_re: float = add(add(mul_f(Zw_re, 2.0), U2_re), dc_re);
       let next_im: float = add(add(mul_f(Zw_im, 2.0), U2_im), dc_im);
+      if (s_is_zero2(next_re) && s_is_zero2(next_im)) {
+        st = init_scale(sigma, dc);
+        w = select(vec2f(0.0), dc, st.underflow);
+        __COLOR_ON_STEP__
+        n += 1u;
+        m = select(m + 1u, 0u, resume_at_z1);
+        continue;
+      }
       let next_norm: float = s_sqrt(s_mag2(next_re, next_im));
-      if (s_is_zero(next_norm)) {
-        if (st.underflow) {
-          st = init_scale(sigma, dc);
-          w = dc;
-          n += 1u;
-          m = select(m + 1u, 0u, resume_at_z1);
-          continue;
-        }
-        z_mag2 = max(to_f32(delta_mag2), u.square_radius * 4.0);
+      st = make_scale(s_max(next_norm, sigma), sigma, dc);
+      let w_next = vec2f(to_f32(div(next_re, st.s)), to_f32(div(next_im, st.s)));
+      if (!(w_next.x == w_next.x && w_next.y == w_next.y)) {
+        let df = to_f32(delta_mag2);
+        z_mag2 = select(u.square_radius * 4.0, max(df, u.square_radius * 4.0), df == df);
         z_esc = w;
         break;
       }
-      st = make_scale(s_max(next_norm, sigma), sigma, dc);
-      let w_next = vec2f(to_f32(div(next_re, st.s)), to_f32(div(next_im, st.s)));
-      if (w_next.x == w_next.x && w_next.y == w_next.y) {
-        w = w_next;
-      }
+      w = w_next;
       __COLOR_ON_STEP__
       n += 1u;
       m = select(m + 1u, 0u, resume_at_z1);
@@ -704,7 +705,8 @@ __TINYZ_ZW__
       to_f32(add(add(from_f32(2.0 * zw.y), sw2_im), dc_im)),
     );
     if (w_next.x != w_next.x || w_next.y != w_next.y) {
-      z_mag2 = max(to_f32(delta_mag2), u.square_radius * 4.0);
+      let df = to_f32(delta_mag2);
+      z_mag2 = select(u.square_radius * 4.0, max(df, u.square_radius * 4.0), df == df);
       z_esc = w;
       break;
     }
@@ -783,10 +785,22 @@ function assembleComputeBody(color, { algo = 'BQA', tinyz = false } = {}) {
     .replaceAll('__TEX_STORE_COPY__', stores.storeCopy);
 }
 
-function buildComputeShader(arith, color, { scout = false, algo = 'BQA', tinyz = false } = {}) {
+function resolveStorageFormat(requested, color) {
+  if (requested === 'rg16float' || requested === 'rgba16float') return requested;
+  return color && color.format === 'rg16float' ? 'rgba16float' : 'rgba16float';
+}
+
+function buildComputeShader(
+  arith,
+  color,
+  { scout = false, algo = 'BQA', tinyz = false, format = 'rgba16float' } = {},
+) {
   const skipBind = algo === 'BQA' ? BQA_BIND : (algo === 'BLA' ? BLA_BIND : '');
   const skipFuncs = algo === 'BQA' ? BQA_FUNCS : (algo === 'BLA' ? BLA_FUNCS : '');
-  const head = COMPUTE_HEAD.replaceAll('__SKIP_BIND__', skipBind);
+  const gfmt = format === 'rg16float' ? 'rg16float' : 'rgba16float';
+  const head = COMPUTE_HEAD
+    .replaceAll('__SKIP_BIND__', skipBind)
+    .replaceAll('__GBUFFER_FORMAT__', gfmt);
   const body = assembleComputeBody(color, { algo, tinyz });
   const raw = COMPUTE_PRELUDE + head + arith + SCALE_HELPERS + skipFuncs + body;
   return applyWinnerSnippets(raw, scout ? SCOUT_SNIPPETS : PROGRESSIVE_SNIPPETS);
@@ -897,14 +911,18 @@ function arithFor(opts) {
 /**
  * Build only the present shader for one coloring mode (used for lazy pipeline init).
  * @param {string} [coloringId]
+ * @param {{ format?: 'rg16float' | 'rgba16float' }} [opts]
  */
-export function buildPresentShader(coloringId = DEFAULT_COLORING) {
+export function buildPresentShader(coloringId = DEFAULT_COLORING, opts = {}) {
   const color = resolveColoring(coloringId);
+  const format = resolveStorageFormat(opts.format, color);
   return {
     id: color.id,
-    format: color.format,
+    format,
+    preferredFormat: color.format,
     n: color.n,
-    bytesPerPixel: 8,
+    tile: !!color.tile,
+    bytesPerPixel: format === 'rg16float' ? 4 : 8,
     present: PRESENT_SHELL.replace('__COLORIZE__', presentFor(color)),
   };
 }
@@ -912,7 +930,7 @@ export function buildPresentShader(coloringId = DEFAULT_COLORING) {
 /**
  * Build a single compute WGSL variant on demand (avoids assembling unused variants).
  * @param {string} [coloringId]
- * @param {{ ext?: boolean, scout?: boolean, algo?: 'PT'|'BLA'|'BQA', bla?: boolean, tinyz?: boolean }} [opts]
+ * @param {{ ext?: boolean, scout?: boolean, algo?: 'PT'|'BLA'|'BQA', bla?: boolean, tinyz?: boolean, format?: 'rg16float'|'rgba16float' }} [opts]
  */
 export function buildComputeVariant(
   coloringId = DEFAULT_COLORING,
@@ -921,11 +939,13 @@ export function buildComputeVariant(
   const color = resolveColoring(coloringId);
   const ext = !!optsIn.ext;
   const algo = normalizeShaderAlgo(optsIn);
+  const format = resolveStorageFormat(optsIn.format, color);
   const opts = {
     ext,
     scout: !!optsIn.scout,
     algo,
     tinyz: !!(ext && optsIn.tinyz),
+    format,
   };
   return buildComputeShader(arithFor(opts), color, opts);
 }
@@ -934,16 +954,18 @@ export function buildComputeVariant(
  * Build compute (f32 + f32e) and present WGSL for one coloring mode across PT, BLA, and BQA.
  * `tinyz` splices tinyz.wgsl.js (packed |Z| < 2^-124). Off by default.
  * @param {string} [coloringId]
- * @param {{ tinyz?: boolean }} [opts]
+ * @param {{ tinyz?: boolean, format?: 'rg16float' | 'rgba16float' }} [opts]
  */
-export function buildShaders(coloringId = DEFAULT_COLORING, { tinyz = false } = {}) {
-  const pres = buildPresentShader(coloringId);
-  const mk = (opts) => buildComputeVariant(coloringId, { ...opts, tinyz });
+export function buildShaders(coloringId = DEFAULT_COLORING, { tinyz = false, format } = {}) {
+  const pres = buildPresentShader(coloringId, { format });
+  const mk = (opts) => buildComputeVariant(coloringId, { ...opts, tinyz, format: pres.format });
   return {
     id: pres.id,
     format: pres.format,
+    preferredFormat: pres.preferredFormat,
     n: pres.n,
-    bytesPerPixel: 8,
+    tile: pres.tile,
+    bytesPerPixel: pres.bytesPerPixel,
     // BQA (32 B/entry quadratic skip)
     compute: mk({ ext: false, algo: 'BQA' }),
     computeExt: mk({ ext: true, algo: 'BQA' }),

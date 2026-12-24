@@ -10,7 +10,8 @@
  *   --out=test/screenshots
  *   --only=l1-spine,l4-spine-interior   (exact ids)
  *   --only=l1                  (band shorthand → all L1 fixtures)
- *   --algo=BLA,PT          (default: render the raw fixture URL; fills JSON "algo"; leaves url unchanged)
+ *   --algo=all             capture every algo (BQA, BLA, PT) per fixture
+ *   --algo=BQA,PT          capture only those (default: render the raw fixture URL; fills JSON "algo"; leaves url unchanged)
  *   --timings               compare cpu/gpu averages to timings.json; do not write PNGs
  *   --dump=path             write this capture's cpu/gpu/gpuTimestamp JSON (timings mode)
  *   --skip-timings          write PNGs but leave timings.json unchanged
@@ -105,7 +106,7 @@ if (BROWSER_RAW !== 'chrome' && BROWSER !== 'safari') {
   console.error(`Invalid --browser=${BROWSER_RAW} (use chrome or safari)`);
   process.exit(1);
 }
-/** Safety caps — ready signal is footer `.hud` showing `PT: 12ms cpu + 34ms gpu` or `PT.i: …` (or `20.2s`). */
+/** Safety caps — ready signal is footer `.hud` showing `PT: 12ms cpu + 34ms gpu` or `PTe: …` (or `20.2s`). */
 const TIMEOUT_OVERRIDE_MS = arg('timeout-ms', null);
 const TIMEOUT_DEFAULT_MS = 180_000; // L1–L3
 const TIMEOUT_DEEP_MS = 900_000;    // L4+ soft / high-iter (retries + Metal TDR recovery)
@@ -139,23 +140,52 @@ const byId = new Map(allFixtures.map((f) => [f.id, f]));
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
+/** Capture order: quadratic first (cheapest at depth), then linear, then pure PT. */
+const ALGO_ORDER = ['BQA', 'BLA', 'PT'];
+
 function parseAlgos(raw) {
   return String(raw || '')
     .split(',')
     .map((s) => s.trim().toUpperCase())
-    .filter((m) => m === 'BQA' || m === 'BLA' || m === 'PT');
+    .filter((m) => ALGO_ORDER.includes(m));
 }
 
+/**
+ * Which algos to capture per fixture.
+ *   --algo=all        every algo the fixture can meaningfully render
+ *   --algo=BQA,PT     exactly those (deduped, canonical order)
+ *   (default)         one capture of the raw fixture URL → JSON "algo"
+ *
+ * `null` means "let the app's auto dispatcher decide".
+ */
 function algosForFixture(f) {
-  if (ALGOS_ARG) {
-    const ms = parseAlgos(ALGOS_ARG);
-    if (!ms.length) {
-      console.error(`Invalid --algo=${ALGOS_ARG} (use BQA,BLA,PT)`);
-      process.exit(1);
-    }
-    return ms;
+  if (!ALGOS_ARG) return [null];
+
+  if (String(ALGOS_ARG).toLowerCase() === 'all') return everyAlgoFor(f);
+
+  const ms = parseAlgos(ALGOS_ARG);
+  if (!ms.length) {
+    console.error(`Invalid --algo=${ALGOS_ARG} (use all, or any of ${ALGO_ORDER.join(',')})`);
+    process.exit(1);
   }
-  return [null];
+  return ALGO_ORDER.filter((a) => ms.includes(a));
+}
+
+/**
+ * Algos worth capturing for one fixture.
+ *
+ * Extended-scale views (σ below EXTENDED_SCALE_THRESHOLD ≈ 5e-18) run f32e
+ * shaders; BQA keeps a valid Q there but the quadratic term drops out once
+ * s < 2^-126, so BQA ≡ BLA. That is still a faithful capture of what the app
+ * shows, so all three stay available. Only all-interior markers collapse to a
+ * single frame, since every algo renders the same black screen.
+ */
+function everyAlgoFor(f) {
+  if (f.expectedBlack) {
+    const pinned = String(f.algo || '').toUpperCase();
+    return ALGO_ORDER.includes(pinned) ? [pinned] : ['PT'];
+  }
+  return ALGO_ORDER.slice();
 }
 
 function isDeviceLostMessage(text) {
@@ -245,8 +275,8 @@ function chromeSession(page, state = {}) {
         }
         const hudEl = document.querySelector('footer.statusbar .hud');
         const hud = hudEl ? hudEl.textContent.trim() : '';
-        // Desktop HUD is `BQA: 12ms cpu + 34ms gpu`, or with float suffix `PT.i:` / `BLA.i:`.
-        const hudReady = /^(?:BQA|BLA|PT)(?:\.[hi])?:\s*\d+(?:\.\d+)?(?:ms|s)(?:\s+scout\s*\+\s*\d+(?:\.\d+)?(?:ms|s))?\s+cpu\s*\+\s*\d+(?:\.\d+)?(?:ms|s)\s+gpu$/.test(hud);
+        // Desktop HUD is `BQA: 12ms cpu + 34ms gpu`, or with float suffix `PTe:` / `BLAe:`.
+        const hudReady = /^(?:BQA|BLA|PT)e?:\s*\d+(?:\.\d+)?(?:ms|s)(?:\s+scout\s*\+\s*\d+(?:\.\d+)?(?:ms|s))?\s+cpu\s*\+\s*\d+(?:\.\d+)?(?:ms|s)\s+gpu$/.test(hud);
         const cap = window.__gbufferCapture;
         return {
           lost: false,
@@ -566,7 +596,15 @@ function fmtDeltaMs(d) {
   return `${sign}${d.toFixed(digits)}ms`;
 }
 
-/** Mean of per-screenshot (new − old) and of per-screenshot percent change. */
+/**
+ * Mean of per-screenshot (new − old) and of per-screenshot percent change.
+ *
+ * The two means answer different questions — a win is capped at −100% while a
+ * regression is unbounded, so a single huge speedup can leave the percent mean
+ * positive even when the ms mean is negative. To keep the printed summary
+ * readable, the percent is given the sign of the ms delta: decreased → −P%,
+ * increased → +P%.
+ */
 function avgIncrease(pairs) {
   const deltas = [];
   const pcts = [];
@@ -576,7 +614,13 @@ function avgIncrease(pairs) {
     const pc = pctChange(p.old, p.neu);
     if (pc != null) pcts.push(pc);
   }
-  return { n: deltas.length, delta: mean(deltas), pct: mean(pcts) };
+  const delta = mean(deltas);
+  const rawPct = mean(pcts);
+  let pct = rawPct;
+  if (delta != null && rawPct != null && delta !== 0) {
+    pct = Math.abs(rawPct) * Math.sign(delta);
+  }
+  return { n: deltas.length, delta, pct };
 }
 
 function printIncrease(label, pairs) {
@@ -592,7 +636,7 @@ function printIncrease(label, pairs) {
 
 function timingAlgo(r) {
   const up = String(r.algo || '').toUpperCase();
-  return up === 'PT' ? 'PT' : (up === 'BQA' ? 'BQA' : 'BLA');
+  return ALGO_ORDER.includes(up) ? up : 'PT';
 }
 
 function baselineTiming(prev, id, algo) {

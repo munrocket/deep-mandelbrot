@@ -1,10 +1,17 @@
 /**
  * Per-mode Mandelbrot coloring for dynamic WGSL assembly.
  *
- * Storage gbuffer is always rgba16float (WebGPU rejects rg16float for STORAGE write).
+ * Preferred storage gbuffer format is per-mode:
+ *   - `rg16float` (4 B/px) for 2-channel modes (`smooth`, `stripe`, `distance`)
+ *     when the WebGPU device supports `texture-formats-tier1`; falls back to
+ *     `rgba16float` automatically otherwise.
+ *   - `rgba16float` (8 B/px) for 3–4 channel modes (`lollipop`, `grid`, `tiling`).
  * Layout: (data0, exit, data1?, data2?) — exit is always .g.
  *
  * Only the selected mode's compute hooks + present colorize are compiled in.
+ * A mode that samples a texture (`tiling`) declares `tile: true` and declares its
+ * own `@group(0) @binding(3/4)` `tile_tex` / `tile_samp` inside `present`; the
+ * renderer then adds those entries to the present bind group layout.
  */
 
 export const DEFAULT_COLORING = 'smooth';
@@ -12,11 +19,11 @@ export const DEFAULT_COLORING = 'smooth';
 /** @type {readonly string[]} */
 export const COLORING_IDS = Object.freeze([
   'smooth',
-  'chromo',
   'lollipop',
   'grid',
   'stripe',
   'distance',
+  'tiling',
 ]);
 
 /**
@@ -25,7 +32,8 @@ export const COLORING_IDS = Object.freeze([
  */
 export function resolveColoring(id) {
   const mapped = id === 'angle' ? 'grid'
-    : (id === 'plastic' || id === 'lolipop' ? 'lollipop' : id);
+    : (id === 'plastic' || id === 'lolipop' ? 'lollipop'
+      : (id === 'tile' ? 'tiling' : id));
   const key = COLORING_IDS.includes(mapped) ? mapped : DEFAULT_COLORING;
   return { id: key, ...COLORING[key] };
 }
@@ -50,16 +58,12 @@ fn fmod(x: f32, y: f32) -> f32 {
 fn palette_cos(x: f32) -> vec3f {
   return 0.5 + 0.5 * cos(3.0 + x + vec3f(0.0, 0.6, 1.0));
 }
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> vec3f {
-  let k = vec3f(1.0, 2.0 / 3.0, 1.0 / 3.0);
-  let p = abs(fract(vec3f(h) + k) * 6.0 - 3.0);
-  return v * mix(vec3f(1.0), clamp(p - 1.0, vec3f(0.0), vec3f(1.0)), s);
-}
 `;
 
 /** @type {Record<string, {
  *   n: number,
- *   format: 'rgba16float',
+ *   format: 'rg16float' | 'rgba16float',
+ *   tile?: boolean,
  *   stateInit: string,
  *   onBla: string,
  *   onStep: string,
@@ -70,7 +74,7 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> vec3f {
 export const COLORING = {
   smooth: {
     n: 1,
-    format: 'rgba16float',
+    format: 'rg16float',
     stateInit: '',
     onBla: '',
     onStep: '',
@@ -83,52 +87,6 @@ export const COLORING = {
   fn colorize(g: vec4f, _win: vec2f) -> vec4f {
     let live = g.g >= 0.5;
     let rgb = palette_cos(g.r + fmod(u.time, TAU));
-    return vec4f(select(vec3f(0.0), rgb, live), 1.0);
-  }
-  `,
-  },
-
-  // Chromostereopsis deep-zoom smooth phase: reduces n mod 64 before f32 and
-  // stores (cos, sin) in .ba so rgba16float keeps full smooth resolution at
-  // 10^5–10^7 iters with zero bilinear wrap seams during progressive zoom/pan.
-  chromo: {
-    n: 2,
-    format: 'rgba16float',
-    stateInit: '',
-    onBla: '',
-    onStep: '',
-    writeResult: /* wgsl */ `
-  let interior = n >= max_iters && z_mag2 <= u.square_radius;
-  let exit = select(1.0, 0.0, interior);
-  let nu_mod = f32(n & 63u) - log2(log2(max(z_mag2, 1.0001))) + 4.0;
-  let angle = fract(nu_mod / 64.0) * 6.28318530718;
-  textureStore(gbuffer, coord, gstore(vec4f(
-    select(lognu, 0.0, interior),
-    exit,
-    select(cos(angle), 0.0, interior),
-    select(sin(angle), 0.0, interior),
-  )));
-`,
-    present: COMMON + /* wgsl */ `
-  // Chromostereopsis: pure red, green, blue, pitch black. One cycle per 64 iterations.
-  fn palette_64(t: f32) -> vec3f {
-    let u = fract(t) * 4.0;
-    let i = floor(u);
-    let f = u - i;
-    let c0 = vec3f(1.0, 0.0, 0.0);
-    let c1 = vec3f(0.0, 1.0, 0.0);
-    let c2 = vec3f(0.0, 0.0, 1.0);
-    let c3 = vec3f(0.0, 0.0, 0.0);
-    var c = mix(c0, c1, f);
-    if (i >= 1.0 && i < 2.0) { c = mix(c1, c2, f); }
-    else if (i >= 2.0 && i < 3.0) { c = mix(c2, c3, f); }
-    else if (i >= 3.0) { c = mix(c3, c0, f); }
-    return c;
-  }
-  fn colorize(g: vec4f, _win: vec2f) -> vec4f {
-    let live = g.g >= 0.5;
-    let phase = fract(atan2(g.a, g.b) / TAU);
-    let rgb = palette_64(phase + fmod(u.time, TAU) / TAU);
     return vec4f(select(vec3f(0.0), rgb, live), 1.0);
   }
   `,
@@ -250,7 +208,7 @@ fn colorize(g: vec4f, win: vec2f) -> vec4f {
   },
 
   grid: {
-    n: 2,
+    n: 3,
     format: 'rgba16float',
     stateInit: '',
     onBla: '',
@@ -258,27 +216,40 @@ fn colorize(g: vec4f, win: vec2f) -> vec4f {
     writeResult: /* wgsl */ `
   let interior = n >= max_iters && z_mag2 <= u.square_radius;
   let exit = select(1.0, 0.0, interior);
-  let zmod = sqrt(max(z_mag2, 1e-30));
-  let er = sqrt(max(u.square_radius, 1e-30));
-  let final_z_abs = log(zmod) / log(er) - 1.0;
-  let cet = f32(n) - log2(max(final_z_abs + 1.0, 1e-30));
-  let final_z_arg = fract(atan2(z_esc.y, z_esc.x) / 6.28318530718);
-  let in_grid = final_z_abs > 0.05 && final_z_abs < 0.95
-    && final_z_arg > 0.05 && final_z_arg < 0.95;
-  let grid = select(0.0, 1.0, in_grid);
+  let zz = max(z_mag2, 1.0001);
+  let er2 = max(u.square_radius, 16.0);
+  let v_pot = clamp(log2(zz) / log2(er2) - 1.0, 0.0, 1.0);
+  let u_ang = atan2(z_esc.y, z_esc.x) / 6.28318530718;
   textureStore(gbuffer, coord, gstore(vec4f(
-    select(cet, 0.0, interior),
+    select(lognu, 0.0, interior),
     exit,
-    select(grid, 0.0, interior),
-    0.0,
+    select(v_pot, 0.0, interior),
+    select(u_ang, 0.0, interior),
   )));
 `,
+    // Base ramp identical to `smooth`; analytic box-filtered Bottcher grid lines
+    // with mod-1 wrapped derivatives so the [-0.5, 0.5] atan2 branch cut has no
+    // derivative seam and small cells fade cleanly instead of moire-aliasing.
     present: COMMON + /* wgsl */ `
 fn colorize(g: vec4f, _win: vec2f) -> vec4f {
   let live = g.g >= 0.5;
-  let hue = g.r / 64.0;
-  let sat = g.b * 0.7;
-  let rgb = hsv_to_rgb(hue, sat, 1.0);
+  let uv = vec2f(g.b, g.a);
+  let ddx = fract(dpdx(uv) + 0.5) - 0.5;
+  let ddy = fract(dpdy(uv) + 0.5) - 0.5;
+  let fw_raw = vec2f(length(vec2f(ddx.x, ddy.x)), length(vec2f(ddx.y, ddy.y)));
+  let f_max = max(fw_raw.x, fw_raw.y);
+  let near_interior = fwidth(g.g) > 0.01;
+  let w = select(max(fw_raw, vec2f(max(f_max * 0.5, 1e-4))), vec2f(0.6), near_interior);
+  let hw = 0.05;
+  let d = abs(fract(uv + 0.5) - 0.5);
+  let lo = max(d - 0.5 * w, vec2f(-hw));
+  let hi = min(d + 0.5 * w, vec2f(hw));
+  let cov = max(hi - lo, vec2f(0.0)) / max(w, vec2f(1e-4));
+  let line = mix(cov, vec2f(2.0 * hw), smoothstep(vec2f(0.25), vec2f(0.55), w));
+  let gmask = line.x + line.y - line.x * line.y;
+  let base = palette_cos(g.r + fmod(u.time, TAU));
+  let bit = mix(1.0, 0.45, gmask);
+  let rgb = base * bit;
   return vec4f(select(vec3f(0.0), rgb, live), 1.0);
 }
 `,
@@ -286,7 +257,7 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
 
   stripe: {
     n: 1,
-    format: 'rgba16float',
+    format: 'rg16float',
     stateInit: /* wgsl */ `
   var stripe_sum = 0.0;
   var stripe_count = 0.0;
@@ -316,7 +287,7 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
 
   distance: {
     n: 1,
-    format: 'rgba16float',
+    format: 'rg16float',
     stateInit: /* wgsl */ `
   var dz_dc = vec2f(0.0, 0.0);
 `,
@@ -357,6 +328,64 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
 fn colorize(g: vec4f, _win: vec2f) -> vec4f {
   let live = g.g >= 0.5;
   let rgb = palette_cos(g.r * 0.35 - fmod(u.time, TAU));
+  return vec4f(select(vec3f(0.0), rgb, live), 1.0);
+}
+`,
+  },
+
+  /**
+   * Exterior tesselation (image tiling), as in the original `d829056` renderer:
+   *   u = arg(z_esc) / 2π ∈ [-0.5, 0.5] — external angle, continuous except at ±0.5
+   *   v = log2(|z_esc|²) / log2(R²) − 1 ∈ [0, 1]
+   * Both depend only on the escape value, so the pattern is identical at every
+   * zoom depth and survives BLA/BQA skips (which only alter how fast z escapes).
+   *
+   * Stored raw in [-0.5, 0.5] so the present shader shifts the angle into [0, 1]
+   * via `+ 0.5` (aligning the image seam strictly with the ±0.5 atan2 branch cut
+   * rather than splitting at u = 0) and supplies mod-1 wrapped gradients to
+   * `textureSampleGrad`.
+   */
+  tiling: {
+    n: 3,
+    format: 'rgba16float',
+    tile: true,
+    stateInit: '',
+    onBla: '',
+    onStep: '',
+    writeResult: /* wgsl */ `
+  let interior = n >= max_iters && z_mag2 <= u.square_radius;
+  let exit = select(1.0, 0.0, interior);
+  // |z|² at escape and the bailout radius² (matches the compute bailout gate).
+  let zz = max(z_mag2, 1.0001);
+  let er2 = max(u.square_radius, 16.0);
+  let u_ang = atan2(z_esc.y, z_esc.x) / 6.28318530718;
+  let v_pot = clamp(log2(zz) / log2(er2) - 1.0, 0.0, 1.0);
+  textureStore(gbuffer, coord, gstore(vec4f(
+    select(u_ang, 0.0, interior),
+    exit,
+    select(v_pot, 0.0, interior),
+    0.0,
+  )));
+`,
+    present: COMMON + /* wgsl */ `
+// Tiling source image: rgba8unorm, mipmapped, mirror-repeat in both axes.
+@group(0) @binding(3) var tile_tex: texture_2d<f32>;
+@group(0) @binding(4) var tile_samp: sampler;
+
+fn colorize(g: vec4f, _win: vec2f) -> vec4f {
+  let live = g.g >= 0.5;
+  // Angle is stored in [-0.5, 0.5]; shift by +0.5 into [0, 1] (and flip V for
+  // WebGPU top-down rows) so the single discontinuity stays at the ±0.5 atan2
+  // branch cut instead of creating a second seam at u = 0 via fract().
+  let uv = vec2f(clamp(g.r + 0.5, 0.0, 1.0), g.b);
+  // Wrap screen-space derivatives mod 1 so atan2 (±0.5) and escape-shell (0↔1)
+  // jumps never spike the mip level into visible seams along tile boundaries.
+  let raw_dx = fract(dpdx(uv) + 0.5) - 0.5;
+  let raw_dy = fract(dpdy(uv) + 0.5) - 0.5;
+  let near_interior = fwidth(g.g) > 0.01;
+  let ddx = select(raw_dx, vec2f(0.0), near_interior);
+  let ddy = select(raw_dy, vec2f(0.0), near_interior);
+  let rgb = textureSampleGrad(tile_tex, tile_samp, uv, ddx, ddy).rgb;
   return vec4f(select(vec3f(0.0), rgb, live), 1.0);
 }
 `,

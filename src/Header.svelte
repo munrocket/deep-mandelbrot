@@ -35,7 +35,7 @@
 </script>
 
 <header>
-  <nav class="bar" role="navigation" aria-label="main navigation">
+  <nav class="bar" aria-label="Main">
     <div class="row">
       <h1 class="title">
         <a

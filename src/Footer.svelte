@@ -13,7 +13,7 @@
   let hudText = '';
   let measureCtx;
 
-  $: algoHud = showFloat ? `${showAlgo}.${showFloat}` : showAlgo;
+  $: algoHud = showFloat ? `${showAlgo}${showFloat}` : showAlgo;
   $: hudLabel = `${algoHud}:${showTiming}`;
 
   /** ` 12ms cpu + 34ms gpu` → `12ms+34ms` (already-compact strings stay put). */
@@ -35,7 +35,7 @@
 
   /**
    * When the status line is narrower than the label, keep the tail:
-   * `BLA.i:12ms+34ms` → `…i:12ms+34ms`.
+   * `BLAe:12ms+34ms` → `…e:12ms+34ms`.
    */
   function fitHudLabel(full) {
     if (!hudEl || typeof getComputedStyle !== 'function') return full;
@@ -117,7 +117,7 @@
       <option value="grid">grid</option>
       <option value="distance">distance</option>
       <option value="stripe">stripe</option>
-      <option value="chromo">chromo</option>
+      <option value="tiling">tiling</option>
     </select>
   </div>
 

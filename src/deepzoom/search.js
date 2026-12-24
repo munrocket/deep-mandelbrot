@@ -5,6 +5,9 @@
  * autoIterations: Distance Estimation Hybrid
  *   (scale soft floor + DE probe grid + local doubling until escapes stop).
  *   Scale-only formulas cannot pick an ideal maxiter.
+ *
+ * All orbit and derivative calculations use jampary's `Real(spec)` + `csqrAdd(spec)`
+ * across every precision tier (`'f64'`, `'f64x2'`, `'f64x3'`, `'f64x4'`, `'fixed'`).
  */
 import { Real, clone, csqrAdd } from 'jampary';
 import { realFrom, cameraSpec, digitsForScale, toNumber } from './scale.js';
@@ -32,38 +35,68 @@ function makeOrbit(spec, cx, cy) {
 /** Neighbors (4-connected) for local DE filament checks. */
 const DE_NEIGHBORS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 
-/** One float grid per autoIterations call. Deep views bypass probing entirely. */
+/** Shared scratch for `'f64'` DE probe updates (single-threaded CPU probing). */
+const _deStepF64 = csqrAdd('f64');
+const _deT0 = Real('f64');
+const _deT1 = Real('f64');
+const _deNdx = Real('f64');
+const _deNdy = Real('f64');
+
+/** One jampary `'f64'` grid per autoIterations call. Deep views bypass probing entirely. */
 function createDEGrid(aim, n) {
+  const spec = 'f64';
   const phi = aim.phi || 0;
   const cos = Math.cos(phi);
   const sin = Math.sin(phi);
-  const cx0 = toNumber(aim.x);
-  const cy0 = toNumber(aim.y);
-  const hx = toNumber(aim.hx);
-  const hy = toNumber(aim.hy);
+  const win = alignWin(aim, spec);
   const size = n + 1;
   const probes = [];
   for (let j = 0; j < size; j++) {
-    const sy = hy * (1 - 2 * j / n);
+    const fy = 1 - 2 * j / n;
     for (let i = 0; i < size; i++) {
-      const sx = hx * (2 * i / n - 1);
-      const cx = cx0 + sx * cos - sy * sin;
-      const cy = cy0 + sx * sin + sy * cos;
+      const fx = 2 * i / n - 1;
+      const c = viewToComplex(win, fx, fy, cos, sin);
       probes.push({
-        cx, cy, zx: 0, zy: 0, dx: 0, dy: 0,
-        escaped: false, dist: 0,
+        cx: c.x,
+        cy: c.y,
+        zx: Real.from(0, spec),
+        zy: Real.from(0, spec),
+        xx: Real.from(0, spec),
+        yy: Real.from(0, spec),
+        xy: Real.from(0, spec),
+        dx: Real.from(0, spec),
+        dy: Real.from(0, spec),
+        ox: Real.from(0, spec),
+        oy: Real.from(0, spec),
+        brentPow: 1,
+        brentLam: 0,
+        iter: 0,
+        escaped: false,
+        interior: false,
+        dist: 0,
       });
     }
   }
-  return { size, probes, pixelSpacing: 2 * Math.abs(hx) / n, budget: 0, peak: 0 };
+  return { size, probes, pixelSpacing: 2 * Math.abs(toNumber(aim.hx)) / n, budget: 0, peak: 0 };
 }
 
-// Unfinished probes all stop at the same iteration. Keep both z and dz/dc
-// so increasing the budget never replays an orbit or changes its DE.
+// Unfinished probes keep z, dz/dc, and iter count so increasing the budget
+// never replays an orbit or changes its DE.
 function advanceDEGrid(grid, maxIters) {
   for (const probe of grid.probes) {
-    if (probe.escaped) continue;
-    const escapedAt = advanceProbe(probe, grid.budget, maxIters);
+    if (probe.escaped || probe.interior || probe.iter >= maxIters) continue;
+    const escapedAt = advanceProbe(probe, probe.iter, maxIters);
+    if (escapedAt > grid.peak) grid.peak = escapedAt;
+  }
+  grid.budget = maxIters;
+}
+
+/** Advance only a subset of probe indices (used for filament-candidate doubling). */
+function advanceDEProbes(grid, indices, maxIters) {
+  for (let k = 0; k < indices.length; k++) {
+    const probe = grid.probes[indices[k]];
+    if (probe.escaped || probe.interior || probe.iter >= maxIters) continue;
+    const escapedAt = advanceProbe(probe, probe.iter, maxIters);
     if (escapedAt > grid.peak) grid.peak = escapedAt;
   }
   grid.budget = maxIters;
@@ -128,7 +161,7 @@ export function autoIterations(aim, _prevIters = 2048, opts = {}) {
   const seed = opts.seedIters != null ? Math.floor(opts.seedIters) : 0;
   let n = Math.max(minIters, scaleFloor, seed);
   const hxN = Math.abs(toNumber(aim.hx));
-  // Deep zoom: skip float Mandelbrot probes (would force Real DE).
+  // Deep zoom: skip f64 Mandelbrot probes (would require multi-limb Real DE).
   // Scale floor + optional scout/escaped peak headroom (no permanent ratchet).
   if (!(hxN > 1e-12)) {
     const peak = opts.peakHint != null ? Number(opts.peakHint) : 0;
@@ -181,7 +214,7 @@ export function autoIterations(aim, _prevIters = 2048, opts = {}) {
     const next = Math.min(cap, budget * 2);
     if (next <= budget) break;
 
-    advanceDEGrid(grid, next);
+    advanceDEProbes(grid, cands, next);
     // Only commit the higher budget if a filament candidate escaped.
     if (!cands.some((idx) => grid.probes[idx].escaped)) break;
 
@@ -193,10 +226,12 @@ export function autoIterations(aim, _prevIters = 2048, opts = {}) {
 
 function alignWin(aim, spec) {
   return {
-    x: realFrom(aim.x, spec),
-    y: realFrom(aim.y, spec),
-    hx: realFrom(aim.hx, spec),
-    hy: realFrom(aim.hy != null ? aim.hy : aim.hx, spec),
+    x: typeof spec === 'string' ? Real.from(aim.x, spec) : realFrom(aim.x, spec),
+    y: typeof spec === 'string' ? Real.from(aim.y, spec) : realFrom(aim.y, spec),
+    hx: typeof spec === 'string' ? Real.from(aim.hx, spec) : realFrom(aim.hx, spec),
+    hy: typeof spec === 'string'
+      ? Real.from(aim.hy != null ? aim.hy : aim.hx, spec)
+      : realFrom(aim.hy != null ? aim.hy : aim.hx, spec),
   };
 }
 
@@ -211,36 +246,57 @@ function viewToComplex(win, fx, fy, cos, sin) {
 }
 
 /**
- * Float Mandelbrot probe with running derivative for exterior DE:
+ * Mandelbrot DE probe using jampary `'f64'` `Real` + `csqrAdd('f64')` with
+ * running derivative for exterior DE and Brent cycle detection:
  *   z ← z²+c,  dz ← 2 z dz + 1  (dz₀ = 0)
  *   d ≈ |z| ln|z| / |dz|  when escaped
  */
 function advanceProbe(probe, start, maxIters) {
-  const { cx, cy } = probe;
-  let { zx, zy, dx, dy } = probe;
+  if (probe.escaped || probe.interior) return 0;
+  const { cx, cy, zx, zy, xx, yy, xy, dx, dy, ox, oy } = probe;
+  let { brentPow, brentLam } = probe;
   for (let i = start; i < maxIters; i++) {
-    const xx = zx * zx;
-    const yy = zy * zy;
-    const r2 = xx + yy;
+    const r2 = xx.toNumber() + yy.toNumber();
     if (r2 > 256) {
       const absZ = Math.sqrt(r2);
-      const absDz = Math.hypot(dx, dy);
+      const absDz = Math.hypot(dx.toNumber(), dy.toNumber());
       probe.dist = absDz > 0 ? (absZ * Math.log(absZ)) / absDz : Infinity;
       probe.escaped = true;
+      probe.iter = i;
       return i;
     }
     // dz ← 2 z dz + 1
-    const ndx = 2 * (zx * dx - zy * dy) + 1;
-    const ndy = 2 * (zx * dy + zy * dx);
-    zy = 2 * zx * zy + cy;
-    zx = xx - yy + cx;
-    dx = ndx;
-    dy = ndy;
+    Real.mul(zx, dx, _deT0);
+    Real.mul(zy, dy, _deT1);
+    _deNdx.copy(_deT0).sub(_deT1).mulNumber(2).addNumber(1);
+    Real.mul(zx, dy, _deT0);
+    Real.mul(zy, dx, _deT1);
+    _deNdy.copy(_deT0).add(_deT1).mulNumber(2);
+    dx.copy(_deNdx);
+    dy.copy(_deNdy);
+    _deStepF64(zx, zy, xx, yy, xy, cx, cy);
+
+    // Brent cycle detection catches attracting interior orbits quickly.
+    if (
+      brentLam > 0
+      && Math.abs(zx.toNumber() - ox.toNumber()) < 1e-14
+      && Math.abs(zy.toNumber() - oy.toNumber()) < 1e-14
+    ) {
+      probe.interior = true;
+      probe.iter = i + 1;
+      return 0;
+    }
+    brentLam++;
+    if (brentLam === brentPow) {
+      ox.copy(zx);
+      oy.copy(zy);
+      brentPow <<= 1;
+      brentLam = 0;
+    }
   }
-  probe.zx = zx;
-  probe.zy = zy;
-  probe.dx = dx;
-  probe.dy = dy;
+  probe.brentPow = brentPow;
+  probe.brentLam = brentLam;
+  probe.iter = maxIters;
   return 0;
 }
 
@@ -266,102 +322,7 @@ function periodsFromRadii(r2s, nDone, best, bestN) {
   return found.slice(0, 3);
 }
 
-function estimatePeriodF(cx, cy, maxIters) {
-  let zx = 0;
-  let zy = 0;
-  const r2s = new Float64Array(maxIters + 1);
-  let best = Infinity;
-  let bestN = 1;
-  let nDone = 0;
-  for (let n = 1; n <= maxIters; n++) {
-    const xx = zx * zx;
-    const yy = zy * zy;
-    zy = 2 * zx * zy + cy;
-    zx = xx - yy + cx;
-    const r2 = zx * zx + zy * zy;
-    r2s[n] = r2;
-    nDone = n;
-    if (r2 < best) {
-      best = r2;
-      bestN = n;
-    }
-    if (!(r2 <= 256) || !Number.isFinite(r2)) break;
-  }
-  return {
-    periods: periodsFromRadii(r2s, nDone, best, bestN),
-    iters: nDone,
-    escaped: nDone < maxIters || !(r2s[nDone] <= 256),
-  };
-}
-
-function dwellF(cx, cy, maxIters) {
-  let zx = 0;
-  let zy = 0;
-  for (let n = 1; n <= maxIters; n++) {
-    const xx = zx * zx;
-    const yy = zy * zy;
-    zy = 2 * zx * zy + cy;
-    zx = xx - yy + cx;
-    const r2 = zx * zx + zy * zy;
-    if (!(r2 <= 256) || !Number.isFinite(r2)) return n;
-  }
-  return maxIters;
-}
-
-/**
- * Newton–Raphson on f_c^p(0) = 0.
- * z ← z² + c, dz/dc ← 2 z dz/dc + 1, then c ← c − z_p / z_p′.
- */
-function newtonNucleusF(cx, cy, period, maxSteps, stepTol) {
-  let x = cx;
-  let y = cy;
-  for (let s = 0; s < maxSteps; s++) {
-    let zx = 0;
-    let zy = 0;
-    let dx = 0;
-    let dy = 0;
-    let diverged = false;
-    for (let i = 0; i < period; i++) {
-      const ndx = 2 * (zx * dx - zy * dy) + 1;
-      const ndy = 2 * (zx * dy + zy * dx);
-      const nzx = zx * zx - zy * zy + x;
-      const nzy = 2 * zx * zy + y;
-      zx = nzx;
-      zy = nzy;
-      dx = ndx;
-      dy = ndy;
-      const mag = zx * zx + zy * zy;
-      if (!Number.isFinite(mag) || mag > 1e12) {
-        diverged = true;
-        break;
-      }
-    }
-    if (diverged) return null;
-    const denom = dx * dx + dy * dy;
-    if (!(denom > 0) || !Number.isFinite(denom)) return null;
-    const sx = (zx * dx + zy * dy) / denom;
-    const sy = (zy * dx - zx * dy) / denom;
-    const step = Math.hypot(sx, sy);
-    if (!Number.isFinite(step) || step > 64) return null;
-    x -= sx;
-    y -= sy;
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-    if (step <= stepTol) break;
-  }
-
-  let zx = 0;
-  let zy = 0;
-  for (let i = 0; i < period; i++) {
-    const nzx = zx * zx - zy * zy + x;
-    zy = 2 * zx * zy + y;
-    zx = nzx;
-  }
-  const residual = Math.hypot(zx, zy);
-  if (!(residual < 1e-3)) return null;
-  return { x, y, period, residual };
-}
-
-function estimatePeriodBD(Cx, Cy, maxIters, spec) {
+function estimatePeriodReal(Cx, Cy, maxIters, spec) {
   const cx = Real.from(Cx, spec);
   const cy = Real.from(Cy, spec);
   const o = makeOrbit(spec, cx, cy);
@@ -389,7 +350,7 @@ function estimatePeriodBD(Cx, Cy, maxIters, spec) {
   };
 }
 
-function dwellBD(Cx, Cy, maxIters, spec) {
+function dwellReal(Cx, Cy, maxIters, spec) {
   const cx = Real.from(Cx, spec);
   const cy = Real.from(Cy, spec);
   const o = makeOrbit(spec, cx, cy);
@@ -403,7 +364,7 @@ function dwellBD(Cx, Cy, maxIters, spec) {
   return maxIters;
 }
 
-function orbitResidualBD(x, y, period, spec) {
+function orbitResidualReal(x, y, period, spec) {
   const cx = Real.from(x, spec);
   const cy = Real.from(y, spec);
   const o = makeOrbit(spec, cx, cy);
@@ -413,7 +374,11 @@ function orbitResidualBD(x, y, period, spec) {
   return Math.hypot(o.zx.toNumber(), o.zy.toNumber());
 }
 
-function newtonNucleusBD(Cx, Cy, period, spec, maxSteps, stepTol) {
+/**
+ * Newton–Raphson on f_c^p(0) = 0 with jampary `Real(spec)` + `csqrAdd(spec)`.
+ * z ← z² + c, dz/dc ← 2 z dz/dc + 1, then c ← c − z_p / z_p′.
+ */
+function newtonNucleusReal(Cx, Cy, period, spec, maxSteps, stepTol) {
   const x = Real.from(Cx, spec);
   const y = Real.from(Cy, spec);
   const zx = Real(spec);
@@ -468,13 +433,13 @@ function newtonNucleusBD(Cx, Cy, period, spec, maxSteps, stepTol) {
     sy.copy(zy).mul(dx);
     t0.copy(zx).mul(dy);
     sy.sub(t0).div(denom);
-    const step = Math.hypot(sx.toNumber(), sy.toNumber());
-    if (!Number.isFinite(step) || step > 64) return null;
+    const stepLen = Math.hypot(sx.toNumber(), sy.toNumber());
+    if (!Number.isFinite(stepLen) || stepLen > 64) return null;
     x.sub(sx);
     y.sub(sy);
-    if (step <= stepTol) break;
+    if (stepLen <= stepTol) break;
   }
-  const residual = orbitResidualBD(x, y, period, spec);
+  const residual = orbitResidualReal(x, y, period, spec);
   if (!(residual < 1e-3)) return null;
   return { x, y, period, residual };
 }
@@ -511,26 +476,6 @@ function pickNucleus(candidates, aim, spec) {
   return bestInside || bestNear || bestAny;
 }
 
-function sampleViewPoint(aim, fx, fy, useFloat, spec) {
-  const phi = aim.phi || 0;
-  const cos = Math.cos(phi);
-  const sin = Math.sin(phi);
-  if (useFloat) {
-    const cx0 = toNumber(aim.x);
-    const cy0 = toNumber(aim.y);
-    const hx = toNumber(aim.hx);
-    const hy = toNumber(aim.hy != null ? aim.hy : aim.hx);
-    const zx = hx * fx;
-    const zy = hy * fy;
-    return {
-      cx: cx0 + zx * cos - zy * sin,
-      cy: cy0 + zx * sin + zy * cos,
-    };
-  }
-  const p = viewToComplex(alignWin(aim, spec), fx, fy, cos, sin);
-  return { Cx: p.x, Cy: p.y };
-}
-
 /**
  * Find a reference point by Newton–Raphson on a nearby Mandelbrot nucleus.
  * Seeds are ranked by dwell, then each candidate period is refined until
@@ -544,79 +489,60 @@ export function searchOriginNewtonRaphson(aim, opts = {}) {
   const maxIters = Math.max(32, (opts.maxIters != null ? opts.maxIters : 2048) | 0);
   const digits = opts.digits != null ? opts.digits : digitsForScale(aim.hx);
   const hxN = Math.abs(toNumber(aim.hx));
-  const useFloat = Number.isFinite(hxN) && hxN > 1e-10;
-  const workDigits = Math.max(16, (digits | 0) + 8);
-  const spec = cameraSpec(aim.hx, workDigits);
+  const shallow = Number.isFinite(hxN) && hxN > 1e-10;
+  const camSpec = cameraSpec(aim.hx, Math.max(16, (digits | 0) + 8));
+  const workSpec = shallow ? 'f64' : camSpec;
+  const phi = aim.phi || 0;
+  const cos = Math.cos(phi);
+  const sin = Math.sin(phi);
+  const win = alignWin(aim, workSpec);
   const probes = [];
   const found = [];
 
-  if (useFloat) {
-    const grid = 5;
-    const rankCap = Math.min(maxIters, 4096);
-    const periodCap = Math.min(maxIters, 50000);
-    const seeds = [];
-    for (let j = 0; j < grid; j++) {
-      const fy = 1 - 2 * j / (grid - 1);
-      for (let i = 0; i < grid; i++) {
-        const fx = 2 * i / (grid - 1) - 1;
-        const p = sampleViewPoint(aim, fx, fy, true, spec);
-        probes.push({ x: realFrom(p.cx, spec), y: realFrom(p.cy, spec) });
-        seeds.push({
-          cx: p.cx,
-          cy: p.cy,
-          dwell: dwellF(p.cx, p.cy, rankCap),
-          center: i === ((grid / 2) | 0) && j === ((grid / 2) | 0),
-        });
-      }
-    }
-    seeds.sort((a, b) => (b.dwell - a.dwell) || (b.center - a.center));
-    const stepTol = Math.max(1e-14, hxN * 1e-8);
-    const tried = Math.min(4, seeds.length);
-    for (let s = 0; s < tried; s++) {
-      const seed = seeds[s];
-      const est = estimatePeriodF(seed.cx, seed.cy, periodCap);
-      for (const period of est.periods) {
-        if (!(period >= 1)) continue;
-        const nuc = newtonNucleusF(seed.cx, seed.cy, period, 32, stepTol);
-        if (nuc) found.push({ x: realFrom(nuc.x, spec), y: realFrom(nuc.y, spec), period: nuc.period, residual: nuc.residual });
-      }
-      if (found.length >= 3) break;
-    }
-  } else {
-    const grid = 3;
-    const rankCap = Math.min(maxIters, 2048);
-    const periodCap = Math.min(maxIters, 20000);
-    const seeds = [];
-    for (let j = 0; j < grid; j++) {
-      const fy = 1 - 2 * j / (grid - 1);
-      for (let i = 0; i < grid; i++) {
-        const fx = 2 * i / (grid - 1) - 1;
-        const p = sampleViewPoint(aim, fx, fy, false, spec);
-        probes.push({ x: p.Cx, y: p.Cy });
-        seeds.push({
-          Cx: p.Cx,
-          Cy: p.Cy,
-          dwell: dwellBD(p.Cx, p.Cy, rankCap, spec),
-          center: i === 1 && j === 1,
-        });
-      }
-    }
-    seeds.sort((a, b) => (b.dwell - a.dwell) || (b.center - a.center));
-    const stepTol = Number.isFinite(hxN) ? Math.max(0, hxN * 1e-6) : 0;
-    const tried = Math.min(3, seeds.length);
-    for (let s = 0; s < tried; s++) {
-      const seed = seeds[s];
-      const est = estimatePeriodBD(seed.Cx, seed.Cy, periodCap, spec);
-      for (const period of est.periods) {
-        if (!(period >= 1)) continue;
-        const nuc = newtonNucleusBD(seed.Cx, seed.Cy, period, spec, 16, stepTol);
-        if (nuc) found.push({ x: nuc.x, y: nuc.y, period: nuc.period, residual: nuc.residual });
-      }
-      if (found.length >= 2) break;
+  const grid = shallow ? 5 : 3;
+  const rankCap = Math.min(maxIters, shallow ? 4096 : 2048);
+  const periodCap = Math.min(maxIters, shallow ? 50000 : 20000);
+  const seeds = [];
+  for (let j = 0; j < grid; j++) {
+    const fy = 1 - 2 * j / (grid - 1);
+    for (let i = 0; i < grid; i++) {
+      const fx = 2 * i / (grid - 1) - 1;
+      const p = viewToComplex(win, fx, fy, cos, sin);
+      probes.push({ x: realFrom(p.x, camSpec), y: realFrom(p.y, camSpec) });
+      seeds.push({
+        Cx: p.x,
+        Cy: p.y,
+        dwell: dwellReal(p.x, p.y, rankCap, workSpec),
+        center: i === ((grid / 2) | 0) && j === ((grid / 2) | 0),
+      });
     }
   }
+  seeds.sort((a, b) => (b.dwell - a.dwell) || (b.center - a.center));
+  const stepTol = shallow
+    ? Math.max(1e-14, hxN * 1e-8)
+    : (Number.isFinite(hxN) ? Math.max(0, hxN * 1e-6) : 0);
+  const maxSteps = shallow ? 32 : 16;
+  const maxFound = shallow ? 3 : 2;
+  const tried = Math.min(shallow ? 4 : 3, seeds.length);
+  for (let s = 0; s < tried; s++) {
+    const seed = seeds[s];
+    const est = estimatePeriodReal(seed.Cx, seed.Cy, periodCap, workSpec);
+    for (const period of est.periods) {
+      if (!(period >= 1)) continue;
+      const nuc = newtonNucleusReal(seed.Cx, seed.Cy, period, workSpec, maxSteps, stepTol);
+      if (nuc) {
+        found.push({
+          x: realFrom(nuc.x, camSpec),
+          y: realFrom(nuc.y, camSpec),
+          period: nuc.period,
+          residual: nuc.residual,
+        });
+      }
+    }
+    if (found.length >= maxFound) break;
+  }
 
-  const picked = pickNucleus(found, aim, spec);
+  const picked = pickNucleus(found, aim, camSpec);
   if (picked) {
     return {
       x: picked.x,
@@ -627,8 +553,8 @@ export function searchOriginNewtonRaphson(aim, opts = {}) {
     };
   }
   return {
-    x: realFrom(aim.x, spec),
-    y: realFrom(aim.y, spec),
+    x: realFrom(aim.x, camSpec),
+    y: realFrom(aim.y, camSpec),
     method: 'newton',
     peakIters: 0,
     probes,

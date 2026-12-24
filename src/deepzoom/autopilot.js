@@ -1,6 +1,9 @@
 /**
  * Autopilot targeting: coarse escape-time grid, score the set boundary,
  * return a complex point to steer the dive toward.
+ *
+ * Uses jampary `Real(spec)` + `csqrAdd(spec)` across all scales (`'f64'` at
+ * shallow scales, wide `Real` at deep scales).
  */
 import { Real, clone, csqrAdd } from 'jampary';
 import {
@@ -31,7 +34,7 @@ export const AUTOPILOT_LOG_STEP = 0.7;
 
 const GRID = 11;
 const COVERAGE = 0.52;
-const FLOAT_HX_MIN = 1e-30;
+const FLOAT_HX_MIN = 1e-13;
 const SAMPLE_ITER_MAX = 2400;
 
 /**
@@ -46,19 +49,6 @@ export function sampleItersForAutopilot(_currentIters, hx) {
   const depth = lg != null && Number.isFinite(lg) ? Math.max(0, lg) : 0;
   // Base 320 at home scale; +100 per decade of zoom; hard cap SAMPLE_ITER_MAX.
   return Math.min(SAMPLE_ITER_MAX, Math.max(320, Math.round(320 + depth * 100)));
-}
-
-function escapeFloat(cx, cy, maxIters) {
-  let zx = 0;
-  let zy = 0;
-  for (let i = 0; i < maxIters; i++) {
-    const xx = zx * zx;
-    const yy = zy * zy;
-    if (xx + yy > 256) return i;
-    zy = 2 * zx * zy + cy;
-    zx = xx - yy + cx;
-  }
-  return maxIters;
 }
 
 function escapeReal(Cx, Cy, maxIters, spec) {
@@ -93,28 +83,9 @@ function mapFxFy(win, fx, fy, cos, sin) {
   };
 }
 
-function sampleAt(aim, fx, fy, maxIters, useFloat, win, cos, sin, spec, cx0, cy0, hx, hy) {
-  if (useFloat) {
-    const zx = hx * fx;
-    const zy = hy * fy;
-    const cx = cx0 + zx * cos - zy * sin;
-    const cy = cy0 + zx * sin + zy * cos;
-    return escapeFloat(cx, cy, maxIters);
-  }
+function sampleAt(fx, fy, maxIters, win, cos, sin, workSpec) {
   const c = mapFxFy(win, fx, fy, cos, sin);
-  return escapeReal(c.x, c.y, maxIters, spec);
-}
-
-function pointFromFxFy(aim, fx, fy, useFloat, win, cos, sin, spec, cx0, cy0, hx, hy) {
-  if (useFloat) {
-    const zx = hx * fx;
-    const zy = hy * fy;
-    return {
-      x: realFrom(cx0 + zx * cos - zy * sin, spec),
-      y: realFrom(cy0 + zx * sin + zy * cos, spec),
-    };
-  }
-  return mapFxFy(win, fx, fy, cos, sin);
+  return escapeReal(c.x, c.y, maxIters, workSpec);
 }
 
 /**
@@ -130,34 +101,29 @@ export function acquireAutopilotTarget(aim, opts = {}) {
   const coverage = opts.coverage != null ? opts.coverage : COVERAGE;
   const iter = opts.maxIter != null
     ? opts.maxIter
-    : sampleItersForAutopilot(1000);
+    : sampleItersForAutopilot(1000, aim.hx);
 
   const phi = aim.phi || 0;
   const cos = Math.cos(phi);
   const sin = Math.sin(phi);
   const dig = Math.max(2, digitsForScale(aim.hx) | 0);
-  const spec = cameraSpec(aim.hx, dig);
+  const camSpec = cameraSpec(aim.hx, dig);
+  const hxN = Math.abs(toNumber(aim.hx));
+  const workSpec = Number.isFinite(hxN) && hxN > FLOAT_HX_MIN ? 'f64' : camSpec;
   const win = {
-    x: realFrom(aim.x, spec),
-    y: realFrom(aim.y, spec),
-    hx: realFrom(aim.hx, spec),
-    hy: realFrom(aim.hy, spec),
+    x: typeof workSpec === 'string' ? Real.from(aim.x, workSpec) : realFrom(aim.x, workSpec),
+    y: typeof workSpec === 'string' ? Real.from(aim.y, workSpec) : realFrom(aim.y, workSpec),
+    hx: typeof workSpec === 'string' ? Real.from(aim.hx, workSpec) : realFrom(aim.hx, workSpec),
+    hy: typeof workSpec === 'string'
+      ? Real.from(aim.hy != null ? aim.hy : aim.hx, workSpec)
+      : realFrom(aim.hy != null ? aim.hy : aim.hx, workSpec),
   };
-  const hxN = Math.abs(toNumber(win.hx));
-  const hyN = Math.abs(toNumber(win.hy));
-  const useFloat = Number.isFinite(hxN) && hxN > FLOAT_HX_MIN;
-  const cx0 = toNumber(win.x);
-  const cy0 = toNumber(win.y);
-  const hx = hxN;
-  const hy = Number.isFinite(hyN) && hyN > 0 ? hyN : hxN;
 
   const values = new Float64Array(cols * rows);
   for (let y = 0; y < rows; y++) {
     for (let x = 0; x < cols; x++) {
       const { fx, fy } = gridFxFy(x, y, cols, rows, coverage);
-      values[y * cols + x] = sampleAt(
-        aim, fx, fy, iter, useFloat, win, cos, sin, spec, cx0, cy0, hx, hy,
-      );
+      values[y * cols + x] = sampleAt(fx, fy, iter, win, cos, sin, workSpec);
     }
   }
 
@@ -208,9 +174,7 @@ export function acquireAutopilotTarget(aim, opts = {}) {
     for (let rx = -2; rx <= 2; rx++) {
       const fx = best.fx + rx * cellFx * 0.18;
       const fy = best.fy + ry * cellFy * 0.18;
-      const v = sampleAt(
-        aim, fx, fy, iter, useFloat, win, cos, sin, spec, cx0, cy0, hx, hy,
-      );
+      const v = sampleAt(fx, fy, iter, win, cos, sin, workSpec);
       if (v >= iter * 0.997 || v < iter * 0.24) continue;
       // Stronger dwell preference when refining aim inside the winning cell.
       const score = v / iter * 1.35 - 0.008 * Math.hypot(rx, ry);
@@ -221,8 +185,12 @@ export function acquireAutopilotTarget(aim, opts = {}) {
     }
   }
 
-  const point = pointFromFxFy(
-    aim, refined.fx, refined.fy, useFloat, win, cos, sin, spec, cx0, cy0, hx, hy,
-  );
+  const camWin = {
+    x: realFrom(aim.x, camSpec),
+    y: realFrom(aim.y, camSpec),
+    hx: realFrom(aim.hx, camSpec),
+    hy: realFrom(aim.hy != null ? aim.hy : aim.hx, camSpec),
+  };
+  const point = mapFxFy(camWin, refined.fx, refined.fy, cos, sin);
   return { x: point.x, y: point.y, score: best.score };
 }

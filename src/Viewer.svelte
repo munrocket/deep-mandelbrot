@@ -4,7 +4,7 @@
   import {
     prepareView, digitsForScale, toNumber, negLog10Abs,
     autoIterations, searchOriginNewtonRaphson,
-    originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep,
+    originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep, originInView,
     autoAlgoForView, shouldAutoBla, shouldAutoTinyZ, preparedCacheKey, viewHalfExtent,
     computeReference, findPeriodicNucleus,
   } from './deepzoom/index.js';
@@ -60,7 +60,7 @@
   export let onReset = () => {};
   export let showIters = 2048;
   export let showAlgo = 'PT';
-  /** Footer float suffix: `''` f32, `'i'` f32e. */
+  /** Footer float suffix: `''` f32, `'e'` f32e. */
   export let showFloat = '';
   export let showTiming = '…';
   export let coloring = 'smooth';
@@ -172,6 +172,11 @@
 
   onMount(() => {
     let renderer = null;
+    /** Tiling source image for the `tiling` coloring (loaded once, re-uploaded per device). */
+    const TILE_IMAGE_URL = 'images/doge.jpg';
+    /** @type {Promise<ImageBitmap|null>|null} */
+    let tileImagePromise = null;
+    let tileImageUploaded = false;
 
     /** Keep the footer float suffix in sync with the pipeline the next frame will use. */
     function refreshShowFloat(hx, hy = hx) {
@@ -327,22 +332,34 @@
         && hxNow > 0 && (hxNow / prevHx) < ZOOM_IN_RATIO;
     }
 
+    /** Memoized autoIterations result to avoid double probing between previewBudget() and draw(). */
+    const autoBudgetCache = { key: '', value: MIN_ITERS };
+
     /** Iteration budget for a view: auto heuristic × user mult, or a hash/export pin. */
     function computeBudget(snap, { reuseSameView = false } = {}) {
       const key = aimKey(snap);
       const sameView = !!(reuseSameView && cachedOrigin && cachedAimKey === key);
       let autoBase = prevAuto;
-      if (!sameView) {
+      if (!sameView && exportItersExact == null) {
         const peakHint = pendingWinner && pendingWinner.maxIter > 0
           ? pendingWinner.maxIter
           : 0;
-        autoBase = autoIterations(snap, committedAuto, {
-          minIters: MIN_ITERS,
-          grid: 8,
-          pixels: digitPixels(),
-          seedIters: zoomInFromPrev(snap) ? committedAuto : 0,
-          peakHint,
-        });
+        const pixels = digitPixels();
+        const seedIters = zoomInFromPrev(snap) ? committedAuto : 0;
+        const cacheKey = `${key}|${pixels}|${seedIters}|${peakHint}`;
+        if (autoBudgetCache.key === cacheKey) {
+          autoBase = autoBudgetCache.value;
+        } else {
+          autoBase = autoIterations(snap, committedAuto, {
+            minIters: MIN_ITERS,
+            grid: 8,
+            pixels,
+            seedIters,
+            peakHint,
+          });
+          autoBudgetCache.key = cacheKey;
+          autoBudgetCache.value = autoBase;
+        }
       }
       let imax;
       let hashItersThisDraw = null;
@@ -1055,9 +1072,66 @@
         seedOrigin = centerOrigin;
       }
 
-      // Step 1: Prepare seed orbit (without running Newton yet) & run coarse GPU scout.
+      // Step 1: Prepare seed orbit (without running Newton yet).
+      // Fast-path: if the seed is central and already survives to scoutImax,
+      // skip the GPU scout pass (no extra scout pipeline compile or GPU readback stall)
+      // and avoid building a throwaway 65k BQA/BLA table when imax > scoutImax.
       const t0 = performance.now();
-      const seedPrepared = prepareForOrigin(seedOrigin, scoutImax, dig, viewAim, 0);
+      const seedCentral = seedOrigin === centerOrigin || originInView(seedOrigin, viewAim, 0.5);
+      let seedPrepared = null;
+      if (imax > scoutImax) {
+        const seedKey = preparedCacheKey(seedOrigin, dig);
+        const cached = preparedCache.key === seedKey ? preparedCache.entry : null;
+        if (cached && cached.ref && cached.ref.periodic) {
+          pendingWinner = null;
+          return {
+            origin: cached.origin,
+            method: 'scout-nucleus',
+            probes: [{ x: cached.origin.x, y: cached.origin.y }],
+            scoutMs: performance.now() - t0,
+            peakIters: imax,
+            seedPrepared: cached,
+          };
+        }
+        const probe = cached && cached.ref && cached.ref.M >= scoutImax
+          ? cached.ref
+          : computeReference(seedOrigin.x, seedOrigin.y, scoutImax, {
+              digits: dig,
+              scale: realFrom(viewAim.hx),
+            });
+        if (seedCentral && probe.M >= scoutImax) {
+          if (imax >= 65536 && dig <= 160) {
+            const nuc = findPeriodicNucleus(seedOrigin, viewAim, probe, dig, imax);
+            if (nuc) {
+              pendingWinner = null;
+              return {
+                origin: nuc.origin,
+                method: 'scout-nucleus',
+                probes: [{ x: nuc.origin.x, y: nuc.origin.y }],
+                scoutMs: performance.now() - t0,
+                peakIters: imax,
+                precomputedRef: nuc.ref,
+              };
+            }
+          }
+          return {
+            origin: seedOrigin,
+            method: 'scout-seed-cap',
+            probes: [{ x: seedOrigin.x, y: seedOrigin.y }],
+            scoutMs: performance.now() - t0,
+            peakIters: scoutImax,
+            precomputedRef: probe,
+            precomputedBudget: scoutImax,
+          };
+        }
+        // Seed escaped early or is off-center: reuse probe (no duplicate orbit trace) for GPU scout.
+        seedPrepared = prepareForOrigin(seedOrigin, scoutImax, dig, viewAim, 0, {
+          precomputedRef: probe,
+          precomputedBudget: scoutImax,
+        });
+      } else {
+        seedPrepared = prepareForOrigin(seedOrigin, scoutImax, dig, viewAim, 0);
+      }
       // If the seed itself is already a cached periodic nucleus, reuse it directly.
       if (seedPrepared.ref && seedPrepared.ref.periodic) {
         pendingWinner = null;
@@ -1067,6 +1141,18 @@
           probes: [{ x: seedPrepared.origin.x, y: seedPrepared.origin.y }],
           scoutMs: performance.now() - t0,
           peakIters: imax,
+          seedPrepared,
+        };
+      }
+      // If the seed is central and already survived the entire frame budget (imax <= scoutImax),
+      // no viewport pixel can beat it — skip GPU scout pipeline compile & readback completely.
+      if (seedCentral && seedPrepared.ref && seedPrepared.ref.M >= scoutImax) {
+        return {
+          origin: seedPrepared.origin,
+          method: zoomIn ? 'center' : 'scout-seed',
+          probes: [{ x: seedPrepared.origin.x, y: seedPrepared.origin.y }],
+          scoutMs: performance.now() - t0,
+          peakIters: scoutImax,
           seedPrepared,
         };
       }
@@ -1285,6 +1371,8 @@
         transitionFrom = null;
         transitionTo = null;
         preferProgressive = true;
+        // Fresh device: the tiling texture must be re-uploaded.
+        tileImageUploaded = false;
 
         renderer = await createRenderer(gpuCanvas, { gpuTimestamps: exportLognu, coloring });
         if (dead) {
@@ -1416,6 +1504,38 @@
       }
     }
 
+    /** Tiling source image, loaded once per page for the `tiling` coloring. */
+    function loadTileImage() {
+      if (tileImagePromise) return tileImagePromise;
+      tileImagePromise = (async () => {
+        try {
+          const res = await fetch(TILE_IMAGE_URL, { cache: 'force-cache' });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const blob = await res.blob();
+          return await createImageBitmap(blob, {
+            colorSpaceConversion: 'none',
+            premultiplyAlpha: 'none',
+          });
+        } catch (err) {
+          console.error('tiling image load failed:', err);
+          return null;
+        }
+      })();
+      return tileImagePromise;
+    }
+
+    /** Upload the tiling image once the renderer exists (no-op when already set). */
+    async function ensureTileImage() {
+      if (!renderer || tileImageUploaded) return;
+      const bmp = await loadTileImage();
+      if (!bmp || !renderer || dead) return;
+      try {
+        if (renderer.setTileImage(bmp)) tileImageUploaded = true;
+      } catch (err) {
+        console.error('tiling image upload failed:', err);
+      }
+    }
+
     async function applyColoring(nextId) {
       const id = exportLognu ? 'smooth' : (nextId || 'smooth');
       coloring = id;
@@ -1433,6 +1553,10 @@
           transitionActive = false;
           transitionFrom = null;
           transitionTo = null;
+        }
+        if (id === 'tiling') {
+          // Tile pixels feed the present pass only; compute is unaffected.
+          await ensureTileImage();
         }
         return true;
       } catch (err) {
@@ -3044,6 +3168,8 @@
 
     (async () => {
       try {
+        // Overlap tiling texture fetch/decode with WebGPU device + pipeline startup.
+        if (!exportLognu && coloring === 'tiling') loadTileImage();
         renderer = await createRenderer(gpuCanvas, {
           gpuTimestamps: exportLognu,
           coloring,
