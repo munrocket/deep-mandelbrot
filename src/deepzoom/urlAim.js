@@ -1,6 +1,6 @@
 /**
  * Persist view aim + coloring + iters + optional forced algo in the URL hash:
- *   #x=…&y=…&scale=…&phi=…&c=stripe&iters=…&algo=bqa&tinyz=1&fgpu=f32ei
+ *   #x=…&y=…&scale=…&phi=…&c=stripe&iters=…&algo=bqa&tinyz=1&fgpu=f32e
  * scale is half-width. Aspect (hy) is fixed on draw.
  * Default view (-0.75, 0, min(hx,hy)=2, smooth, auto algo, no tinyz) → empty hash.
  * Half-extents use min: hx = 2·max(1,aspect) so the set fits any aspect.
@@ -13,17 +13,16 @@
  *
  * tinyz routing:
  *   - By default, `tinyz=` is OMITTED and the renderer turns tiny-Z on
- *     automatically past the f32ei depth gate.
+ *     automatically past the tiny-Z depth gate.
  *   - `#tinyz=1` forces tiny-Z on; `#tinyz=0` forces it off. Both stay in the URL.
  *   - A legacy `?tinyz` / `?tinyz=0` is read once, then moved into the hash.
  *
  * fgpu routing:
- *   - By default, `fgpu=` is OMITTED and the renderer picks f32 / f32eh / f32ei
- *     from zoom depth (and shader-f16 availability).
- *   - `#fgpu=f32`, `#fgpu=f32eh`, or `#fgpu=f32ei` pins that GPU float tier
- *     and stays in the URL.
+ *   - By default, `fgpu=` is OMITTED and the renderer picks f32 / f32e
+ *     from zoom depth.
+ *   - `#fgpu=f32` or `#fgpu=f32e` pins that GPU float tier and stays in the URL.
  */
-import { bd, ZERO, add, rounding, digitsForScale, toNumber } from './float.js';
+import { realFrom, cameraSpec, digitsForScale, toNumber } from './scale.js';
 import { DEFAULT_COLORING, resolveColoring } from './color.wgsl.js';
 
 const DEFAULT_X = '-0.75';
@@ -110,11 +109,11 @@ export function readTinyZOverride(hash, search) {
   }
 }
 
-/** Normalize a GPU float pin to `'f32' | 'f32eh' | 'f32ei'`, or `null` when absent/invalid. */
+/** Normalize a GPU float pin to `'f32' | 'f32e'`, or `null` when absent/invalid. */
 export function normalizeFgpu(v) {
   if (v == null || v === '') return null;
   const s = String(v).trim().toLowerCase();
-  if (s === 'f32' || s === 'f32eh' || s === 'f32ei') return s;
+  if (s === 'f32' || s === 'f32e') return s;
   return null;
 }
 
@@ -164,9 +163,9 @@ function formatScientific(plain) {
 
 /** x/y at the active significant-digit budget. */
 export function formatXY(v, digits) {
-  const rounded = add(bd(v), ZERO, rounding(digits));
-  const plain = rounded.toString();
-  const n = toNumber(rounded);
+  const x = realFrom(v);
+  const plain = digits != null ? x.toString(digits) : x.toString();
+  const n = toNumber(x);
   // Small ordinates (this view's Y ~ 3e-22) otherwise print a long run of leading zeros.
   if (n !== 0 && Number.isFinite(n) && Math.abs(n) < 1e-4) {
     return formatScientific(plain);
@@ -268,7 +267,7 @@ export function serializeAim(aim, {
   return p.toString();
 }
 
-/** @returns {null | { x, y, hx, hy, phi: number, coloring: string, iters: number|null, algo: 'PT'|'BLA'|'BQA'|null, tinyz: boolean|null, fgpu: 'f32'|'f32eh'|'f32ei'|null }} */
+/** @returns {null | { x, y, hx, hy, phi: number, coloring: string, iters: number|null, algo: 'PT'|'BLA'|'BQA'|null, tinyz: boolean|null, fgpu: 'f32'|'f32e'|null }} */
 export function parseAim(hash) {
   const raw = String(hash || '').replace(/^#/, '');
   if (!raw) return null;
@@ -283,14 +282,15 @@ export function parseAim(hash) {
   const ss = p.get('scale');
   if (xs == null || ys == null || ss == null) return null;
   try {
-    const hx = bd(ss);
+    const hx = realFrom(ss);
+    const spec = cameraSpec(hx);
     const phi = p.has('phi') ? Number(p.get('phi')) : 0;
     if (!Number.isFinite(phi)) return null;
     return {
-      x: bd(xs),
-      y: bd(ys),
-      hx,
-      hy: hx,
+      x: realFrom(xs, spec),
+      y: realFrom(ys, spec),
+      hx: realFrom(hx, spec),
+      hy: realFrom(hx, spec),
       phi,
       coloring: normalizeColoring(p.get('c')),
       iters: parseIters(p.get('iters')),
@@ -343,7 +343,7 @@ function locationWithoutQueryTinyZ(hash) {
  *   push: true → history.pushState (Back/Forward between zooms);
  *         false/omit → replaceState (live pan/wheel without spamming history).
  *   tinyz: true/false writes hash tinyz=1/0; null/omit leaves auto tiny-Z out of the URL.
- *   fgpu: 'f32'|'f32eh'|'f32ei' pins the GPU float tier; null/omit leaves auto out of the URL.
+ *   fgpu: 'f32'|'f32e' pins the GPU float tier; null/omit leaves auto out of the URL.
  */
 export function writeAimToLocation(aim, opts = {}) {
   if (typeof history === 'undefined' || typeof location === 'undefined') return;

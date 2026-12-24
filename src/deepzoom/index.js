@@ -1,16 +1,12 @@
 /**
- * Deep zoom Mandelbrot: BigDecimal/Double reference → WebGPU storage buffer,
+ * Deep zoom Mandelbrot: jampary Real reference → WebGPU storage buffer,
  * perturbation + Linear BLA (24 B) + Quadratic BQA (32 B).
  * Series approximation is intentionally omitted.
  */
 export {
-  Double, Triple, Quad, FixedPoint, DD_MAX_DIGITS, TD_MAX_DIGITS, QD_MAX_DIGITS,
-  float, createFloat, csqrAdd,
-  getFloatMode, setFloatMode, backendTierFor, useDoubleFor, useTripleFor, useQuadFor,
-  frexp, deltaDivScale,
-  bd, rounding, digitsForScale, toNumber, negLog10Abs,
-  add, sub, mul, div, trimToDigits, bdFrexp, bdDeltaDivScale,
-} from './float.js';
+  realFrom, cameraSpec, frexp, deltaDivScale,
+  digitsForScale, toNumber, negLog10Abs,
+} from './scale.js';
 export { searchOriginNewtonRaphson, autoIterations } from './search.js';
 export {
   originFromScoutPixel,
@@ -18,7 +14,10 @@ export {
   pendingWinnerStillDeep,
 } from './scout.js';
 
-import { ZERO, bd, sub, div, rounding, digitsForScale, toNumber, trimToDigits, bdFrexp, cmp } from './float.js';
+import { clone } from 'jampary';
+import {
+  realFrom, cameraSpec, digitsForScale, toNumber, frexp,
+} from './scale.js';
 import {
   computeReference,
   extendReference,
@@ -27,7 +26,7 @@ import {
   detectRunningMinPeriods,
 } from './reference.js';
 import { buildBLA, buildBQA, packBLABuffer, skipBufferAlgo } from './perturbation.js';
-import { EXTENDED_SCALE_THRESHOLD, F32EI_DEPTH_THRESHOLD } from './shaders.wgsl.js';
+import { EXTENDED_SCALE_THRESHOLD, F32E_DEPTH_THRESHOLD } from './shaders.wgsl.js';
 
 export {
   computeReference,
@@ -44,7 +43,7 @@ export {
 export function preparedCacheKey(origin, digits) {
   // Use BD strings — bare toNumber(origin) collapses distinct ultra-deep centers.
   // maxIters is not part of the key: higher budgets extend the cached orbit.
-  return `${bd(origin.x).toString()}|${bd(origin.y).toString()}|${digits | 0}`;
+  return `${realFrom(origin.x).toString()}|${realFrom(origin.y).toString()}|${digits | 0}`;
 }
 
 /**
@@ -55,33 +54,41 @@ export function blaEpsForScale(_hx) {
   return Math.pow(2, -24);
 }
 
-/** Skip-table minLevel: omit level 0 (1-step skips); verified 0% mask / 0 MAE via test:bla-eps. */
-export function blaMinLevelForScale(_hx) {
+/**
+ * Skip-table minLevel: omit level 0 (1-step skips); for huge orbits (`M > 512k`),
+ * raise minLevel progressively so table RAM/VRAM stays well below WebGPU limits
+ * and CPU skips packing millions of tiny 2/4/8-step entries.
+ */
+export function blaMinLevelForScale(_hx, M = 0) {
+  if (M > 8000000) return 4; // l >= 16 (~8× smaller: 35.7M → ~143 MB BQA)
+  if (M > 2000000) return 3; // l >= 8  (~4× smaller)
+  if (M > 512000)   return 2; // l >= 4  (~2× smaller)
   return 1;
 }
 
 /**
  * Automatic tiered shader algo thresholds (used whenever URL omits `algo=`):
- *   - scale <= 1e-151 (or sub-f64) → 'BLA' (24 B linear; upper levels saturate Q in f32)
- *   - scale <= 1e-20 OR (imax >= 100k & scale <= 1e-10) → 'BQA' (32 B quadratic)
+ *   - scale <= 1e-120 (or sub-f64) → 'BLA' (24 B linear; Q saturates & |δ| stays in f32 underflow)
+ *   - scale <= 1e-90 & imax < 2M   → 'BLA' (linear wins total CPU+GPU wall time)
+ *   - scale <= 1e-20 OR (imax >= 150k & scale <= 1e-12) → 'BQA' (32 B quadratic)
  *   - otherwise → 'PT' (pure perturbation, no skip table overhead)
  */
-export const AUTO_BLA_SCALE = 1e-20;
 export const AUTO_BQA_SCALE = 1e-20;
-export const AUTO_BQA_HIGH_ITER_SCALE = 1e-10;
-export const AUTO_BQA_HIGH_ITER_MIN = 100000;
-export const AUTO_LINEAR_BLA_SCALE = F32EI_DEPTH_THRESHOLD;
+export const AUTO_BQA_HIGH_ITER_SCALE = 1e-12;
+export const AUTO_BQA_HIGH_ITER_MIN = 150000;
+export const AUTO_BLA_SCALE = 1e-90;
+export const AUTO_BLA_FORCE_SCALE = 1e-120;
+export const AUTO_BLA_HIGH_ITER_MAX = 2000000;
 
 /**
- * Auto tiny-Z once the larger half-extent hits the f32ei depth gate (1e-151).
- * Matches f32ei activation so f32eh never needs tiny-Z variants; l8 (1e-180)
- * and l9 (1e-220) pack |Z| < 2^-124 automatically, while shallower views stay
- * on lean plain shaders unless tinyz is forced on.
+ * Auto tiny-Z once the larger half-extent hits the tiny-Z depth gate (1e-151).
+ * l8 (1e-180) and l9 (1e-220) pack |Z| < 2^-124 automatically, while shallower
+ * views stay on lean plain shaders unless tinyz is forced on.
  */
-export const TINYZ_AUTO_SCALE = F32EI_DEPTH_THRESHOLD;
+export const TINYZ_AUTO_SCALE = F32E_DEPTH_THRESHOLD;
 
 function halfExtent(v) {
-  const n = Math.abs(typeof v === 'number' ? v : toNumber(bd(v)));
+  const n = Math.abs(typeof v === 'number' ? v : toNumber(v));
   return Number.isFinite(n) ? n : 0;
 }
 
@@ -110,15 +117,16 @@ export function wantTinyZPack(hx, hy = hx, forced = null) {
 
 /**
  * Tiered automatic shader selection when URL does not explicitly pin `algo=`.
- * @param hx view half-width (number or BigDecimal)
+ * @param hx view half-width (number or jampary Real)
  * @param {number} [imax=0] active iteration budget
  * @returns {'PT' | 'BLA' | 'BQA'}
  */
 export function autoAlgoForView(hx, imax = 0) {
-  const x = typeof hx === 'number' ? null : bd(hx);
+  const x = typeof hx === 'number' ? null : realFrom(hx);
   const s = Math.abs(typeof hx === 'number' ? hx : toNumber(x));
   if (Number.isFinite(s) && s > 0) {
-    if (s <= AUTO_LINEAR_BLA_SCALE) return 'BLA';
+    if (s <= AUTO_BLA_FORCE_SCALE) return 'BLA';
+    if (s <= AUTO_BLA_SCALE && imax < AUTO_BLA_HIGH_ITER_MAX) return 'BLA';
     if (s <= AUTO_BQA_SCALE) return 'BQA';
     if (imax >= AUTO_BQA_HIGH_ITER_MIN && s <= AUTO_BQA_HIGH_ITER_SCALE) return 'BQA';
     return 'PT';
@@ -150,36 +158,36 @@ function scaleBelowF64(xBd, n) {
   return !xBd.isZero() && !(n !== 0 && Number.isFinite(n));
 }
 
-function absBd(x) {
-  return cmp(x, ZERO) >= 0 ? x : x.abs();
+function absReal(x) {
+  return x.sign() >= 0 ? x : clone(x).abs();
 }
 
 /**
  * σ = max(|hx|,|hy|) as frexp, size/center already divided by σ (O(1) f64).
- * Numeric hx/hy stay 0 so viewHalfExtent's 1e-300 floor still selects f32ei + tiny-Z.
+ * Numeric hx/hy stay 0 so viewHalfExtent's 1e-300 floor still selects f32e + tiny-Z.
  */
 function viewFromAimSubF64(aim, origin, digits, hxBd, hyBd) {
-  const r = rounding(digits);
-  const axh = absBd(hxBd);
-  const ayh = absBd(hyBd);
-  const sigmaBd = cmp(axh, ayh) >= 0 ? axh : ayh;
+  const spec = cameraSpec(hxBd, digits);
+  const axh = absReal(realFrom(hxBd, spec));
+  const ayh = absReal(realFrom(hyBd, spec));
+  const sigmaBd = axh.cmp(ayh) >= 0 ? axh : ayh;
   const size = [
-    toNumber(div(hxBd, sigmaBd, r)),
-    toNumber(div(hyBd, sigmaBd, r)),
+    toNumber(clone(realFrom(hxBd, spec)).div(sigmaBd)),
+    toNumber(clone(realFrom(hyBd, spec)).div(sigmaBd)),
   ];
   let center = [0, 0];
-  const ax = bd(aim.x);
-  const ay = bd(aim.y);
+  const ax = realFrom(aim.x, spec);
+  const ay = realFrom(aim.y, spec);
   const sameRef = origin && (
     (origin.x === ax && origin.y === ay)
-    || (ax.toString() === origin.x.toString() && ay.toString() === origin.y.toString())
+    || (ax.toString() === realFrom(origin.x, spec).toString() && ay.toString() === realFrom(origin.y, spec).toString())
   );
   if (origin && !sameRef) {
-    const dx = sub(ax, origin.x, r);
-    const dy = sub(ay, origin.y, r);
+    const dx = clone(ax).sub(realFrom(origin.x, spec));
+    const dy = clone(ay).sub(realFrom(origin.y, spec));
     center = [
-      toNumber(div(dx, sigmaBd, r)),
-      toNumber(div(dy, sigmaBd, r)),
+      toNumber(dx.div(sigmaBd)),
+      toNumber(dy.div(sigmaBd)),
     ];
   }
   return {
@@ -187,36 +195,37 @@ function viewFromAimSubF64(aim, origin, digits, hxBd, hyBd) {
     offsetY: 0,
     hx: 0,
     hy: 0,
-    sigma: bdFrexp(sigmaBd),
+    sigma: frexp(sigmaBd),
     size,
     center,
   };
 }
 
 function viewFromAim(aim, origin, digits) {
-  const hxBd = bd(aim.hx);
-  const hyBd = bd(aim.hy);
+  const spec = cameraSpec(aim.hx, digits);
+  const hxBd = realFrom(aim.hx, spec);
+  const hyBd = realFrom(aim.hy, spec);
   const hx = toNumber(hxBd);
   const hy = toNumber(hyBd);
   if (scaleBelowF64(hxBd, hx) || scaleBelowF64(hyBd, hy)) {
     return viewFromAimSubF64(aim, origin, digits, hxBd, hyBd);
   }
-  // Exact view-center origin (export / default): skip BD offset math.
-  if (origin && aim && origin.x === bd(aim.x) && origin.y === bd(aim.y)) {
+  // Exact view-center origin (export / default): skip offset math.
+  if (origin && aim && origin.x === aim.x && origin.y === aim.y) {
     return { offsetX: 0, offsetY: 0, hx, hy };
   }
-  const ax = bd(aim.x);
-  const ay = bd(aim.y);
-  if (origin && ax.toString() === origin.x.toString() && ay.toString() === origin.y.toString()) {
+  const ax = realFrom(aim.x, spec);
+  const ay = realFrom(aim.y, spec);
+  if (origin && ax.toString() === realFrom(origin.x, spec).toString()
+    && ay.toString() === realFrom(origin.y, spec).toString()) {
     return { offsetX: 0, offsetY: 0, hx, hy };
   }
-  const r = rounding(digits);
-  const dx = sub(ax, origin.x, r);
-  const dy = sub(ay, origin.y, r);
+  const dx = clone(ax).sub(realFrom(origin.x, spec));
+  const dy = clone(ay).sub(realFrom(origin.y, spec));
   // Prefer offsets in units of hx/hy (O(1)), then scale — keeps f64 when
   // absolute coords ≫ view size (ultra-deep pans).
-  const oxUnits = toNumber(div(dx, hxBd, r));
-  const oyUnits = toNumber(div(dy, hyBd, r));
+  const oxUnits = toNumber(dx.div(hxBd));
+  const oyUnits = toNumber(dy.div(hyBd));
   return {
     offsetX: oxUnits * hx,
     offsetY: oyUnits * hy,
@@ -245,7 +254,7 @@ function viewCAbs(view) {
  * @param {number} maxIters  reference + GPU iteration budget
  */
 export function prepareView(aim, maxIters, opts = {}) {
-  const scale = bd(aim.hx);
+  const scale = realFrom(aim.hx);
   const digits = opts.digits != null ? opts.digits : digitsForScale(scale);
   const wantAlgo = resolveRequestedAlgo(opts, maxIters);
 
@@ -259,13 +268,10 @@ export function prepareView(aim, maxIters, opts = {}) {
       || (cache && cache.entry && cache.entry.ref && cache.entry.ref.periodic && cache.key === rawOriginKey)
     )
   );
-  if (keepPeriodicOrigin) {
-    // Keep full precision of periodic nucleus origin so Z_P = 0 stays exact.
-    origin = { x: bd(opts.origin.x), y: bd(opts.origin.y) };
-  } else if (opts.origin) {
-    origin = { x: trimToDigits(opts.origin.x, digits), y: trimToDigits(opts.origin.y, digits) };
+  if (opts.origin) {
+    origin = { x: realFrom(opts.origin.x), y: realFrom(opts.origin.y) };
   } else {
-    origin = { x: trimToDigits(aim.x, digits), y: trimToDigits(aim.y, digits) };
+    origin = { x: realFrom(aim.x), y: realFrom(aim.y) };
   }
 
   const key = keepPeriodicOrigin ? rawOriginKey : preparedCacheKey(origin, digits);
@@ -387,7 +393,7 @@ export function prepareView(aim, maxIters, opts = {}) {
   // Build skip table before packing the orbit so Z[] stays cache-hot.
   const blaMinLevel = opts.blaMinLevel != null
     ? opts.blaMinLevel
-    : blaMinLevelForScale(view.hx);
+    : blaMinLevelForScale(view.hx, ref.M);
   let bla = null;
   if (wantAlgo === 'BQA') {
     bla = buildBQA(ref, { eps: blaEps, cAbs, minLevel: blaMinLevel });

@@ -1,17 +1,15 @@
 /**
  * Mandelbrot oracle for CPU↔GPU tests.
- * Pixel → C in BigDecimal. The orbit uses the reference fixed-point BigInt
+ * Pixel → C in jampary Real. The orbit uses the reference CPU
  * step (same z²+C, no decimal rounding per iteration).
  * Pixel-center sampling + shader-matching lognu + packing-style stretch.
  */
+import { clone } from 'jampary';
 import {
-  add,
-  sub,
-  mul,
-  bd,
-  rounding,
+  realFrom,
+  cameraSpec,
   digitsForScale,
-} from '../../src/deepzoom/float.js';
+} from '../../src/deepzoom/scale.js';
 import { mandelbrotLognu } from '../../src/deepzoom/reference.js';
 import { EXPORT_W, EXPORT_H, stretchGray } from '../e2e/packing.mjs';
 
@@ -122,33 +120,33 @@ export function pixelClip(px, py, width, height) {
 }
 
 /**
- * Map pixel → complex C with BigDecimal.
+ * Map pixel → complex C with jampary Real.
  * Rotation matches the shader: rotor=(sin φ, cos φ),
  *   δ = (zx·cos − zy·sin, zx·sin + zy·cos).
  * @param {{ x: string|number, y: string|number, hx: string|number, hy?: string|number, scale?: number, phi?: number }} aim
  */
 export function pixelToComplex(aim, px, py, width = EXPORT_W, height = EXPORT_H) {
-  const hx = bd(aim.hx != null ? aim.hx : aim.scale);
-  const dig = cpuDigits(hx);
-  const r = rounding(dig);
-  const hy = aim.hy != null ? bd(aim.hy) : mul(hx, bd(height / width), r);
+  const hx0 = realFrom(aim.hx != null ? aim.hx : aim.scale);
+  const dig = cpuDigits(hx0);
+  const spec = cameraSpec(hx0, dig);
+  const hx = realFrom(hx0, spec);
+  const hy = aim.hy != null ? realFrom(aim.hy, spec) : clone(hx).mulNumber(height / width);
   const { fx, fy } = pixelClip(px, py, width, height);
-  const zx = mul(hx, bd(fx), r);
-  const zy = mul(hy, bd(fy), r);
+  const zx = clone(hx).mulNumber(fx);
+  const zy = clone(hy).mulNumber(fy);
   const phi = Number(aim.phi) || 0;
   let dx = zx;
   let dy = zy;
   if (phi !== 0) {
-    const cos = bd(Math.cos(phi));
-    const sin = bd(Math.sin(phi));
-    dx = sub(mul(zx, cos, r), mul(zy, sin, r), r);
-    dy = add(mul(zx, sin, r), mul(zy, cos, r), r);
+    const cos = Math.cos(phi);
+    const sin = Math.sin(phi);
+    dx = clone(zx).mulNumber(cos).sub(clone(zy).mulNumber(sin));
+    dy = clone(zx).mulNumber(sin).add(clone(zy).mulNumber(cos));
   }
   return {
-    Cx: add(bd(aim.x), dx, r),
-    Cy: add(bd(aim.y), dy, r),
+    Cx: clone(realFrom(aim.x, spec)).add(dx),
+    Cy: clone(realFrom(aim.y, spec)).add(dy),
     digits: dig,
-    rounding: r,
   };
 }
 
@@ -156,18 +154,16 @@ export function pixelToComplex(aim, px, py, width = EXPORT_W, height = EXPORT_H)
  * Full Mandelbrot at C with shader lognu:
  *   nu    = n - log2(log2(max(zz, 1.0001))) + 4
  *   lognu = log(nu + 1) * 5
- * Iteration is the reference binary fixed-point orbit.
+ * Iteration is the reference CPU orbit.
  */
-export function smoothLognu_BD(Cx, Cy, maxIters, r, onProgress) {
-  const digits = r && typeof r === 'object' && r.digits != null
-    ? r.digits
-    : (typeof r === 'number' ? r : 16);
-  return mandelbrotLognu(Cx, Cy, maxIters, digits, onProgress);
+export function smoothLognu_BD(Cx, Cy, maxIters, digits, onProgress) {
+  const d = typeof digits === 'number' ? digits : 16;
+  return mandelbrotLognu(Cx, Cy, maxIters, d, onProgress);
 }
 
 function probePixel(aim, px, py, width, height, maxIters, onProgress) {
-  const { Cx, Cy, rounding: r } = pixelToComplex(aim, px, py, width, height);
-  return smoothLognu_BD(Cx, Cy, maxIters, r, onProgress);
+  const { Cx, Cy, digits } = pixelToComplex(aim, px, py, width, height);
+  return smoothLognu_BD(Cx, Cy, maxIters, digits, onProgress);
 }
 
 /**

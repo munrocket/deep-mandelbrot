@@ -4,21 +4,10 @@ DeepMandelbrot combines arbitrary-precision CPU reference orbits with three spec
 
 ---
 
-## 1. Precision Tiers (CPU Reference Orbits & Camera Math)
+## 1. CPU Arithmetic (jampary)
 
-| Role | Precision Tier | Implementation | Active Range |
-| :--- | :--- | :--- | :--- |
-| Camera, URL, view offsets, digit budgets | **Unified CPU float (`float.js`)** | `src/deepzoom/float.js` unifying `double.js` (`Double`, `Triple`, `Quad`) + `fixed-point` (`mode: 'auto' \| 'double' \| 'triple' \| 'quad' \| 'fixed'`) | All depths (`< 1 ms` per view) |
-| Fast CPU reference orbits & Newton nucleus refinement | **106-bit IEEE double-double** | Zero-alloc `Double` (`third_party/double.js/src/double.ts`) via `float.js` | `digits <= 26` (or forced `mode: 'double'`) |
-| Mid-range CPU reference orbits & Newton nucleus refinement | **159-bit IEEE triple-double** | Zero-alloc branchless `Triple` (`third_party/double.js/src/double.ts`) via `float.js` | `26 < digits <= 41` (or forced `mode: 'triple'`) |
-| Deep CPU reference orbits & Newton nucleus refinement | **212-bit IEEE quad-double** | Zero-alloc branchless `Quad` (`third_party/double.js/src/double.ts`) via `float.js` | `41 < digits <= 56` (or forced `mode: 'quad'`) |
-| Ultra-deep CPU reference orbits & Newton nucleus refinement | **Limb-aligned binary fixed-point `BigInt`** | `fixed-point` (`third_party/fixed-point/src/fixed-point.ts`) via `float.js` + `reference.js` | `digits > 56` (or forced `mode: 'fixed'`) |
+Camera math, URL coordinates, view offsets, digit budgets, reference orbits, and Newton nucleus refinement all use [jampary](https://github.com/munrocket/jampary) `Real` values directly. Hot loops pick one spec, preallocate `Real` objects, and step with `csqrAdd` / mutating methods. `src/deepzoom/scale.js` only sizes specs and exposes `frexp` / `negLog10Abs` / `deltaDivScale` / `digitsForScale`. Precision follows the view digit budget and stays accurate past \(10^{-1000}\).
 
-### Why 106-bit `Double` + 159-bit `Triple` + 212-bit `Quad` + Fixed-Point `BigInt`?
-- **`digits <= 26`**: Two IEEE-754 `f64` floats `(hi, lo)` provide ~106 bits (~31.9 decimal digits) of precision. Inlining Veltkamp/Dekker/Knuth error-free transformations (EFTs) into zero-allocation `Double` ops computes 65,536 orbit iterations in ~2.5 ms in V8 without heap pressure.
-- **`26 < digits <= 41`**: Three IEEE-754 `f64` floats `(x0, x1, x2)` provide ~159 bits (~47.8 decimal digits) via a fused 4-split, register-only `Triple.csqrAdd` (~5.5 ms / 65k steps — **3.4–3.8× faster** than raw `BigInt` `computeReferenceFixed`, with zero GC).
-- **`41 < digits <= 56`**: Four IEEE-754 `f64` floats `(x0, x1, x2, x3)` provide ~212 bits (~63.8 decimal digits) via `Quad.csqrAdd`, faster than raw `BigInt` `computeReferenceFixed` with zero GC.
-- **`digits > 56`**: Binary fixed-point `BigInt` stores `Z` scaled by `2^F` (where `F` is rounded up to a 64-bit limb multiple), avoiding decimal base-10 rounding on every Mandelbrot squaring step and scaling to arbitrary depth past \(10^{-1000}\).
 - **Double-single GPU orbit packing**: Each reference point \(Z_m\) is uploaded as `vec4f(Z_hi.x, Z_hi.y, Z_lo.x, Z_lo.y)` (~48 bits of mantissa accuracy for `2·Z·δ`). At ultra-deep scales (`scale <= 1e-151`, or `tinyz=1` in the URL), near-zero reference points (`|Z_m| < 2^-124`) are packed with explicit base-2 exponents (`tiny-Z` encoding, `src/deepzoom/tinyz.wgsl.js`).
 
 ---
@@ -30,10 +19,9 @@ All compute shaders share a single WGSL body parameterized by `alias float = ...
 | GPU Float Tier | Representation | Active Scale Gate | Notes |
 | :--- | :--- | :--- | :--- |
 | **`f32`** | Native IEEE `f32` (`ARITH_F32`) | `scale >= 5e-18` (`EXTENDED_SCALE_THRESHOLD`) | Fastest path; zero exponent overhead |
-| **`f32eh`** | `f32` mantissa + `f16` base-2 exponent (`ARITH_F32EH`) | `1e-151 < scale < 5e-18` (when `shader-f16` is supported) | Keeps exponent exact well below `f16` integer cliff (±2048) |
-| **`f32ei`** | `f32` mantissa + `i32` base-2 exponent (`ARITH_F32EI`) | `scale <= 1e-151` (`F32EI_DEPTH_THRESHOLD`), sub-`f64`, no `f16`, or `tiny-Z` | Handles scales past \(10^{-1000}\) and tiny-Z orbits |
+| **`f32e`** | `f32` mantissa + `i32` base-2 exponent (`ARITH_F32E`) | `scale < 5e-18`, sub-`f64`, or `tiny-Z` | Handles scales past \(10^{-1000}\) and tiny-Z orbits |
 
-URL `#fgpu=f32`, `#fgpu=f32eh`, or `#fgpu=f32ei` pins that tier. Omitting `fgpu=` keeps the auto gates above.
+URL `#fgpu=f32` or `#fgpu=f32e` pins that tier. Omitting `fgpu=` keeps the auto gates above.
 
 Every pixel maintains its perturbation as \(\delta = s \cdot w\) where `s: float` is the running scale and `w: vec2f` is an `f32` mantissa renormalized whenever \(|w| \notin [2^{-20}, 2^{20}]\).
 
@@ -59,7 +47,7 @@ Both `buildBLA` and `buildBQA` emit a single zero-copy `ArrayBuffer`:
   - `[4..64]` `offsets[0..L]`
   - `[65]` algo tag (`1` = linear BLA, `2` = quadratic BQA)
   - `[66]` `maxPackedR²` as `f32` (fast early-out)
-  - `[67]` `maxPackedR²` as monotonic `r2_key` `u32` (exact early-out across `f32`/`f32eh`/`f32ei`)
+  - `[67]` `maxPackedR²` as monotonic `r2_key` `u32` (exact early-out across `f32`/`f32e`)
 - **Monotonic `r2_key`**: `((e2 + 32768) << 16) | mant16` encodes \(r^2 = m \cdot 2^{e_2}\) rounded conservatively downward into an unsigned 32-bit integer covering \(2^{-32767} \dots 2^{32766}\). GPU tests `delta_key < r2_key` with one unsigned integer comparison.
 
 ### Validity Radii
@@ -69,7 +57,7 @@ Both `buildBLA` and `buildBQA` emit a single zero-copy `ArrayBuffer`:
 - **Quadratic BQA (`buildBQA`)**:
   - Level 0: \(A = 2 Z_i\), \(B = 1\), \(Q = 1\), \(R = 0.125 |A| - |c| / |A|\) (exact 1-step quadratic, ~\(2^{21}\times\) wider base radius).
   - Merge \(y \circ x\): \(A_z = A_y A_x\), \(B_z = A_y B_x + B_y\), \(Q_z = A_y Q_x + Q_y A_x^2\).
-  - Enforces \(|Q_x \delta^2| \le 0.125 |A_x \delta|\), child validity \(|\delta_{\text{mid}}| + |B_x||c| \le R_y\), and cubic truncation \(|2 Q_y A_x Q_x \delta^3| \le \varepsilon |A_y A_x \delta|\). Falls back cleanly to linear (`Q = 0`) if \(|Q_z| > 10^{14}\).
+  - Enforces \(|Q_x \delta^2| \le 0.125 |A_x \delta|\), child validity \(|\delta_{\text{mid}}| + |B_x||c| \le R_y\), and cubic truncation \(|2 Q_y A_x Q_x \delta^3| \le \varepsilon |A_y A_x \delta|\). Carries the exact running linear-BLA radius \(R_{\text{lin}}\) alongside \(R\) so whenever \(|Q_z| > 10^{14}\) or \(R_{\text{lin}} > R\), the entry falls back cleanly to linear (`Q = 0`, \(R = R_{\text{lin}}\)), guaranteeing \(R_{\text{BQA}} \ge R_{\text{BLA}}\) at every level; failed merges pass through the valid left child so upper tree levels stay populated.
 
 ---
 
@@ -81,8 +69,9 @@ Implemented in `autoAlgoForView(hx, imax)` (`src/deepzoom/index.js`) and `src/de
 URL hash has explicit `algo=`?
   ├─ YES (#algo=pt | #algo=bla | #algo=bqa) → pin exact algo and preserve `algo=` in URL
   └─ NO  (default auto algo; `algo=` is OMITTED from URL)
-        ├─ scale <= 1e-151 (or sub-f64)                      → BLA (24 B linear; Q saturates at ultra-deep skips)
-        ├─ scale <= 1e-20  OR  (imax >= 100k & scale <= 1e-10) → BQA (32 B quadratic; 1000–2300× wider radii)
+        ├─ scale <= 1e-100 (or sub-f64)                      → BLA (24 B linear; Q saturates & |δ| stays in f32 underflow)
+        ├─ scale <= 1e-80  AND imax < 2M                     → BLA (linear wins total CPU+GPU wall time)
+        ├─ scale <= 4e-19  OR  (imax >= 65k & scale <= 1e-10) → BQA (32 B quadratic; 1000–2300× wider radii)
         └─ otherwise                                         → PT  (zero skip-table overhead)
 ```
 
@@ -107,7 +96,7 @@ Interactive reference selection (`pickOriginViaScout` in `src/Viewer.svelte`, `d
 1. **Coarse GPU Scout**: Seed from the previous frame's reference (or viewport center on cold start / zoom-in) and dispatch a coarse GPU scout pass (`stride = 16`, winner atomics in `src/deepzoom/scouts.wgsl.js`) to locate the pixel with the highest iteration count / deepest orbit.
 2. **Running-Minimum (Atom-Domain) Period Detection**: Trace a probe orbit (`<= 65536` steps) at the winning scout coordinate and record every step \(P = i + 1\) where \(|Z_i| < \min_{k < i} |Z_k|\) (`detectRunningMinPeriods`).
 3. **Newton–Raphson Nucleus Refinement / Raw Scout Fallback**:
-   - Run Newton–Raphson on \(f_c^P(0) = 0\) (`refinePeriodicNucleusDD` via `Double` for `digits <= 26`; `refinePeriodicNucleusTD` via `Triple` for `26 < digits <= 41`; `refinePeriodicNucleusQD` via `Quad` for `41 < digits <= 56`; `refinePeriodicNucleusFixed` for `56 < digits <= 160`) across the strongest candidate periods. Period is limited only by \(P \le \lfloor maxIters / 2 \rfloor\).
+   - Run Newton–Raphson on \(f_c^P(0) = 0\) (`refinePeriodicNucleus`) across the strongest candidate periods, using jampary `Real` arithmetic at the view digit budget. Period is limited only by \(P \le \lfloor maxIters / 2 \rfloor\). Nucleus search is skipped past 160 digits.
    - **Converges in view** (`|Z_P| < min(1e-22, viewR * 1e-4)`): lock in the periodic nucleus (`M = P`, `periodic = true`, exact `Z_P = 0` wrap — eliminating multi-million-step orbit computation and enabling instant full-period BQA/BLA skips).
    - **Diverges (chaos / filament)**: fall back directly to the raw winning scout coordinate and pass its already-computed probe orbit to `prepareView` (`extendReference`), incurring zero wasted CPU orbit steps.
 
@@ -115,14 +104,10 @@ Export mode (`?export=lognu`) disables GPU scouting for deterministic fixture ca
 
 ---
 
-## 7. Unified `double.js` & `fixed-point` Stack (`third_party/`)
+## 7. jampary
 
-All three CPU float classes — `Double` (106-bit) and `Triple` (159-bit) in `third_party/double.js/src/double.ts`, and `FixedPoint` in `third_party/fixed-point/src/fixed-point.ts` — expose an identical modern API with zero backwards-compatibility bloat:
+CPU arithmetic comes from the [`jampary`](https://github.com/munrocket/jampary) package. Application code talks to `Real`:
 
-- **Zero-allocation static ops** (`out` defaults to `X` for in-place mutation, or pass a separate `out` for 3-address zero-alloc execution; all factories, EFTs, `frexp`, `toParts`, and instance methods also accept optional `out`, and constants are frozen singletons):
-  `add`, `sub`, `mul`, `div`, `add1`, `sub1`, `mul1`, `div1`, `abs`, `neg`, `inv`, `sqr`, `sqrt`, `mulPow2`, `powN`, `csqrAdd(zx, zy, cx, cy)` (2-split Dekker in `Double`, 4-split register-only in `Triple`, 2-mul Karatsuba in `FixedPoint`), plus comparisons (`isZero`, `cmp`, `eq`, `ne`, `gt`, `lt`, `ge`, `le`).
-- **Non-mutating instance wrappers** with identical method names (`add`, `sub`, `mul`, `div`, `abs`, `neg`, `inv`, `sqr`, `sqrt`, `mulPow2`, `powN`, comparisons; pass `out` for zero allocations).
-- **Direct binary interop & deep-zoom utilities**:
-  - `Double.fromFixedPoint(fp)`, `Triple.fromFixedPoint(fp)`, `FixedPoint.fromDouble(d)`, and `FixedPoint.fromTriple(t)` convert exact 106/159-bit values directly via IEEE-754 bit extraction with zero decimal string round-trips.
-  - `frexp()`, `log10Abs()`, `negLog10Abs()`, `deltaDivScale(a, b, scaleM, scaleE)` work cleanly past \(10^{-1000}\).
-  - `FixedPoint` provides 64-bit limb-aligned `bitsForDigits`, memoized `shiftFor` / `drop64For`, fast top-limb `binToNumber`, direct round-half-even `toString` / `toScientific` formatting, and significant-digit camera helpers (`roundToDigits`, `trimToDigits`, `addRounded`, `subRounded`, `mulRounded`, `divRounded`).
+- Construct with `Real.from(value, digits)` and reuse objects in hot loops (`csqrAdd`, mutating instance methods).
+- Scale helpers in `src/deepzoom/scale.js` keep URL strings, pan/zoom, and `frexp` / `negLog10Abs` / `deltaDivScale` working past \(10^{-1000}\).
+- See the jampary docs for mutation rules, precision, and the `Real` API.

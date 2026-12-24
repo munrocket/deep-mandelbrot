@@ -217,7 +217,7 @@ export async function openSafariSession(driver, opts = {}) {
           algo: c.algo,
           cpuMs: c.cpuMs,
           gpuMs: c.gpuMs,
-          gpuTimerMs: c.gpuTimer,
+          gpuTimestampMs: c.gpuTimestamp,
           refMs: c.refMs | 0,
           blaMs: c.blaMs | 0,
           cacheHit: !!c.cacheHit,

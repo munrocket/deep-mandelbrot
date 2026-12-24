@@ -12,10 +12,14 @@
  *   --only=l1                  (band shorthand → all L1 fixtures)
  *   --algo=BLA,PT          (default: render the raw fixture URL; fills JSON "algo"; leaves url unchanged)
  *   --timings               compare cpu/gpu averages to timings.json; do not write PNGs
+ *   --dump=path             write this capture's cpu/gpu/gpuTimestamp JSON (timings mode)
  *   --skip-timings          write PNGs but leave timings.json unchanged
  *   --browser=chrome|safari (default: chrome; safari uses system Safari + safaridriver)
  *   --headed
  *   --timeout-ms=N          (override all fixture waits; else L1–L3 3m, L4+ 15m)
+ *
+ * Chrome capture uses --enable-webgpu-developer-features (GPU timestamps) and
+ * cross-origin isolation (5µs performance.now()).
  */
 import fs from 'fs';
 import https from 'https';
@@ -91,6 +95,7 @@ const FIXTURES_PATH = path.join(ROOT, 'test/fixtures.json');
 const DEFAULT_OUT_DIR = path.resolve(ROOT, 'test/screenshots');
 const ONLY = onlyIds(arg('only', '') || '');
 const TIMINGS = !!arg('timings', false);
+const DUMP_PATH = arg('dump', null);
 const SKIP_TIMINGS = !!arg('skip-timings', false);
 const ALGOS_ARG = arg('algo', null);
 const HEADED = Boolean(arg('headed', false));
@@ -100,7 +105,7 @@ if (BROWSER_RAW !== 'chrome' && BROWSER !== 'safari') {
   console.error(`Invalid --browser=${BROWSER_RAW} (use chrome or safari)`);
   process.exit(1);
 }
-/** Safety caps — ready signal is footer `.hud` showing `PT: 12ms cpu + 34ms gpu` or `PT.h: …` (or `20.2s`). */
+/** Safety caps — ready signal is footer `.hud` showing `PT: 12ms cpu + 34ms gpu` or `PT.i: …` (or `20.2s`). */
 const TIMEOUT_OVERRIDE_MS = arg('timeout-ms', null);
 const TIMEOUT_DEFAULT_MS = 180_000; // L1–L3
 const TIMEOUT_DEEP_MS = 900_000;    // L4+ soft / high-iter (retries + Metal TDR recovery)
@@ -165,6 +170,7 @@ function attachPageLogging(page, state = {}) {
     if (text.includes('ERR_SSL_PROTOCOL_ERROR') && text.includes('35729')) return;
     if (text === 'Failed to load resource: net::ERR_SSL_PROTOCOL_ERROR') return;
     if (isDeviceLostMessage(text)) state.deviceLost = text;
+    if (/Invalid ShaderModule|GPUPipelineError/i.test(text)) state.shaderError = text;
     console.error('  console:', text);
   });
   page.on('pageerror', (err) => {
@@ -174,26 +180,46 @@ function attachPageLogging(page, state = {}) {
   });
 }
 
+/** Capture/timing Chrome: WebGPU + developer features (unquantized timestamp queries). */
+const CHROME_ARGS = [
+  '--ignore-certificate-errors',
+  '--enable-unsafe-webgpu',
+  '--enable-webgpu-developer-features',
+  '--enable-features=Vulkan,UseSkiaRenderer',
+];
+
+/**
+ * Chrome clamps performance.now() to 100µs unless the document is cross-origin
+ * isolated. Capture injects COOP/COEP so JS cpu/gpu timers keep 5µs resolution.
+ */
+async function enablePreciseJsTimers(context) {
+  await context.route('**/*', async (route) => {
+    try {
+      const response = await route.fetch();
+      const headers = { ...response.headers() };
+      delete headers['content-encoding'];
+      delete headers['content-length'];
+      headers['cross-origin-opener-policy'] = 'same-origin';
+      headers['cross-origin-embedder-policy'] = 'credentialless';
+      await route.fulfill({ response, headers });
+    } catch {
+      await route.continue().catch(() => {});
+    }
+  });
+}
+
 async function launchChrome() {
   try {
     return await chromium.launch({
       channel: 'chrome',
       headless: !HEADED,
       ignoreDefaultArgs: ['--enable-automation'],
-      args: [
-        '--ignore-certificate-errors',
-        '--enable-unsafe-webgpu',
-        '--enable-features=Vulkan,UseSkiaRenderer',
-      ],
+      args: CHROME_ARGS,
     });
   } catch {
     return chromium.launch({
       headless: !HEADED,
-      args: [
-        '--ignore-certificate-errors',
-        '--enable-unsafe-webgpu',
-        '--enable-features=Vulkan,UseSkiaRenderer',
-      ],
+      args: CHROME_ARGS,
     });
   }
 }
@@ -219,7 +245,7 @@ function chromeSession(page, state = {}) {
         }
         const hudEl = document.querySelector('footer.statusbar .hud');
         const hud = hudEl ? hudEl.textContent.trim() : '';
-        // Desktop HUD is `BQA: 12ms cpu + 34ms gpu`, or with float suffix `PT.h:` / `BLA.i:`.
+        // Desktop HUD is `BQA: 12ms cpu + 34ms gpu`, or with float suffix `PT.i:` / `BLA.i:`.
         const hudReady = /^(?:BQA|BLA|PT)(?:\.[hi])?:\s*\d+(?:\.\d+)?(?:ms|s)(?:\s+scout\s*\+\s*\d+(?:\.\d+)?(?:ms|s))?\s+cpu\s*\+\s*\d+(?:\.\d+)?(?:ms|s)\s+gpu$/.test(hud);
         const cap = window.__gbufferCapture;
         return {
@@ -234,6 +260,7 @@ function chromeSession(page, state = {}) {
       while (Date.now() - t0 < timeoutMs) {
         const status = await this.captureStatus();
         if (status.lost) throw new Error(`GPU device lost: ${status.reason || 'GPU device lost'}`);
+        if (state.shaderError) throw new Error(state.shaderError);
         if (status.ready) return;
         await new Promise((r) => setTimeout(r, 200));
       }
@@ -259,7 +286,7 @@ function chromeSession(page, state = {}) {
           algo: c.algo,
           cpuMs: c.cpuMs,
           gpuMs: c.gpuMs,
-          gpuTimerMs: c.gpuTimer,
+          gpuTimestampMs: c.gpuTimestamp,
           refMs: c.refMs | 0,
           blaMs: c.blaMs | 0,
           cacheHit: !!c.cacheHit,
@@ -371,11 +398,11 @@ async function captureOne(session, fixture, algo) {
   const gpuMs = raw.gpuMs | 0;
   const refMs = raw.refMs | 0;
   const blaMs = raw.blaMs | 0;
-  const gpuTimerMs = Number.isFinite(Number(raw.gpuTimerMs))
-    ? Math.round(Number(raw.gpuTimerMs) * 1000) / 1000
+  const gpuTimestampMs = Number.isFinite(Number(raw.gpuTimestampMs))
+    ? Math.round(Number(raw.gpuTimestampMs) * 1000) / 1000
     : null;
   const timing = `${cpuMs}ms + ${gpuMs}ms`;
-  const timerStr = gpuTimerMs == null ? 'gpuTimer n/a' : `gpuTimer ${gpuTimerMs}ms`;
+  const timerStr = gpuTimestampMs == null ? 'gpuTimestamp n/a' : `gpuTimestamp ${gpuTimestampMs}ms`;
   const breakdown = `ref ${refMs}ms bla ${blaMs}ms`;
   const wall = ((Date.now() - t0) / 1000).toFixed(1);
   const spanStr = exterior > 0 ? lognuSpan.toExponential(3) : 'n/a';
@@ -408,7 +435,7 @@ async function captureOne(session, fixture, algo) {
       expectedBlack,
       cpuMs,
       gpuMs,
-      gpuTimerMs,
+      gpuTimestampMs,
       error: 'unexpected black screen (not written)',
     };
   }
@@ -436,7 +463,7 @@ async function captureOne(session, fixture, algo) {
       expectedBlack,
       cpuMs,
       gpuMs,
-      gpuTimerMs,
+      gpuTimestampMs,
       refMs,
       blaMs,
       error: flatSpan
@@ -476,7 +503,7 @@ async function captureOne(session, fixture, algo) {
     expectedBlack,
     cpuMs,
     gpuMs,
-    gpuTimerMs,
+    gpuTimestampMs,
     refMs,
     blaMs,
   };
@@ -563,24 +590,57 @@ function printIncrease(label, pairs) {
   );
 }
 
+function timingAlgo(r) {
+  const up = String(r.algo || '').toUpperCase();
+  return up === 'PT' ? 'PT' : (up === 'BQA' ? 'BQA' : 'BLA');
+}
+
+function baselineTiming(prev, id, algo) {
+  return (prev[id] && prev[id][algo]) || (algo === 'BQA' && prev[id] && prev[id].BLA) || null;
+}
+
+/** Pair this capture with timings.json. Increases are per-screenshot deltas. */
+function collectTimingPairs(results, prev = loadTimings()) {
+  const cpuPairs = [];
+  const gpuPairs = [];
+  const timerPairs = [];
+  for (const r of results) {
+    if (r.cpuMs == null || r.gpuMs == null) continue;
+    const algo = timingAlgo(r);
+    const old = baselineTiming(prev, r.id, algo);
+    if (!old || !(old.gpu > 0)) continue;
+    cpuPairs.push({ old: Number(old.cpu) || 0, neu: r.cpuMs });
+    gpuPairs.push({ old: Number(old.gpu) || 0, neu: r.gpuMs });
+    const newTimer = Number.isFinite(r.gpuTimestampMs) ? r.gpuTimestampMs : null;
+    const oldTimer = Number.isFinite(Number(old.gpuTimestamp)) ? Number(old.gpuTimestamp) : null;
+    if (oldTimer != null && newTimer != null) {
+      timerPairs.push({ old: oldTimer, neu: newTimer });
+    }
+  }
+  return { cpuPairs, gpuPairs, timerPairs };
+}
+
+function printAverageIncreases(results, prev = loadTimings()) {
+  const { cpuPairs, gpuPairs, timerPairs } = collectTimingPairs(results, prev);
+  printIncrease('cpu', cpuPairs);
+  printIncrease('gpu', gpuPairs);
+  printIncrease('gpuTimestamp', timerPairs);
+}
+
 /**
  * Compare this capture to timings.json. Paired samples only.
  * Increases are the mean of per-screenshot deltas across every algo.
  */
 function reportTimingDelta(results) {
   const prev = loadTimings();
-  const cpuPairs = [];
-  const gpuPairs = [];
-  const timerPairs = [];
   console.log(`\nTimings vs ${path.relative(ROOT, TIMINGS_PATH)} (screenshots unchanged)`);
   for (const r of results) {
-    const up = String(r.algo || '').toUpperCase();
-    const algo = up === 'PT' ? 'PT' : (up === 'BQA' ? 'BQA' : 'BLA');
+    const algo = timingAlgo(r);
     if (r.cpuMs == null || r.gpuMs == null) {
       console.log(`  skip ${r.id} [${r.algo || algo}]  ${r.error || 'no timing'}`);
       continue;
     }
-    const old = (prev[r.id] && prev[r.id][algo]) || (algo === 'BQA' && prev[r.id] && prev[r.id].BLA);
+    const old = baselineTiming(prev, r.id, algo);
     const note = r.flat ? ' flat' : (r.error ? ` ${r.error}` : '');
     if (!old || !(old.gpu > 0)) {
       console.log(`  ${r.id} [${algo}]  cpu ${r.cpuMs}ms  gpu ${r.gpuMs}ms  (no baseline)${note}`);
@@ -588,25 +648,42 @@ function reportTimingDelta(results) {
     }
     const cpuP = pctChange(old.cpu, r.cpuMs);
     const gpuP = pctChange(old.gpu, r.gpuMs);
-    const newTimer = Number.isFinite(r.gpuTimerMs) ? r.gpuTimerMs : null;
-    const oldTimer = Number.isFinite(Number(old.gpuTimer)) ? Number(old.gpuTimer) : null;
-    let timerStr = 'gpuTimer n/a';
+    const newTimer = Number.isFinite(r.gpuTimestampMs) ? r.gpuTimestampMs : null;
+    const oldTimer = Number.isFinite(Number(old.gpuTimestamp)) ? Number(old.gpuTimestamp) : null;
+    let timerStr = 'gpuTimestamp n/a';
     if (oldTimer != null && newTimer != null) {
-      timerPairs.push({ old: oldTimer, neu: newTimer });
-      timerStr = `gpuTimer ${oldTimer}→${newTimer}ms (${fmtPct(pctChange(oldTimer, newTimer))})`;
+      timerStr = `gpuTimestamp ${oldTimer}→${newTimer}ms (${fmtPct(pctChange(oldTimer, newTimer))})`;
     } else if (newTimer != null) {
-      timerStr = `gpuTimer ${newTimer}ms (no baseline)`;
+      timerStr = `gpuTimestamp ${newTimer}ms (no baseline)`;
     }
     console.log(
       `  ${r.id} [${algo}]  cpu ${old.cpu}→${r.cpuMs}ms (${fmtPct(cpuP)})  gpu ${old.gpu}→${r.gpuMs}ms (${fmtPct(gpuP)})  ${timerStr}${note}`,
     );
-    cpuPairs.push({ old: Number(old.cpu) || 0, neu: r.cpuMs });
-    gpuPairs.push({ old: Number(old.gpu) || 0, neu: r.gpuMs });
   }
   console.log('');
-  printIncrease('cpu', cpuPairs);
-  printIncrease('gpu', gpuPairs);
-  printIncrease('gpuTimer', timerPairs);
+  printAverageIncreases(results, prev);
+}
+
+/** Write one capture's cpu/gpu/gpuTimestamp rows without touching timings.json. */
+function writeTimingDump(results, dumpPath) {
+  const out = {};
+  for (const r of results) {
+    const algo = String(r.algo || '').toUpperCase() || 'AUTO';
+    const row = {
+      cpu: r.cpuMs | 0,
+      gpu: r.gpuMs | 0,
+      gpuTimestamp: Number.isFinite(r.gpuTimestampMs)
+        ? Math.round(r.gpuTimestampMs * 1000) / 1000
+        : null,
+      error: r.error || null,
+      flat: !!r.flat,
+    };
+    if (!out[r.id]) out[r.id] = { scale: r.scale };
+    out[r.id][algo] = row;
+  }
+  const abs = path.resolve(ROOT, dumpPath);
+  fs.writeFileSync(abs, JSON.stringify(out, null, 2) + '\n');
+  console.log(`  dump: ${path.relative(ROOT, abs)}`);
 }
 
 /** Merge captures into timings.json (includes failed flats for diagnosis). */
@@ -619,10 +696,10 @@ function writeTimings(results) {
     const entry = {
       cpu: r.cpuMs | 0,
       gpu: r.gpuMs | 0,
-      // Wall-clock of every progressive pass is `gpu`. `gpuTimer` is the
+      // Wall-clock of every progressive pass is `gpu`. `gpuTimestamp` is the
       // timestamp-query duration of the last (stride-1) pass; null when off.
-      gpuTimer: Number.isFinite(r.gpuTimerMs)
-        ? Math.round(r.gpuTimerMs * 1000) / 1000
+      gpuTimestamp: Number.isFinite(r.gpuTimestampMs)
+        ? Math.round(r.gpuTimestampMs * 1000) / 1000
         : null,
       ref: r.refMs | 0,
       bla: r.blaMs | 0,
@@ -695,6 +772,7 @@ async function runChrome(jobs) {
       ignoreHTTPSErrors: true,
       viewport: { width: 960, height: 720 },
     });
+    await enablePreciseJsTimers(context);
     const page = await context.newPage();
     const state = {};
     attachPageLogging(page, state);
@@ -865,9 +943,11 @@ async function main() {
   else console.log(`Output: ${OUT_DIR}`);
 
   const results = BROWSER === 'safari' ? await runSafari(jobs) : await runChrome(jobs);
+  const prevTimings = TIMINGS || SKIP_TIMINGS ? null : loadTimings();
 
   if (TIMINGS) reportTimingDelta(results);
   else if (!SKIP_TIMINGS) writeTimings(results);
+  if (DUMP_PATH) writeTimingDump(results, DUMP_PATH);
   if (!TIMINGS) writeFixtureAlgos(results);
 
   const failed = results.filter((r) => r.error && !r.flat);
@@ -877,6 +957,7 @@ async function main() {
 
   console.log('\nDone.');
   console.log(`  ok: ${results.length - failed.length}/${results.length}`);
+  if (!TIMINGS) printAverageIncreases(results, prevTimings || loadTimings());
   if (flat.length) {
     console.log(`  flat: ${flat.map((r) => `${r.id}/${r.algo}`).join(', ')}`);
   }

@@ -130,6 +130,18 @@ export default {
 			}
 		},
 
+		// rollup-plugin-svelte@5 resolves bare imports via require-relative, which
+		// throws on packages whose "exports" omit ./package.json (jampary).
+		{
+			name: 'resolve-jampary',
+			resolveId(id) {
+				if (id === 'jampary') {
+					return path.resolve(__dirname, 'node_modules/jampary/dist/jampary.esm.js');
+				}
+				return null;
+			}
+		},
+
 		svelte({
 			dev: !production,
 			// Extract component <style> → public/build/bundle.css (linked from index.html).

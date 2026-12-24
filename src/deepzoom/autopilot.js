@@ -2,9 +2,29 @@
  * Autopilot targeting: coarse escape-time grid, score the set boundary,
  * return a complex point to steer the dive toward.
  */
+import { Real, clone, csqrAdd } from 'jampary';
 import {
-  add, bd, createFloat, digitsForScale, mul, negLog10Abs, rounding, sub, toNumber,
-} from './float.js';
+  realFrom, cameraSpec, digitsForScale, negLog10Abs, toNumber,
+} from './scale.js';
+
+/**
+ * Preallocated z²/w²/zw carriers for jampary's `csqrAdd(spec)` kernel.
+ * Every orbit gets its own so kernels never share scratch.
+ */
+function makeOrbit(spec, cx, cy) {
+  const step = csqrAdd(spec);
+  const zx = Real(spec);
+  const zy = Real(spec);
+  const xx = Real(spec);
+  const yy = Real(spec);
+  const xy = Real(spec);
+  zx.from(0);
+  zy.from(0);
+  xx.from(0);
+  yy.from(0);
+  xy.from(0);
+  return { step, zx, zy, xx, yy, xy, cx, cy };
+}
 
 /** −log10 zoom increase required before picking a new target. */
 export const AUTOPILOT_LOG_STEP = 0.7;
@@ -19,7 +39,7 @@ const SAMPLE_ITER_MAX = 2400;
  * shallow-dwell cut (`iter * 0.22`) still leaves boundary candidates at home zoom.
  *
  * @param {number} [_currentIters] unused; kept for call-site compatibility
- * @param {*} [hx] view half-width (number or BigDecimal)
+ * @param {*} [hx] view half-width (number or jampary Real)
  */
 export function sampleItersForAutopilot(_currentIters, hx) {
   const lg = hx != null ? negLog10Abs(hx) : null;
@@ -41,18 +61,15 @@ function escapeFloat(cx, cy, maxIters) {
   return maxIters;
 }
 
-function escapeBigDecimal(Cx, Cy, maxIters, r) {
-  const F = createFloat('auto', r.digits);
-  const cx = F.scalar(Cx);
-  const cy = F.scalar(Cy);
-  const zx = F.zero();
-  const zy = F.zero();
-  const step = F.csqrAdd;
+function escapeReal(Cx, Cy, maxIters, spec) {
+  const cx = Real.from(Cx, spec);
+  const cy = Real.from(Cy, spec);
+  const o = makeOrbit(spec, cx, cy);
   for (let i = 0; i < maxIters; i++) {
-    const fx = zx.toNumber();
-    const fy = zy.toNumber();
+    const fx = o.zx.toNumber();
+    const fy = o.zy.toNumber();
     if (fx * fx + fy * fy >= 256) return i;
-    step(zx, zy, cx, cy);
+    o.step(o.zx, o.zy, o.xx, o.yy, o.xy, cx, cy);
   }
   return maxIters;
 }
@@ -67,7 +84,16 @@ function gridFxFy(x, y, cols, rows, coverage) {
   return { fx, fy };
 }
 
-function sampleAt(aim, fx, fy, maxIters, useFloat, win, cos, sin, r, cx0, cy0, hx, hy) {
+function mapFxFy(win, fx, fy, cos, sin) {
+  const zx = clone(win.hx).mulNumber(fx);
+  const zy = clone(win.hy).mulNumber(fy);
+  return {
+    x: clone(win.x).add(clone(zx).mulNumber(cos).sub(clone(zy).mulNumber(sin))),
+    y: clone(win.y).add(clone(zx).mulNumber(sin).add(clone(zy).mulNumber(cos))),
+  };
+}
+
+function sampleAt(aim, fx, fy, maxIters, useFloat, win, cos, sin, spec, cx0, cy0, hx, hy) {
   if (useFloat) {
     const zx = hx * fx;
     const zy = hy * fy;
@@ -75,28 +101,20 @@ function sampleAt(aim, fx, fy, maxIters, useFloat, win, cos, sin, r, cx0, cy0, h
     const cy = cy0 + zx * sin + zy * cos;
     return escapeFloat(cx, cy, maxIters);
   }
-  const zx = mul(win.hx, bd(fx), r);
-  const zy = mul(win.hy, bd(fy), r);
-  const Cx = add(win.x, sub(mul(zx, bd(cos), r), mul(zy, bd(sin), r), r), r);
-  const Cy = add(win.y, add(mul(zx, bd(sin), r), mul(zy, bd(cos), r), r), r);
-  return escapeBigDecimal(Cx, Cy, maxIters, r);
+  const c = mapFxFy(win, fx, fy, cos, sin);
+  return escapeReal(c.x, c.y, maxIters, spec);
 }
 
-function pointFromFxFy(aim, fx, fy, useFloat, win, cos, sin, r, cx0, cy0, hx, hy) {
+function pointFromFxFy(aim, fx, fy, useFloat, win, cos, sin, spec, cx0, cy0, hx, hy) {
   if (useFloat) {
     const zx = hx * fx;
     const zy = hy * fy;
     return {
-      x: bd(cx0 + zx * cos - zy * sin),
-      y: bd(cy0 + zx * sin + zy * cos),
+      x: realFrom(cx0 + zx * cos - zy * sin, spec),
+      y: realFrom(cy0 + zx * sin + zy * cos, spec),
     };
   }
-  const zx = mul(win.hx, bd(fx), r);
-  const zy = mul(win.hy, bd(fy), r);
-  return {
-    x: add(win.x, sub(mul(zx, bd(cos), r), mul(zy, bd(sin), r), r), r),
-    y: add(win.y, add(mul(zx, bd(sin), r), mul(zy, bd(cos), r), r), r),
-  };
+  return mapFxFy(win, fx, fy, cos, sin);
 }
 
 /**
@@ -117,14 +135,14 @@ export function acquireAutopilotTarget(aim, opts = {}) {
   const phi = aim.phi || 0;
   const cos = Math.cos(phi);
   const sin = Math.sin(phi);
+  const dig = Math.max(2, digitsForScale(aim.hx) | 0);
+  const spec = cameraSpec(aim.hx, dig);
   const win = {
-    x: bd(aim.x),
-    y: bd(aim.y),
-    hx: bd(aim.hx),
-    hy: bd(aim.hy),
+    x: realFrom(aim.x, spec),
+    y: realFrom(aim.y, spec),
+    hx: realFrom(aim.hx, spec),
+    hy: realFrom(aim.hy, spec),
   };
-  const dig = Math.max(2, digitsForScale(win.hx) | 0);
-  const r = rounding(dig);
   const hxN = Math.abs(toNumber(win.hx));
   const hyN = Math.abs(toNumber(win.hy));
   const useFloat = Number.isFinite(hxN) && hxN > FLOAT_HX_MIN;
@@ -138,7 +156,7 @@ export function acquireAutopilotTarget(aim, opts = {}) {
     for (let x = 0; x < cols; x++) {
       const { fx, fy } = gridFxFy(x, y, cols, rows, coverage);
       values[y * cols + x] = sampleAt(
-        aim, fx, fy, iter, useFloat, win, cos, sin, r, cx0, cy0, hx, hy,
+        aim, fx, fy, iter, useFloat, win, cos, sin, spec, cx0, cy0, hx, hy,
       );
     }
   }
@@ -191,7 +209,7 @@ export function acquireAutopilotTarget(aim, opts = {}) {
       const fx = best.fx + rx * cellFx * 0.18;
       const fy = best.fy + ry * cellFy * 0.18;
       const v = sampleAt(
-        aim, fx, fy, iter, useFloat, win, cos, sin, r, cx0, cy0, hx, hy,
+        aim, fx, fy, iter, useFloat, win, cos, sin, spec, cx0, cy0, hx, hy,
       );
       if (v >= iter * 0.997 || v < iter * 0.24) continue;
       // Stronger dwell preference when refining aim inside the winning cell.
@@ -204,7 +222,7 @@ export function acquireAutopilotTarget(aim, opts = {}) {
   }
 
   const point = pointFromFxFy(
-    aim, refined.fx, refined.fy, useFloat, win, cos, sin, r, cx0, cy0, hx, hy,
+    aim, refined.fx, refined.fy, useFloat, win, cos, sin, spec, cx0, cy0, hx, hy,
   );
   return { x: point.x, y: point.y, score: best.score };
 }

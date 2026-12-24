@@ -1,13 +1,14 @@
 <script>
   import { onMount } from 'svelte';
+  import { clone } from 'jampary';
   import {
-    bd, prepareView, add, sub, mul, div, rounding, digitsForScale, toNumber,
-    negLog10Abs, bdFrexp, bdDeltaDivScale,
+    prepareView, digitsForScale, toNumber, negLog10Abs,
     autoIterations, searchOriginNewtonRaphson,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep,
     autoAlgoForView, shouldAutoBla, shouldAutoTinyZ, preparedCacheKey, viewHalfExtent,
     computeReference, findPeriodicNucleus,
   } from './deepzoom/index.js';
+  import { realFrom, cameraSpec, frexp, deltaDivScale } from './deepzoom/scale.js';
   import {
     createRenderer,
     gpuFloatSuffix,
@@ -44,11 +45,13 @@
   const DEFAULT_AIM = (aspect = guessAspect()) => {
     const a = aspect > 0 && Number.isFinite(aspect) ? aspect : 1;
     const hx = defaultHomeHx(a);
+    const hxR = realFrom(hx);
+    const spec = cameraSpec(hxR);
     return {
-      x: bd('-0.75'),
-      y: bd('0'),
-      hx: bd(hx),
-      hy: bd(hx / a),
+      x: realFrom('-0.75', spec),
+      y: realFrom('0', spec),
+      hx: realFrom(hxR, spec),
+      hy: realFrom(hx / a, spec),
       phi: 0,
     };
   };
@@ -57,7 +60,7 @@
   export let onReset = () => {};
   export let showIters = 2048;
   export let showAlgo = 'PT';
-  /** Footer float suffix: `''` f32, `'h'` f32eh, `'i'` f32ei. */
+  /** Footer float suffix: `''` f32, `'i'` f32e. */
   export let showFloat = '';
   export let showTiming = '…';
   export let coloring = 'smooth';
@@ -118,17 +121,17 @@
   }
   // tinyzForce is null unless the URL pins tinyz=1 or tinyz=0.
   let tinyzForce = urlTinyZOverride();
-  /** Hash fgpu=f32|f32eh|f32ei pins the GPU float tier; omitted → auto by zoom. */
+  /** Hash fgpu=f32|f32e pins the GPU float tier; omitted → auto by zoom. */
   function urlFgpuOverride() {
     if (typeof location === 'undefined') return null;
     return hashFgpuOverride(location.hash);
   }
-  // fgpuForce is null unless the URL pins fgpu=f32|f32eh|f32ei.
+  // fgpuForce is null unless the URL pins fgpu=f32|f32e.
   let fgpuForce = urlFgpuOverride();
   let useTinyZ = resolveTinyZ(aim.hx, aim.hy, tinyzForce);
 
   function scaleFlushedToZero(v) {
-    const x = bd(v);
+    const x = realFrom(v);
     const n = Math.abs(toNumber(x));
     return !x.isZero() && !(n !== 0 && Number.isFinite(n));
   }
@@ -138,7 +141,7 @@
 
   /** Label scale = shorter half-extent: hy on wide screens, hx on tall. */
   function displayScale(a = aim) {
-    const hxN = Math.abs(toNumber(bd(a.hx)));
+    const hxN = Math.abs(toNumber(a.hx));
     if (!(hxN > 0) || !Number.isFinite(hxN)) return DEFAULT_SCALE_MIN;
     let aspect = cachedStageAspect > 0 ? cachedStageAspect : guessAspect();
     if (!(cachedStageAspect > 0) && typeof document !== 'undefined') {
@@ -171,18 +174,16 @@
     let renderer = null;
 
     /** Keep the footer float suffix in sync with the pipeline the next frame will use. */
-    function refreshShowFloat(hx, hy = hx, tiny = useTinyZ) {
+    function refreshShowFloat(hx, hy = hx) {
       const subF64 = scaleFlushedToZero(hx) || scaleFlushedToZero(hy);
       const scale = subF64 ? 0 : viewHalfExtent(hx, hy);
       showFloat = gpuFloatSuffix({
         scale,
         subF64,
-        hasTinyZ: tiny,
-        hasF16: !!(renderer && renderer.hasF16),
         fgpu: fgpuForce,
       });
     }
-    refreshShowFloat(aim.hx, aim.hy, useTinyZ);
+    refreshShowFloat(aim.hx, aim.hy);
     let redrawTimer = null;
     let resizeRequestId = 0;
     let dead = false;
@@ -321,7 +322,7 @@
     }
 
     function zoomInFromPrev(snap) {
-      const hxNow = Math.abs(toNumber(bd(snap.hx)));
+      const hxNow = Math.abs(toNumber(snap.hx));
       return Number.isFinite(prevHx) && prevHx > 0 && Number.isFinite(hxNow)
         && hxNow > 0 && (hxNow / prevHx) < ZOOM_IN_RATIO;
     }
@@ -366,7 +367,7 @@
       if (exportLognu) return;
       const ratio = viewAspect();
       const snap = snapshotAim(aim);
-      snap.hy = div(snap.hx, bd(ratio), rounding(currentDigits(snap.hx)));
+      snap.hy = clone(realFrom(snap.hx, cameraSpec(snap.hx, currentDigits(snap.hx)))).divNumber(ratio);
       const { autoBase, imax } = computeBudget(snap);
       if (pendingHashIters == null) prevAuto = autoBase;
       prevIters = imax;
@@ -375,7 +376,7 @@
         const nextAlgo = autoAlgoForView(snap.hx, imax);
         if (nextAlgo !== showAlgo) showAlgo = nextAlgo;
       }
-      refreshShowFloat(snap.hx, snap.hy, resolveTinyZ(snap.hx, snap.hy));
+      refreshShowFloat(snap.hx, snap.hy);
     }
 
     /**
@@ -385,11 +386,12 @@
     function aimHalfExtents() {
       const { w, h, aspect } = viewPixelSize();
       const dig = currentDigits();
-      const r = rounding(dig);
-      const hx = aim.hx;
-      const hy = div(hx, bd(aspect), r);
+      const spec = cameraSpec(aim.hx, dig);
+      const hx = realFrom(aim.hx, spec);
+      const hy = clone(hx).divNumber(aspect);
+      aim.hx = hx;
       aim.hy = hy;
-      return { w, h, aspect, hx, hy, dig, r };
+      return { w, h, aspect, hx, hy, dig, spec };
     }
 
     /**
@@ -425,14 +427,14 @@
      */
     function getPosFromXY(offsetX, offsetY) {
       trig();
-      const { w, h, hx, hy, r } = aimHalfExtents();
+      const { w, h, hx, hy, spec } = aimHalfExtents();
       const ax = 2 * offsetX / w - 1;
       const ay = 1 - 2 * offsetY / h;
-      const zx = mul(hx, bd(ax), r);
-      const zy = mul(hy, bd(ay), r);
+      const zx = clone(hx).mulNumber(ax);
+      const zy = clone(hy).mulNumber(ay);
       return {
-        x: add(aim.x, sub(mul(zx, bd(prevCos), r), mul(zy, bd(prevSin), r), r), r),
-        y: add(aim.y, add(mul(zx, bd(prevSin), r), mul(zy, bd(prevCos), r), r), r),
+        x: clone(realFrom(aim.x, spec)).add(clone(zx).mulNumber(prevCos).sub(clone(zy).mulNumber(prevSin))),
+        y: clone(realFrom(aim.y, spec)).add(clone(zx).mulNumber(prevSin).add(clone(zy).mulNumber(prevCos))),
         px: offsetX,
         py: offsetY,
       };
@@ -524,7 +526,7 @@
       if (syncDeviceLost() || dead || deviceLostMarked || !renderer) return;
       autopilotOn = true;
       autopilotActive = true;
-      autopilotTarget = { x: bd(aim.x), y: bd(aim.y) };
+      autopilotTarget = { x: realFrom(aim.x), y: realFrom(aim.y) };
       lastAutopilotLogZoom = -Infinity;
       autopilotSettling = false;
       autopilotLast = performance.now();
@@ -566,11 +568,13 @@
       autopilotLast = now;
 
       const dig = currentDigits(aim.hx);
-      const r = rounding(dig);
+      const spec = cameraSpec(aim.hx, dig);
       const steer = 1 - Math.exp(-AUTOPILOT_STEER * dt);
       if (autopilotTarget) {
-        aim.x = add(aim.x, mul(sub(autopilotTarget.x, aim.x, r), bd(steer), r), r);
-        aim.y = add(aim.y, mul(sub(autopilotTarget.y, aim.y, r), bd(steer), r), r);
+        const ax = realFrom(aim.x, spec);
+        const ay = realFrom(aim.y, spec);
+        aim.x = clone(ax).add(clone(realFrom(autopilotTarget.x, spec)).sub(ax).mulNumber(steer));
+        aim.y = clone(ay).add(clone(realFrom(autopilotTarget.y, spec)).sub(ay).mulNumber(steer));
       }
 
       const factor = Math.exp(-AUTOPILOT_SPEED * dt);
@@ -579,8 +583,8 @@
         stopAutopilot();
         return;
       }
-      aim.hx = mul(aim.hx, bd(factor), r);
-      aim.hy = mul(aim.hy, bd(factor), r);
+      aim.hx = clone(realFrom(aim.hx, spec)).mulNumber(factor);
+      aim.hy = clone(realFrom(aim.hy, spec)).mulNumber(factor);
 
       displayAim = liveFloatAim();
       commitAimChrome();
@@ -626,10 +630,10 @@
 
     function snapshotAim(a) {
       return {
-        x: bd(a.x),
-        y: bd(a.y),
-        hx: bd(a.hx),
-        hy: bd(a.hy),
+        x: realFrom(a.x),
+        y: realFrom(a.y),
+        hx: realFrom(a.hx),
+        hy: realFrom(a.hy),
         phi: a.phi || 0,
       };
     }
@@ -651,14 +655,14 @@
      * Always hy = hx / aspect so warp matches compute (URL aims often have hy=hx).
      */
     function floatAim(a) {
-      const xBd = a.xBd != null ? a.xBd : bd(a.x);
-      const yBd = a.yBd != null ? a.yBd : bd(a.y);
-      const hxBd = a.hxBd != null ? a.hxBd : bd(a.hx);
+      const xBd = a.xBd != null ? a.xBd : realFrom(a.x);
+      const yBd = a.yBd != null ? a.yBd : realFrom(a.y);
+      const hxBd = a.hxBd != null ? a.hxBd : realFrom(a.hx);
       const x = toNumber(xBd);
       const y = toNumber(yBd);
       const hxRaw = toNumber(hxBd);
       const hx = Number.isFinite(hxRaw) && hxRaw !== 0 ? hxRaw : 1;
-      const f = bdFrexp(hxBd);
+      const f = frexp(hxBd);
       const hxM = f.m !== 0 ? Math.abs(f.m) : 0.5;
       const hxExp2 = f.m !== 0 ? f.e : 1;
       const aspect = viewAspect();
@@ -714,11 +718,12 @@
       if (!a || !a.base) return a;
       const base = a.base;
       const dig = Math.max(16, autoDigitsFor(base.hxBd || base.hx));
-      const r = rounding(dig);
-      const xBd = add(base.xBd, mul(base.hxBd, bd(a.offX || 0), r), r);
-      const yBd = add(base.yBd, mul(base.hxBd, bd(a.offY || 0), r), r);
-      const hxBd = mul(base.hxBd, bd(a.scaleFactor || 1), r);
-      const f = bdFrexp(hxBd);
+      const spec = cameraSpec(base.hxBd || base.hx, dig);
+      const hxBase = realFrom(base.hxBd, spec);
+      const xBd = clone(realFrom(base.xBd, spec)).add(clone(hxBase).mulNumber(a.offX || 0));
+      const yBd = clone(realFrom(base.yBd, spec)).add(clone(hxBase).mulNumber(a.offY || 0));
+      const hxBd = clone(hxBase).mulNumber(a.scaleFactor || 1);
+      const f = frexp(hxBd);
       const aspect = a.aspect || viewAspect();
       const hxRaw = toNumber(hxBd);
       const hx = Number.isFinite(hxRaw) && hxRaw !== 0 ? hxRaw : 1;
@@ -752,7 +757,7 @@
     let transitionStart = 0;
     let transitionDuration = 0;
     let transitionActive = false;
-    /** Precomputed O(1) transition coefficients (zero BigDecimal ops per rAF frame). */
+    /** Precomputed O(1) transition coefficients (zero Real ops per rAF frame). */
     let transitionLog2Ratio = 0;
     let transitionRatio = 1;
     let transitionRelDx = 0;
@@ -838,8 +843,8 @@
           : (screenAim || coarseAim || prevCoarseAim || prevScreenAim || liveFloatAim()));
       const log2Ratio = Math.log2(to.hxM / rawFrom.hxM) + (to.hxExp2 - rawFrom.hxExp2);
       const ratio = Math.abs(log2Ratio) <= 50 ? Math.pow(2, log2Ratio) : (log2Ratio > 0 ? Infinity : 0);
-      const relDx = bdDeltaDivScale(to.xBd, rawFrom.xBd, rawFrom.hxM, rawFrom.hxExp2);
-      const relDy = bdDeltaDivScale(to.yBd, rawFrom.yBd, rawFrom.hxM, rawFrom.hxExp2);
+      const relDx = deltaDivScale(to.xBd, rawFrom.xBd, rawFrom.hxM, rawFrom.hxExp2);
+      const relDy = deltaDivScale(to.yBd, rawFrom.yBd, rawFrom.hxM, rawFrom.hxExp2);
       const distNorm = Math.hypot(relDx, relDy);
       // Extreme landmark teleports (>4096× zoom jump or >20 viewports away): snap cleanly
       // instead of flying through 1-pixel solid-color space.
@@ -913,7 +918,7 @@
         commitScreenToPrev();
         return;
       }
-      // Pivot-locked exponential zoom: O(1) pure f64, zero BigDecimal allocations per frame.
+      // Pivot-locked exponential zoom: O(1) pure f64, zero Real allocations per frame.
       const s = Math.pow(2, transitionLog2Ratio * t);
       const u = Math.abs(transitionRatio - 1) > 1e-4
         ? (s - 1) / (transitionRatio - 1)
@@ -1017,10 +1022,10 @@
     async function pickOriginViaScout(imax, dig, viewAim = aim) {
       // Match webgpu scout ceiling (16-bit packed iter).
       const scoutImax = Math.min(imax | 0, 65535);
-      const hxNow = Math.abs(toNumber(bd(viewAim.hx)));
+      const hxNow = Math.abs(toNumber(viewAim.hx));
       const zoomIn = Number.isFinite(prevHx) && prevHx > 0 && Number.isFinite(hxNow)
         && hxNow > 0 && (hxNow / prevHx) < ZOOM_IN_RATIO;
-      const centerOrigin = { x: bd(viewAim.x), y: bd(viewAim.y) };
+      const centerOrigin = { x: realFrom(viewAim.x), y: realFrom(viewAim.y) };
 
       // Temporal reuse: previous scout winner still deep → use directly (not on zoom-in).
       // Cached path still counts as scout time = 0 (no GPU/CPU work).
@@ -1104,7 +1109,7 @@
       );
 
       pendingWinner = {
-        origin: { x: bd(found.x), y: bd(found.y) },
+        origin: { x: realFrom(found.x), y: realFrom(found.y) },
         maxIter: winner.maxIter,
         pixelIndex: winner.pixelIndex,
       };
@@ -1137,7 +1142,7 @@
           const probeCap = Math.min(imax, 65536);
           const probe = computeReference(pendingWinner.origin.x, pendingWinner.origin.y, probeCap, {
             digits: dig,
-            scale: bd(viewAim.hx),
+            scale: realFrom(viewAim.hx),
           });
           if (probe.M >= probeCap) {
             const nuc = findPeriodicNucleus(pendingWinner.origin, viewAim, probe, dig, imax);
@@ -1169,7 +1174,7 @@
 
       // Attach seedPrepared so draw can warm preparedCache → extendReference
       // when full imax > scoutImax (same C/digits). Always use seedPrepared.origin
-      // (trimmed) so preparedCacheKey matches the scout cache entry.
+      // so preparedCacheKey matches the scout cache entry.
       const keepSeed = () => ({
         origin: seedPrepared.origin,
         method: zoomIn ? 'center' : 'scout-seed',
@@ -1287,7 +1292,7 @@
           renderer = null;
           return;
         }
-        refreshShowFloat(aim.hx, aim.hy, useTinyZ);
+        refreshShowFloat(aim.hx, aim.hy);
         // Allow applyColoring / scheduleDraw (they guard on deviceLostMarked).
         deviceLostMarked = false;
         const ok = await applyColoring(coloring);
@@ -1456,9 +1461,9 @@
      * Each finer step reuses 1/16 exact ancestors (4× scale) from the coarser pass.
      * Interior skip uses eroded coarse mask; off for export goldens.
      * reuseEscaped: copy exterior from prev_screen when only imax grew.
-     * Export captures store the stride-1 timestamp-query duration on lastStepGpuTimerMs.
+     * Export captures store the stride-1 timestamp-query duration on lastStepGpuTimestampMs.
      */
-    let lastStepGpuTimerMs = null;
+    let lastStepGpuTimestampMs = null;
     async function gpuProgressive(prepared, imax, viewAim, gen, reuseEscaped = false) {
       const frame = {
         rotor: [Math.sin(viewAim.phi || 0), Math.cos(viewAim.phi || 0)],
@@ -1480,7 +1485,7 @@
       coarseAim = null;
       const bakedViewAim = floatAim(viewAim);
       let totalPassMs = 0;
-      lastStepGpuTimerMs = null;
+      lastStepGpuTimestampMs = null;
       if (renderer.resetGpuTiming) renderer.resetGpuTiming();
       // Fixture capture must match full PT (no solid-guess fill).
       const skipInterior = !exportLognu;
@@ -1532,7 +1537,7 @@
             const total = renderer.getGpuTimingTotalMs
               ? renderer.getGpuTimingTotalMs()
               : tail;
-            lastStepGpuTimerMs = tail >= 0 || total > 0
+            lastStepGpuTimestampMs = tail >= 0 || total > 0
               ? Math.round(total * 1000) / 1000
               : null;
           } finally {
@@ -1546,7 +1551,7 @@
         } else {
           coarseAim = bakedViewAim;
         }
-        presentOnce();
+        // Only yield an animation frame after slower coarse passes so fast
         if (deviceLostMarked || (renderer && renderer.lost)) {
           syncDeviceLost();
           return -1;
@@ -1625,10 +1630,11 @@
       const ratio = width / Math.max(1, height);
       // Snapshot aim for this pass — wheel can mutate live aim during long BLA prep.
       const dig = currentDigits();
-      const rDig = rounding(dig);
-      aim.hy = div(aim.hx, bd(ratio), rDig);
+      const spec = cameraSpec(aim.hx, dig);
+      aim.hx = realFrom(aim.hx, spec);
+      aim.hy = clone(aim.hx).divNumber(ratio);
       const snap = snapshotAim(aim);
-      snap.hy = div(snap.hx, bd(ratio), rDig);
+      snap.hy = clone(realFrom(snap.hx, spec)).divNumber(ratio);
 
       const key = aimKey(snap);
       // Export (`?export=lognu`): hash iters exactly so fixtures stay reproducible.
@@ -1654,7 +1660,7 @@
           preparedCache.entry = null;
         }
       }
-      refreshShowFloat(snap.hx, snap.hy, useTinyZ);
+      refreshShowFloat(snap.hx, snap.hy);
 
       // Same view + higher imax → skip already-escaped pixels from last frame.
       const refineEscaped = sameView && screenImax > 0 && imax > screenImax && !exportLognu;
@@ -1685,7 +1691,7 @@
       let gpuMs = 0;
       try {
         // Deep views (BLA/BQA/heavy CPU prep): let the 150ms ease finish smoothly instead of
-        // freezing rAF mid-transition with synchronous BigDecimal orbit/table work.
+        // freezing rAF mid-transition with synchronous Real orbit/table work.
         // Shallow views (<5ms prep) start immediately so new textures appear live in-transition.
         if (transitionActive && !exportLognu && (showAlgo !== 'PT' || shouldAutoBla(snap.hx, imax))) {
           while (transitionActive && !dead && gen === drawGen) {
@@ -1748,7 +1754,7 @@
           commitScreenToPrev();
         }
 
-        cachedOrigin = { x: bd(preparedSnap.origin.x), y: bd(preparedSnap.origin.y) };
+        cachedOrigin = { x: realFrom(preparedSnap.origin.x), y: realFrom(preparedSnap.origin.y) };
         lastDrawnKey = key;
         const liveKey = aimKey(aim);
         if (liveKey === key) {
@@ -1758,7 +1764,7 @@
           cachedAimKey = null;
           needsDraw = true;
         }
-        const hxCommitted = Math.abs(toNumber(bd(snap.hx)));
+        const hxCommitted = Math.abs(toNumber(snap.hx));
         if (Number.isFinite(hxCommitted) && hxCommitted > 0) prevHx = hxCommitted;
         // Finished frame is the committed auto seed for the next zoom-in.
         if (!sameView) {
@@ -1793,7 +1799,7 @@
               algo: showAlgo,
               cpuMs: cpuMs | 0,
               gpuMs: gpuMs | 0,
-              gpuTimer: lastStepGpuTimerMs,
+              gpuTimestamp: lastStepGpuTimestampMs,
               refMs: preparedSnap.refMs | 0,
               blaMs: preparedSnap.blaMs | 0,
               cacheHit: !!preparedSnap.cacheHit,
@@ -1878,12 +1884,15 @@
     }
 
     function applyZoomToward(pos, factor) {
-      const dig = currentDigits(mul(aim.hx, bd(Math.min(factor, 1 / factor))));
-      const r = rounding(dig);
-      aim.x = add(pos.x, mul(sub(aim.x, pos.x, r), bd(factor), r), r);
-      aim.y = add(pos.y, mul(sub(aim.y, pos.y, r), bd(factor), r), r);
-      aim.hx = mul(aim.hx, bd(factor), r);
-      aim.hy = mul(aim.hy, bd(factor), r);
+      const nextHx = clone(realFrom(aim.hx)).mulNumber(Math.min(factor, 1 / factor));
+      const dig = currentDigits(nextHx);
+      const spec = cameraSpec(nextHx, dig);
+      const px = realFrom(pos.x, spec);
+      const py = realFrom(pos.y, spec);
+      aim.x = clone(px).add(clone(realFrom(aim.x, spec)).sub(px).mulNumber(factor));
+      aim.y = clone(py).add(clone(realFrom(aim.y, spec)).sub(py).mulNumber(factor));
+      aim.hx = clone(realFrom(aim.hx, spec)).mulNumber(factor);
+      aim.hy = clone(realFrom(aim.hy, spec)).mulNumber(factor);
       commitAimChrome();
     }
 
@@ -1902,14 +1911,15 @@
 
     function simpleZoom(pos, factor) {
       // Click zoom: center on point then scale (used for reset/resize and tap-in).
-      const dig = currentDigits(mul(aim.hx, bd(Math.min(factor, 1 / factor))));
-      const r = rounding(dig);
+      const nextHx = clone(realFrom(aim.hx)).mulNumber(Math.min(factor, 1 / factor));
+      const dig = currentDigits(nextHx);
+      const spec = cameraSpec(nextHx, dig);
       // factor === 1 (resize) updates URL in place; real zooms push history.
       commitAimAndDraw({
         x: pos.x,
         y: pos.y,
-        hx: mul(aim.hx, bd(factor), r),
-        hy: mul(aim.hy, bd(factor), r),
+        hx: clone(realFrom(aim.hx, spec)).mulNumber(factor),
+        hy: clone(realFrom(aim.hy, spec)).mulNumber(factor),
         phi: aim.phi || 0,
       }, factor === 1 ? { replace: true } : { push: true });
     }
@@ -2152,10 +2162,11 @@
       const factor = Math.pow(raw, PINCH_ZOOM_GAIN);
       if (!(factor > 0) || !Number.isFinite(factor)) return;
 
-      const dig = currentDigits(mul(a.hx0, bd(Math.min(factor, 1 / factor))));
-      const r = rounding(dig);
-      aim.hx = mul(a.hx0, bd(factor), r);
-      aim.hy = mul(a.hy0, bd(factor), r);
+      const nextHx = clone(realFrom(a.hx0)).mulNumber(Math.min(factor, 1 / factor));
+      const dig = currentDigits(nextHx);
+      const spec = cameraSpec(nextHx, dig);
+      aim.hx = clone(realFrom(a.hx0, spec)).mulNumber(factor);
+      aim.hy = clone(realFrom(a.hy0, spec)).mulNumber(factor);
       aim.phi = a.phi0 + angleDelta(Math.atan2(sy, sx), a.ang0);
       trig();
 
@@ -2167,16 +2178,16 @@
     function panByPixels(dpx, dpy) {
       if (!dpx && !dpy) return;
       trig();
-      const { w, h, hx, hy, r } = aimHalfExtents();
+      const { w, h, hx, hy, spec } = aimHalfExtents();
       // Clip delta: dax = 2·dpx/w, day = −2·dpy/h (Y-up). Keep point under finger.
       const dax = (2 * dpx) / w;
       const day = (-2 * dpy) / h;
-      const zx = mul(hx, bd(dax), r);
-      const zy = mul(hy, bd(day), r);
-      const sx = sub(mul(zx, bd(prevCos), r), mul(zy, bd(prevSin), r), r);
-      const sy = add(mul(zx, bd(prevSin), r), mul(zy, bd(prevCos), r), r);
-      aim.x = sub(aim.x, sx, r);
-      aim.y = sub(aim.y, sy, r);
+      const zx = clone(hx).mulNumber(dax);
+      const zy = clone(hy).mulNumber(day);
+      const sx = clone(zx).mulNumber(prevCos).sub(clone(zy).mulNumber(prevSin));
+      const sy = clone(zx).mulNumber(prevSin).add(clone(zy).mulNumber(prevCos));
+      aim.x = clone(realFrom(aim.x, spec)).sub(sx);
+      aim.y = clone(realFrom(aim.y, spec)).sub(sy);
       commitAimChrome();
       startInteractiveWarp();
     }
@@ -2184,20 +2195,16 @@
     /** Keep a complex point glued to a screen pixel (used after pinch rotate). */
     function anchorPointAtPixel(point, offsetX, offsetY) {
       trig();
-      const { w, h, hx, hy, r } = aimHalfExtents();
+      const { w, h, hx, hy, spec } = aimHalfExtents();
       const ax = 2 * offsetX / w - 1;
       const ay = 1 - 2 * offsetY / h;
-      const zx = mul(hx, bd(ax), r);
-      const zy = mul(hy, bd(ay), r);
-      aim.x = sub(
-        point.x,
-        sub(mul(zx, bd(prevCos), r), mul(zy, bd(prevSin), r), r),
-        r,
+      const zx = clone(hx).mulNumber(ax);
+      const zy = clone(hy).mulNumber(ay);
+      aim.x = clone(realFrom(point.x, spec)).sub(
+        clone(zx).mulNumber(prevCos).sub(clone(zy).mulNumber(prevSin)),
       );
-      aim.y = sub(
-        point.y,
-        add(mul(zx, bd(prevSin), r), mul(zy, bd(prevCos), r), r),
-        r,
+      aim.y = clone(realFrom(point.y, spec)).sub(
+        clone(zx).mulNumber(prevSin).add(clone(zy).mulNumber(prevCos)),
       );
     }
 
@@ -2350,10 +2357,10 @@
       const { offsetX, offsetY } = eventOffsets(e);
       const mx = offsetX - dpos.px;
       const my = offsetY - dpos.py;
-      const { w: ww, h: wh, hx: aimHx, hy: aimHy, r } = aimHalfExtents();
+      const { w: ww, h: wh, hx: aimHx, hy: aimHy } = aimHalfExtents();
       const ratio = Math.sqrt((mx * mx + my * my) * 4 / ww / ww);
-      const hx = mul(aimHx, bd(ratio), r);
-      const hy = mul(aimHy, bd(ratio), r);
+      const hx = clone(aimHx).mulNumber(ratio);
+      const hy = clone(aimHy).mulNumber(ratio);
       const alpha = -Math.atan2(my, mx);
       const px = (ww / 2) * ratio;
       const py = (wh / 2) * ratio;
@@ -2871,7 +2878,7 @@
       tinyzForce = null;
       fgpuForce = null;
       useTinyZ = false;
-      refreshShowFloat(aim.hx, aim.hy, useTinyZ);
+      refreshShowFloat(aim.hx, aim.hy);
       prevIters = MIN_ITERS;
       prevAuto = MIN_ITERS;
       committedAuto = MIN_ITERS;
@@ -2921,7 +2928,7 @@
           tinyzForce = urlTinyZOverride();
           fgpuForce = urlFgpuOverride();
           useTinyZ = resolveTinyZ(aim.hx, aim.hy, tinyzForce);
-          refreshShowFloat(aim.hx, aim.hy, useTinyZ);
+          refreshShowFloat(aim.hx, aim.hy);
           prevIters = MIN_ITERS;
           prevAuto = MIN_ITERS;
           committedAuto = MIN_ITERS;
@@ -2975,7 +2982,7 @@
       tinyzForce = urlTinyZOverride();
       fgpuForce = urlFgpuOverride();
       useTinyZ = resolveTinyZ(next.hx, next.hy, tinyzForce);
-      refreshShowFloat(next.hx, next.hy, useTinyZ);
+      refreshShowFloat(next.hx, next.hy);
       prevPhi = null;
       cachedOrigin = null;
       cachedAimKey = null;
@@ -3045,7 +3052,7 @@
           renderer.destroy();
           return;
         }
-        refreshShowFloat(aim.hx, aim.hy, useTinyZ);
+        refreshShowFloat(aim.hx, aim.hy);
         await applyColoring(coloring);
         if (dead) {
           renderer.destroy();

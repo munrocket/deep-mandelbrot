@@ -30,9 +30,9 @@ import {
  * Three dedicated compute shader algo (compiled lazily on demand):
  *   PT  — pure perturbation theory; omits @group(2) @binding(1) skip table & lookup code
  *         completely for minimal register pressure and highest occupancy.
- *   BLA — linear Bivariate Linear Approximation (24 B/entry, [Ax, Ay, Bx, By, l, r2_key]):
- *         δ_{n+l} = A·δ + B·Δc with zero Q registers/instructions (ideal for ultra-deep f32ei).
- *   BQA — quadratic Bivariate Approximation (32 B/entry, [Ax, Ay, Bx, By, Qx, Qy, l, r2_key]):
+ *   BLA — linear Bivariate Linear Approximation (SoA: 8 B probe + 16 B payload):
+ *         δ_{n+l} = A·δ + B·Δc with zero Q registers/instructions (ideal for ultra-deep f32e).
+ *   BQA — quadratic Bivariate Approximation (SoA: 8 B probe + 24 B payload):
  *         δ_{n+l} = A·δ + B·Δc + Q·δ² for 1000–2300× wider skip radii on mid-deep / minibrots.
  *
  * Unified Zhuoran rebasing invariant (identical across PT, BLA, and BQA):
@@ -47,8 +47,7 @@ import {
  *
  * Compute backends share one body via native WGSL `alias float = ...`:
  *   f32   — scale ≥ EXTENDED_SCALE_THRESHOLD (5e-18): `alias float = f32`
- *   f32eh — 1e-151 < scale < 5e-18 (with shader-f16): `alias float = f32eh`
- *   f32ei — scale ≤ 1e-151 (or no f16 / tiny-Z orbit): `alias float = f32ei`
+ *   f32e — scale < 5e-18 (or tiny-Z orbit): `alias float = f32e`
  *
  * Progressive compute omits scout winner atomics/barriers (see scouts.wgsl.js).
  * Coloring hooks come from color.wgsl.js — only the active mode is compiled.
@@ -61,11 +60,10 @@ import {
 export const EXTENDED_SCALE_THRESHOLD = 5e-18;
 
 /**
- * At/below this σ, switch from f32eh (f16 exp) to f32ei (i32 exp) and auto-enable
- * tiny-Z packing. Soft PT intermediates stress f16 exp near 4·log2(σ) ≈ -2008;
- * switching at 1e-151 keeps headroom below the ±2048 f16 exact-integer cliff.
+ * At/below this σ, auto-enable tiny-Z packing for near-zero reference orbits
+ * (`|Z| < 2^-124`). Extended `f32e` itself starts at EXTENDED_SCALE_THRESHOLD.
  */
-export const F32EI_DEPTH_THRESHOLD = 1e-151;
+export const F32E_DEPTH_THRESHOLD = 1e-151;
 
 /** Must match `@workgroup_size` in COMPUTE_SHADER / COMPUTE_SHADER_EXT. */
 export const WORKGROUP_X = 8;
@@ -92,7 +90,7 @@ struct ComputeUniforms {
   width: u32,          // pass width
   height: u32,         // pass height
   pixel_scale: f32,    // σ as f32, or f32e mantissa
-  pixel_scale_exp: f32,// 0 in f32 mode; base-2 exp (narrowed to f16/i32 in f32e)
+  pixel_scale_exp: f32,// 0 in f32 mode; base-2 exp (narrowed to i32 in f32e)
   stride: u32,         // screen pixels per pass texel (16/4/1); scout uses 1
   canvas_w: u32,       // real canvas width (clip ±1 spans this, not padded tex)
   canvas_h: u32,       // real canvas height
@@ -157,12 +155,13 @@ fn coarse_perimeter_interior(px: i32, py: i32, prev_stride: u32, cw: u32, ch: u3
 }
 `;
 
-// ─── Linear BLA skip table (6 words / 24 B per entry, zero Q registers) ──────
+// ─── Linear BLA skip table (SoA probes + payload, zero Q registers) ──────────
 
 const BLA_BIND = /* wgsl */ `
-// Packed-AoS Linear BLA buffer (24 B/entry):
+// Packed-SoA Linear BLA buffer:
 //   Header (68 u32): [L, M, minLevel, entryCount, offsets[0..60], algo=1, max_r2_f32, max_r2_key]
-//   Entry  (6 u32):  [Ax_f32, Ay_f32, Bx_f32, By_f32, l_u32, r2_key_u32]
+//   Probe  (2 u32):  [l_u32, r2_key_u32]
+//   Payload (4 u32): [Ax_f32, Ay_f32, Bx_f32, By_f32]
 @group(2) @binding(1) var<storage, read> bla_table: array<u32>;
 
 const SKIP_HEADER_U32: u32 = 68u; // 4 + 64
@@ -177,7 +176,7 @@ struct BlaHit {
 };
 `;
 
-/** Linear BLA lookup (monotonic u32 delta_key < r2_key across f32/f32eh/f32ei). */
+/** Linear BLA lookup (monotonic u32 delta_key < r2_key across f32/f32e). */
 const BLA_FUNCS = /* wgsl */ `
 fn lookup_bla(m: u32, delta_key: u32, rem: u32, L: u32, M: u32, min_l: i32) -> BlaHit {
   var hit: BlaHit;
@@ -187,16 +186,17 @@ fn lookup_bla(m: u32, delta_key: u32, rem: u32, L: u32, M: u32, min_l: i32) -> B
     return hit;
   }
 
-  var level = i32(min(L, countTrailingZeros(m)));
+  var level = i32(min(min(L, countTrailingZeros(m)), firstLeadingBit(max(rem, 1u))));
   loop {
     if (level < min_l) {
       break;
     }
     let lv = u32(level);
     let idx = bla_table[4u + lv] + (m >> lv);
-    let base = SKIP_HEADER_U32 + idx * 6u;
-    let l = bla_table[base + 4u];
-    if (l > 0u && l <= rem && delta_key < bla_table[base + 5u]) {
+    let probe = SKIP_HEADER_U32 + idx * 2u;
+    let l = bla_table[probe];
+    if (l > 0u && l <= rem && delta_key < bla_table[probe + 1u]) {
+      let base = SKIP_HEADER_U32 + bla_table[3] * 2u + idx * 4u;
       hit.ax = bitcast<f32>(bla_table[base]);
       hit.ay = bitcast<f32>(bla_table[base + 1u]);
       hit.bx = bitcast<f32>(bla_table[base + 2u]);
@@ -265,12 +265,13 @@ const BLA_TRY = /* wgsl */ `
         }
 `;
 
-// ─── Quadratic BQA skip table (8 words / 32 B per entry, 1 GPU cache line) ───
+// ─── Quadratic BQA skip table (SoA probes + payload) ────────────────────────
 
 const BQA_BIND = /* wgsl */ `
-// Packed-AoS Quadratic BQA buffer (32 B/entry, exact 1 GPU cache line per hit):
+// Packed-SoA Quadratic BQA buffer:
 //   Header (68 u32): [L, M, minLevel, entryCount, offsets[0..60], algo=2, max_r2_f32, max_r2_key]
-//   Entry  (8 u32):  [Ax_f32, Ay_f32, Bx_f32, By_f32, Qx_f32, Qy_f32, l_u32, r2_key_u32]
+//   Probe  (2 u32):  [l_u32, r2_key_u32]
+//   Payload (6 u32): [Ax_f32, Ay_f32, Bx_f32, By_f32, Qx_f32, Qy_f32]
 @group(2) @binding(1) var<storage, read> bqa_table: array<u32>;
 
 const SKIP_HEADER_U32: u32 = 68u; // 4 + 64
@@ -287,7 +288,7 @@ struct BqaHit {
 };
 `;
 
-/** Quadratic BQA lookup (monotonic u32 delta_key < r2_key across f32/f32eh/f32ei). */
+/** Quadratic BQA lookup (monotonic u32 delta_key < r2_key across f32/f32e). */
 const BQA_FUNCS = /* wgsl */ `
 fn lookup_bqa(m: u32, delta_key: u32, rem: u32, L: u32, M: u32, min_l: i32) -> BqaHit {
   var hit: BqaHit;
@@ -297,16 +298,17 @@ fn lookup_bqa(m: u32, delta_key: u32, rem: u32, L: u32, M: u32, min_l: i32) -> B
     return hit;
   }
 
-  var level = i32(min(L, countTrailingZeros(m)));
+  var level = i32(min(min(L, countTrailingZeros(m)), firstLeadingBit(max(rem, 1u))));
   loop {
     if (level < min_l) {
       break;
     }
     let lv = u32(level);
     let idx = bqa_table[4u + lv] + (m >> lv);
-    let base = SKIP_HEADER_U32 + idx * 8u;
-    let l = bqa_table[base + 6u];
-    if (l > 0u && l <= rem && delta_key < bqa_table[base + 7u]) {
+    let probe = SKIP_HEADER_U32 + idx * 2u;
+    let l = bqa_table[probe];
+    if (l > 0u && l <= rem && delta_key < bqa_table[probe + 1u]) {
+      let base = SKIP_HEADER_U32 + bqa_table[3] * 2u + idx * 6u;
       hit.ax = bitcast<f32>(bqa_table[base]);
       hit.ay = bitcast<f32>(bqa_table[base + 1u]);
       hit.bx = bitcast<f32>(bqa_table[base + 2u]);
@@ -409,7 +411,7 @@ fn make_scale(s: float, sigma: float, dc: vec2f) -> ScaleState {
 `;
 
 /**
- * Shared perturbation kernel. Uses native WGSL `alias float = f32 | f32eh | f32ei`.
+ * Shared perturbation kernel. Uses native WGSL `alias float = f32 | f32e`.
  * Running scale s and pixel scale σ use `float`; mantissa w is f32; orbit Z is double-single.
  */
 const COMPUTE_BODY = /* wgsl */ `
@@ -781,13 +783,12 @@ function assembleComputeBody(color, { algo = 'BQA', tinyz = false } = {}) {
     .replaceAll('__TEX_STORE_COPY__', stores.storeCopy);
 }
 
-function buildComputeShader(arith, color, { ext = false, f16 = false, scout = false, algo = 'BQA', tinyz = false } = {}) {
-  const enable = ext && f16 ? 'enable f16;\n' : '';
+function buildComputeShader(arith, color, { scout = false, algo = 'BQA', tinyz = false } = {}) {
   const skipBind = algo === 'BQA' ? BQA_BIND : (algo === 'BLA' ? BLA_BIND : '');
   const skipFuncs = algo === 'BQA' ? BQA_FUNCS : (algo === 'BLA' ? BLA_FUNCS : '');
   const head = COMPUTE_HEAD.replaceAll('__SKIP_BIND__', skipBind);
   const body = assembleComputeBody(color, { algo, tinyz });
-  const raw = enable + COMPUTE_PRELUDE + head + arith + SCALE_HELPERS + skipFuncs + body;
+  const raw = COMPUTE_PRELUDE + head + arith + SCALE_HELPERS + skipFuncs + body;
   return applyWinnerSnippets(raw, scout ? SCOUT_SNIPPETS : PROGRESSIVE_SNIPPETS);
 }
 
@@ -911,7 +912,7 @@ export function buildPresentShader(coloringId = DEFAULT_COLORING) {
 /**
  * Build a single compute WGSL variant on demand (avoids assembling unused variants).
  * @param {string} [coloringId]
- * @param {{ ext?: boolean, f16?: boolean, scout?: boolean, algo?: 'PT'|'BLA'|'BQA', bla?: boolean, tinyz?: boolean }} [opts]
+ * @param {{ ext?: boolean, scout?: boolean, algo?: 'PT'|'BLA'|'BQA', bla?: boolean, tinyz?: boolean }} [opts]
  */
 export function buildComputeVariant(
   coloringId = DEFAULT_COLORING,
@@ -922,7 +923,6 @@ export function buildComputeVariant(
   const algo = normalizeShaderAlgo(optsIn);
   const opts = {
     ext,
-    f16: !!(ext && optsIn.f16),
     scout: !!optsIn.scout,
     algo,
     tinyz: !!(ext && optsIn.tinyz),
@@ -932,12 +932,11 @@ export function buildComputeVariant(
 
 /**
  * Build compute (f32 + f32e) and present WGSL for one coloring mode across PT, BLA, and BQA.
- * Extended always includes f32ei; with f16 also builds f32eh for mid-deep σ.
  * `tinyz` splices tinyz.wgsl.js (packed |Z| < 2^-124). Off by default.
  * @param {string} [coloringId]
- * @param {{ f16?: boolean, tinyz?: boolean }} [opts]
+ * @param {{ tinyz?: boolean }} [opts]
  */
-export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false, tinyz = false } = {}) {
+export function buildShaders(coloringId = DEFAULT_COLORING, { tinyz = false } = {}) {
   const pres = buildPresentShader(coloringId);
   const mk = (opts) => buildComputeVariant(coloringId, { ...opts, tinyz });
   return {
@@ -945,40 +944,33 @@ export function buildShaders(coloringId = DEFAULT_COLORING, { f16 = false, tinyz
     format: pres.format,
     n: pres.n,
     bytesPerPixel: 8,
-    f16: !!f16,
     // BQA (32 B/entry quadratic skip)
     compute: mk({ ext: false, algo: 'BQA' }),
-    computeExt: mk({ ext: true, f16: false, algo: 'BQA' }),
-    computeExtF16: f16 ? mk({ ext: true, f16: true, algo: 'BQA' }) : null,
+    computeExt: mk({ ext: true, algo: 'BQA' }),
     // BLA (24 B/entry linear skip)
     computeBla: mk({ ext: false, algo: 'BLA' }),
-    computeBlaExt: mk({ ext: true, f16: false, algo: 'BLA' }),
-    computeBlaExtF16: f16 ? mk({ ext: true, f16: true, algo: 'BLA' }) : null,
+    computeBlaExt: mk({ ext: true, algo: 'BLA' }),
     // PT-only variants omit skip lookups/bindings completely.
     computePt: mk({ ext: false, algo: 'PT' }),
-    computePtExt: mk({ ext: true, f16: false, algo: 'PT' }),
-    computePtExtF16: f16 ? mk({ ext: true, f16: true, algo: 'PT' }) : null,
+    computePtExt: mk({ ext: true, algo: 'PT' }),
     // Scout pipelines include winner atomics (absent from progressive WGSL).
     computeScout: mk({ ext: false, scout: true, algo: 'BQA' }),
-    computeScoutExt: mk({ ext: true, f16: false, scout: true, algo: 'BQA' }),
-    computeScoutExtF16: f16 ? mk({ ext: true, f16: true, scout: true, algo: 'BQA' }) : null,
+    computeScoutExt: mk({ ext: true, scout: true, algo: 'BQA' }),
     computeScoutBla: mk({ ext: false, scout: true, algo: 'BLA' }),
-    computeScoutBlaExt: mk({ ext: true, f16: false, scout: true, algo: 'BLA' }),
-    computeScoutBlaExtF16: f16 ? mk({ ext: true, f16: true, scout: true, algo: 'BLA' }) : null,
+    computeScoutBlaExt: mk({ ext: true, scout: true, algo: 'BLA' }),
     computeScoutPt: mk({ ext: false, scout: true, algo: 'PT' }),
-    computeScoutPtExt: mk({ ext: true, f16: false, scout: true, algo: 'PT' }),
-    computeScoutPtExtF16: f16 ? mk({ ext: true, f16: true, scout: true, algo: 'PT' }) : null,
+    computeScoutPtExt: mk({ ext: true, scout: true, algo: 'PT' }),
     present: pres.present,
   };
 }
 
 /**
- * Lazily built f32ei + tiny-Z compute shaders (used automatically at scale ≤ 1e-151
- * or when tinyz=1 forces tiny-Z packing). Only f32ei variants are needed.
+ * Lazily built f32e + tiny-Z compute shaders (used automatically at scale ≤ 1e-151
+ * or when tinyz=1 forces tiny-Z packing).
  */
 export function buildTinyZExtShaders(coloringId = DEFAULT_COLORING) {
   const color = resolveColoring(coloringId);
-  const mk = (opts) => buildComputeVariant(coloringId, { ...opts, ext: true, f16: false, tinyz: true });
+  const mk = (opts) => buildComputeVariant(coloringId, { ...opts, ext: true, tinyz: true });
   return {
     id: color.id,
     computeExt: mk({ algo: 'BQA' }),

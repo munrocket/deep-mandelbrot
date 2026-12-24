@@ -1,8 +1,8 @@
 /**
- * CPU-check golden G-buffer screenshots: 10×10 grid, GPU PNG vs CPU BD.
+ * CPU-check golden G-buffer screenshots: 10×10 grid, GPU PNG vs CPU oracle.
  *
  * For each fixture, loads the preferable-algo PNG (`<id>-BQA.png`, `<id>-BLA.png`, or `<id>-PT.png`), probes a fixed 10×10 pixel-center
- * grid, runs the BigDecimal lognu oracle (same points for stretch), and
+ * grid, runs the CPU lognu oracle (same points for stretch), and
  * compares gray within ±tol using the PNG's full-image lognu range.
  * If that misses but interior/exterior agrees, pairwise lognu order still passes.
  *

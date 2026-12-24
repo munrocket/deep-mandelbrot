@@ -24,14 +24,12 @@ import {
   buildComputeVariant,
   buildPresentShader,
   EXTENDED_SCALE_THRESHOLD,
-  F32EI_DEPTH_THRESHOLD,
   WORKGROUP_X,
   WORKGROUP_Y,
 } from './shaders.wgsl.js';
 import { DEFAULT_COLORING, resolveColoring } from './color.wgsl.js';
 import { skipBufferAlgo } from './perturbation.js';
-import { bd, bdFrexp, bdDeltaDivScale } from './float.js';
-
+import { realFrom, frexp, deltaDivScale } from './scale.js';
 // Rollup replaces __ENABLE_GPU_TIMESTAMPS__ with true locally, false when GPU_TIMERS=0.
 // Requesting timestamp-query changes backend scheduling, so deploys leave it off.
 const ENABLE_GPU_TIMESTAMPS =
@@ -116,46 +114,28 @@ function gpuStorageLimitError(kind, needBytes, limitBytes, limitName, extra = ''
   return err;
 }
 
-/** Prefer f32eh only while extended and still above the deep i32-exp gate. */
-function useF32ehExp(scale, canF16) {
-  return canF16 && useExtendedScale(scale) && scale > F32EI_DEPTH_THRESHOLD;
-}
-
 /**
- * Resolve GPU float tier. `force` is `'f32'|'f32eh'|'f32ei'` from URL `fgpu=`,
- * or null/omit for auto. f32eh without shader-f16 falls back to f32ei.
- * @returns {{ extended: boolean, extF16: boolean }}
+ * Resolve GPU float tier. `force` is `'f32'|'f32e'` from URL `fgpu=`,
+ * or null/omit for auto.
+ * @returns {boolean} extended (`f32e`)
  */
-function resolveGpuTier(scale, hasTinyZ, subF64, canF16, force = null) {
-  if (force === 'f32') return { extended: false, extF16: false };
-  if (force === 'f32eh') {
-    return canF16
-      ? { extended: true, extF16: true }
-      : { extended: true, extF16: false };
-  }
-  if (force === 'f32ei') return { extended: true, extF16: false };
-  const extended = subF64 || useExtendedScale(scale);
-  const extF16 = !hasTinyZ && !subF64 && useF32ehExp(scale, canF16);
-  return { extended, extF16 };
+function resolveGpuTier(scale, subF64, force = null) {
+  if (force === 'f32') return false;
+  if (force === 'f32e') return true;
+  return subF64 || useExtendedScale(scale);
 }
 
 /**
- * Footer suffix for the active GPU float: `''` (f32), `'h'` (f32eh), `'i'` (f32ei).
+ * Footer suffix for the active GPU float: `''` (f32) or `'i'` (f32e).
  * Uses the same gates as compute pipeline selection.
  */
 export function gpuFloatSuffix({
   scale = 1,
   subF64 = false,
-  hasTinyZ = false,
-  hasF16 = false,
   fgpu = null,
 } = {}) {
   const force = fgpu || null;
-  const autoExtended = subF64 || useExtendedScale(scale);
-  const tiny = force !== 'f32' && !!hasTinyZ && (force != null || autoExtended);
-  const { extended, extF16 } = resolveGpuTier(scale, tiny, subF64, hasF16, force);
-  if (!extended) return '';
-  return extF16 && hasF16 ? 'h' : 'i';
+  return resolveGpuTier(scale, subF64, force) ? 'i' : '';
 }
 
 export async function createRenderer(canvas, opts = {}) {
@@ -169,15 +149,10 @@ export async function createRenderer(canvas, opts = {}) {
     throw new Error('No WebGPU adapter');
   }
 
-  // Prefer f32eh mid-deep when shader-f16 exists; f32ei at/below 1e-151 (and
-  // whenever f16 is unavailable). See F32EI_DEPTH_THRESHOLD.
   // Timestamp queries are screenshot-only (opts.gpuTimestamps) and compiled out
   // of deploy builds. Requesting the feature changes backend scheduling.
   const wantTimestamps = ENABLE_GPU_TIMESTAMPS && !!opts.gpuTimestamps;
   const requiredFeatures = [];
-  if (adapter.features.has('shader-f16')) {
-    requiredFeatures.push('shader-f16');
-  }
   if (wantTimestamps && adapter.features.has('timestamp-query')) {
     requiredFeatures.push('timestamp-query');
   }
@@ -196,7 +171,6 @@ export async function createRenderer(canvas, opts = {}) {
     requiredFeatures,
     requiredLimits,
   });
-  const hasF16 = device.features.has('shader-f16');
   const hasTimestamps = wantTimestamps && device.features.has('timestamp-query');
   let gpuTimestampsEnabled = false;
   let lost = false;
@@ -291,9 +265,9 @@ export async function createRenderer(canvas, opts = {}) {
   const computePipelines = new Map();
   const computePipelinePromises = new Map();
 
-  function computePipeKey(id, extended, extF16, scout, blaAlgo, tinyz) {
+  function computePipeKey(id, extended, scout, blaAlgo, tinyz) {
     const m = blaAlgo === 'BQA' ? 'q' : (blaAlgo === 'BLA' ? 'b' : 't');
-    return `${id}|${scout ? 's' : 'p'}|${m}|${extended ? (extF16 ? 'h' : 'i') : '0'}|${extended && tinyz ? 'z' : '0'}`;
+    return `${id}|${scout ? 's' : 'p'}|${m}|${extended ? 'i' : '0'}|${extended && tinyz ? 'z' : '0'}`;
   }
 
   async function formatCompilationMsgs(mod) {
@@ -360,11 +334,10 @@ export async function createRenderer(canvas, opts = {}) {
     return { pipe, clampPipe };
   }
 
-  async function ensureComputePipeline(extended, extF16, scout, blaAlgo, tinyz = false) {
+  async function ensureComputePipeline(extended, scout, blaAlgo, tinyz = false) {
     const id = coloringId;
-    const useF16 = !!(extended && extF16 && hasF16);
     const useTz = !!(extended && tinyz);
-    const key = computePipeKey(id, extended, useF16, scout, blaAlgo, useTz);
+    const key = computePipeKey(id, extended, scout, blaAlgo, useTz);
     const existing = computePipelines.get(key);
     if (existing) return existing;
     const inflight = computePipelinePromises.get(key);
@@ -374,7 +347,6 @@ export async function createRenderer(canvas, opts = {}) {
       device.pushErrorScope('validation');
       const code = buildComputeVariant(id, {
         ext: extended,
-        f16: useF16,
         scout,
         algo: blaAlgo,
         tinyz: useTz,
@@ -402,16 +374,14 @@ export async function createRenderer(canvas, opts = {}) {
     return promise;
   }
 
-  function getComputePipelineSync(extended, extF16, scout, blaAlgo, tinyz = false) {
+  function getComputePipelineSync(extended, scout, blaAlgo, tinyz = false) {
     const id = coloringId;
-    const useF16 = !!(extended && extF16 && hasF16);
     const useTz = !!(extended && tinyz);
-    const key = computePipeKey(id, extended, useF16, scout, blaAlgo, useTz);
+    const key = computePipeKey(id, extended, scout, blaAlgo, useTz);
     let pipe = computePipelines.get(key);
     if (pipe) return pipe;
     const code = buildComputeVariant(id, {
       ext: extended,
-      f16: useF16,
       scout,
       algo: blaAlgo,
       tinyz: useTz,
@@ -439,24 +409,24 @@ export async function createRenderer(canvas, opts = {}) {
     const autoExtended = subF64 || useExtendedScale(scale);
     const orbitTiny = !!(frame && frame.orbit && frame.orbit.hasTinyZ);
     const hasTinyZ = force !== 'f32' && orbitTiny && (force != null || autoExtended);
-    const { extended, extF16 } = resolveGpuTier(scale, hasTinyZ, subF64, hasF16, force);
+    const extended = resolveGpuTier(scale, subF64, force);
     const blaAlgo = skipBufferAlgo(frame && frame.blaBuffer);
     const scout = !!(opts && (opts.scout || opts.trackWinner));
-    return { extended, extF16, scout, blaAlgo, hasTinyZ };
+    return { extended, scout, blaAlgo, hasTinyZ };
   }
 
   /** Pre-compile the exact single compute pipeline needed for a pass (keeps compile out of gpuMs). */
   async function ensurePipelineForFrame(frame, opts = {}) {
     const c = classifyFramePipeline(frame, opts);
-    await ensureComputePipeline(c.extended, c.extF16, c.scout, c.blaAlgo, c.hasTinyZ);
+    await ensureComputePipeline(c.extended, c.scout, c.blaAlgo, c.hasTinyZ);
   }
 
   async function ensureTinyZ(frame) {
     await ensurePipelineForFrame(frame, { scout: true, trackWinner: true });
   }
 
-  function pipelineForPass(extended, extF16, scout, blaAlgo, tinyz = false) {
-    return getComputePipelineSync(extended, extF16, scout, blaAlgo, tinyz);
+  function pipelineForPass(extended, scout, blaAlgo, tinyz = false) {
+    return getComputePipelineSync(extended, scout, blaAlgo, tinyz);
   }
 
   {
@@ -981,7 +951,8 @@ export async function createRenderer(canvas, opts = {}) {
     if (!(orbit instanceof Float32Array)) {
       throw new Error('frame.orbit must be Float32Array');
     }
-    const orbitLen = Math.max(1, (orbit.length / 4) | 0);
+    const orbitStride = 4;
+    const orbitLen = Math.max(1, (orbit.length / orbitStride) | 0);
     const orbitExtra = ` for ${orbitLen.toLocaleString('en-US')} orbit steps`;
 
     ensureOrbitBuffer(orbit.byteLength, orbitExtra);
@@ -1014,7 +985,7 @@ export async function createRenderer(canvas, opts = {}) {
     const force = frame.fgpu || null;
     const autoExtended = subF64 || useExtendedScale(scale);
     const hasTinyZ = force !== 'f32' && !!orbit.hasTinyZ && (force != null || autoExtended);
-    const { extended, extF16 } = resolveGpuTier(scale, hasTinyZ, subF64, hasF16, force);
+    const extended = resolveGpuTier(scale, subF64, force);
     return {
       orbitLen,
       scale,
@@ -1022,8 +993,6 @@ export async function createRenderer(canvas, opts = {}) {
       extended,
       blaAlgo,
       hasTinyZ,
-      /** Mid-deep f16 exp; false → f32ei (no f16, σ ≤ 1e-151, tiny-Z, or fgpu pin). */
-      extF16,
       center: [frame.center[0] * inv, frame.center[1] * inv],
       size: [hx * inv, hy * inv],
       squareRadius: frame.squareRadius != null ? frame.squareRadius : 65536,
@@ -1100,7 +1069,7 @@ export async function createRenderer(canvas, opts = {}) {
       return { m: a.hxM, e: a.hxExp2 };
     }
     if (a && a.hxBd != null) {
-      const f = bdFrexp(a.hxBd);
+      const f = frexp(a.hxBd);
       if (f.m !== 0) return { m: Math.abs(f.m), e: f.e };
     }
     const hx = a && a.hx != null && Number.isFinite(a.hx) && a.hx !== 0 ? Math.abs(a.hx) : 1;
@@ -1150,12 +1119,12 @@ export async function createRenderer(canvas, opts = {}) {
           by0 = dc.dy;
         } else {
           const so = aimScaleME(base);
-          const ax = baked.xBd != null ? baked.xBd : bd(baked.x || 0);
-          const ay = baked.yBd != null ? baked.yBd : bd(baked.y || 0);
-          const ox = base.xBd != null ? base.xBd : bd(base.x || 0);
-          const oy = base.yBd != null ? base.yBd : bd(base.y || 0);
-          bx0 = bdDeltaDivScale(ax, ox, so.m, so.e);
-          by0 = bdDeltaDivScale(ay, oy, so.m, so.e);
+          const ax = baked.xBd != null ? baked.xBd : realFrom(baked.x || 0);
+          const ay = baked.yBd != null ? baked.yBd : realFrom(baked.y || 0);
+          const ox = base.xBd != null ? base.xBd : realFrom(base.x || 0);
+          const oy = base.yBd != null ? base.yBd : realFrom(base.y || 0);
+          bx0 = deltaDivScale(ax, ox, so.m, so.e);
+          by0 = deltaDivScale(ay, oy, so.m, so.e);
           baseDeltaCache[slot] = {
             bx: baked.xBd, by: baked.yBd, ox: base.xBd, oy: base.yBd,
             om: base.hxM, oe: base.hxExp2, dx: bx0, dy: by0,
@@ -1172,13 +1141,13 @@ export async function createRenderer(canvas, opts = {}) {
       return [0, 0];
     }
     const sd = aimScaleME(disp);
-    const ax = baked.xBd != null ? baked.xBd : bd(baked.x || 0);
-    const ay = baked.yBd != null ? baked.yBd : bd(baked.y || 0);
-    const dx = disp.xBd != null ? disp.xBd : bd(disp.x || 0);
-    const dy = disp.yBd != null ? disp.yBd : bd(disp.y || 0);
+    const ax = baked.xBd != null ? baked.xBd : realFrom(baked.x || 0);
+    const ay = baked.yBd != null ? baked.yBd : realFrom(baked.y || 0);
+    const dx = disp.xBd != null ? disp.xBd : realFrom(disp.x || 0);
+    const dy = disp.yBd != null ? disp.yBd : realFrom(disp.y || 0);
     return [
-      bdDeltaDivScale(ax, dx, sd.m, sd.e),
-      bdDeltaDivScale(ay, dy, sd.m, sd.e),
+      deltaDivScale(ax, dx, sd.m, sd.e),
+      deltaDivScale(ay, dy, sd.m, sd.e),
     ];
   }
 
@@ -1316,10 +1285,10 @@ export async function createRenderer(canvas, opts = {}) {
     pendingScreenClear = false;
   }
 
-  function getComputeBindGroups(extended, extF16, storeView, prevView, lastFrameView, uboSlot, scout = false, blaAlgo = 'BQA', tinyz = false) {
+  function getComputeBindGroups(extended, storeView, prevView, lastFrameView, uboSlot, scout = false, blaAlgo = 'BQA', tinyz = false) {
     const slot = uboSlot % COMPUTE_UNIFORM_SLOTS;
-    const pipeKey = computePipeKey(coloringId, extended, extF16, scout, blaAlgo, tinyz);
-    const pipeline = getComputePipelineSync(extended, extF16, scout, blaAlgo, tinyz);
+    const pipeKey = computePipeKey(coloringId, extended, scout, blaAlgo, tinyz);
+    const pipeline = getComputePipelineSync(extended, scout, blaAlgo, tinyz);
 
     const key0 = `${pipeKey}|${viewCacheId(storeView)}|${slot}`;
     let bg0 = computeBgCache0.get(key0);
@@ -1353,7 +1322,7 @@ export async function createRenderer(canvas, opts = {}) {
     }
 
     // Orbit + skip-table buffer objects are stable until ensure* realloc; one entry per pipe.
-    // PT omits @group(2) @binding(1) completely; BLA and BQA bind blaBuffer (24B / 32B AoS).
+    // PT omits @group(2) @binding(1) completely; BLA and BQA bind blaBuffer (SoA probes + payload).
     let bg2 = computeBgCache2.get(pipeKey);
     if (!bg2) {
       const entries2 = [
@@ -1467,10 +1436,10 @@ export async function createRenderer(canvas, opts = {}) {
 
     const originX = tile && tile.originX != null ? tile.originX | 0 : 0;
     const originY = tile && tile.originY != null ? tile.originY | 0 : 0;
-    const dispatchW = tile && tile.dispatchW != null
+    let dispatchW = tile && tile.dispatchW != null
       ? Math.max(1, tile.dispatchW | 0)
       : width;
-    const dispatchH = tile && tile.dispatchH != null
+    let dispatchH = tile && tile.dispatchH != null
       ? Math.max(1, tile.dispatchH | 0)
       : height;
     const doClearWinner = tile ? tile.clearWinner !== false && trackWinner : trackWinner;
@@ -1517,7 +1486,7 @@ export async function createRenderer(canvas, opts = {}) {
 
     const useScoutPipe = trackWinner; // winner atomics live only in scout WGSL
     const [bg0, bg1, bg2] = getComputeBindGroups(
-      prep.extended, prep.extF16, storeView, prevView, lastFrameView, slot, useScoutPipe, prep.blaAlgo, prep.hasTinyZ,
+      prep.extended, storeView, prevView, lastFrameView, slot, useScoutPipe, prep.blaAlgo, prep.hasTinyZ,
     );
 
     let passDesc;
@@ -1541,7 +1510,7 @@ export async function createRenderer(canvas, opts = {}) {
     const pass = passDesc
       ? encoder.beginComputePass(passDesc)
       : encoder.beginComputePass();
-    pass.setPipeline(pipelineForPass(prep.extended, prep.extF16, useScoutPipe, prep.blaAlgo, prep.hasTinyZ));
+    pass.setPipeline(pipelineForPass(prep.extended, useScoutPipe, prep.blaAlgo, prep.hasTinyZ));
     pass.setBindGroup(0, bg0);
     pass.setBindGroup(1, bg1);
     pass.setBindGroup(2, bg2);
@@ -2215,9 +2184,6 @@ export async function createRenderer(canvas, opts = {}) {
     },
     get gbufferFormat() {
       return GBUFFER_FORMAT;
-    },
-    get hasF16() {
-      return hasF16;
     },
     configureDisplay,
     setForceSize,

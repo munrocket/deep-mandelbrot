@@ -4,7 +4,7 @@
  *   - HTML & entry /build/bundle.js: network-first with cache fallback
  * CACHE is stamped to a unique id on production `npm run build` / deploy. */
 
-const CACHE = 'deepmandel-fe89b66-mxtryq7t';
+const CACHE = 'deepmandel-40c882d-my0pdxzh';
 
 const HASHED_CHUNK_RE = /^\/build\/.+-[a-zA-Z0-9_-]{6,}\.js$/;
 

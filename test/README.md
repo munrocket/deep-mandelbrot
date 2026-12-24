@@ -5,8 +5,8 @@ Progressive Mandelbrot deep-zoom POIs (L1 ~1e-15 → L11 ~1e-1000).
 ## Files
 
 - `fixtures.json` — POI ladder (Playwright + CPU BD)
-- `fix-fixtures.mjs` — rewrite fixture ids, tiny-Z, and URLs; sort by id; keep `algo=` in the URL; omit the JSON `"algo"` field; `--add=` inserts one POI from a view URL
-- `cpu/` — BigDecimal oracle vs BLA goldens (`npm run test:cpu`)
+- `fix-fixtures.mjs` — rewrite fixture ids and sort; `--add=` inserts one POI from a view URL with `--name=`
+- `cpu/` — CPU oracle vs BLA goldens (`npm run test:cpu`)
 - `e2e/packing.mjs` — G-buffer stretch + grayscale PNG encode/decode
 - `e2e/compare-bla-pt.mjs` — primary per-band BLA vs PT gate
 - `e2e/e2e.mjs` — recapture preferable algo to a temp dir and compare to goldens (`npm run test:e2e`; does not write PNGs)
@@ -29,17 +29,17 @@ npm run build && npm start   # terminal 1 — https://localhost:8443
 npm run test:e2e -- --only=l4-spine-interior  # preferable algo vs golden; PNGs untouched
 npm run test:e2e -- --strict                  # mask=0, every exterior pixel |Δ| ≤ tol
 npm run test:bla -- --only=l2-spine           # BLA↔PT on existing goldens
-npm run test:timings                          # cpu/gpu/gpuTimer vs timings.json; PNGs untouched
+npm run test:timings                          # cpu/gpu/gpuTimestamp vs timings.json; PNGs untouched
 npm run make-screenshots -- --only=l4-spine-interior  # write the preferable-algo golden
 npm run make-screenshots -- --only=l1   # all L1 fixtures (band shorthand)
 ```
 
-Opens `?export=lognu` plus the raw fixture URL hash (forces **160×120**). The app exposes raw `window.__gbufferCapture`; `make-screenshots` contrast-stretches exterior `[lognuMin, lognuMax] → [1, 255]` (interior = 0), writes PNGs under `screenshots/` as `<id>-BQA.png` / `<id>-BLA.png` / `<id>-PT.png`, and fills JSON `"algo"` from that live render. The fixture `url` is left unchanged. `--algo=BQA|BLA|PT` pins a capture explicitly.
+Opens `?export=lognu` plus the raw fixture URL hash (forces **160×120**). The app exposes raw `window.__gbufferCapture`; `make-screenshots` contrast-stretches exterior `[lognuMin, lognuMax] → [1, 255]` (interior = 0), writes PNGs under `screenshots/` as `<id>-BQA.png` / `<id>-BLA.png` / `<id>-PT.png`, and fills JSON `"algo"` from that live render. The fixture `url` is left unchanged. `--algo=BQA|BLA|PT` pins a capture explicitly. After capture, the run prints the same average cpu / gpu / gpuTimestamp increase vs `timings.json` as `test:timings`.
 
 
 ## Verification loop (per band)
 
-Primary gate is **BLA↔PT** (fast GPU-vs-GPU). Secondary is **CPU BD** (absolute oracle; slow at L3–L4 full iters).
+Primary gate is **BLA↔PT** (fast GPU-vs-GPU). Secondary is the **CPU oracle** (absolute check; slow at L3–L4 full iters).
 
 ```bash
 npm run build && npm start   # terminal 1 — https://localhost:8443
@@ -52,14 +52,14 @@ npm run make-screenshots
 # BLA↔PT on the goldens already on disk
 npm run test:bla -- --only=l2-spine
 
-# Secondary: BigDecimal oracle vs BLA goldens
+# Secondary: CPU oracle vs BLA goldens
 npm run test:cpu -- --only=l2-spine
 npm run test:cpu -- --only=l4-spine-interior --max-iters=8000
 ```
 
 Decision tree:
 
-1. Both ugly → soft rebase / soft step / view BD offsets / `EXTENDED_SCALE_THRESHOLD`; confirm with `test:cpu`. **Do not touch ε.**
+1. Both ugly → soft rebase / soft step / view offsets / `EXTENDED_SCALE_THRESHOLD`; confirm with `test:cpu`. **Do not touch ε.**
 2. BLA ugly, PT OK → ε / `minLevel` / BLA gates may be in play. **Prove before tighten:**
    - Sweep candidates: `npm run test:bla-eps -- --only=<id>` (defaults `{1e-5,1e-6,2^-24,2^-32}` × current `minLevel` ±1).
    - Tighten only when **two signals** agree: looser ε fails CPU PT↔BLA (mask/MAE) while tighter passes, **and** the printed R / skip-opportunity cost is acceptable.
@@ -86,14 +86,14 @@ Options: `--only=`, `--eps=1e-5,1e-6,5.96e-8`, `--grid=4`, `--max-iters=N`,
 `--tol=16`, `--mask-max=0.02`. Defaults cover `{1e-5,1e-6,2^-24,2^-32}` ×
 community `minLevel` ±1 (ladder default is `0`).
 
-## CPU test (BigDecimal oracle)
+## CPU test (jampary oracle)
 
 ```bash
 npm run test:cpu
 ```
 
 Loads each `<id>-BLA.png` golden and compares a fixed **10×10** pixel-center
-grid to a CPU BigDecimal `lognu` oracle. Default `--tol=16`, `--grid=10`.
+grid to a CPU jampary `lognu` oracle. Default `--tol=16`, `--grid=10`.
 Gray is compared within ±tol using the PNG's full-image lognu range. If gray
 misses but interior/exterior agrees, pairwise lognu order ≥ 0.8 still passes.
 `expectedBlack` fixtures assert PNG zeros + BD interior. Options: `--only=`,
@@ -105,6 +105,8 @@ misses but interior/exterior agrees, pairwise lognu order ≥ 0.8 still passes.
 npm i
 npx playwright install chrome   # once (default capture browser)
 ```
+
+Chrome capture (`make-screenshots`, `test:timings`, `test:e2e`, `test:bla`) launches with `--enable-unsafe-webgpu` and `--enable-webgpu-developer-features` so GPU timestamp queries keep full precision. The capture context also serves COOP/COEP so `performance.now()` keeps 5µs resolution.
 
 Safari (system Safari via `safaridriver`, for WebGPU cross-check):
 

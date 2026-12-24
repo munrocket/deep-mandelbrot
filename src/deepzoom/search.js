@@ -6,10 +6,28 @@
  *   (scale soft floor + DE probe grid + local doubling until escapes stop).
  *   Scale-only formulas cannot pick an ideal maxiter.
  */
-import {
-  ZERO, add, sub, mul, div, bd, createFloat, rounding, digitsForScale, cmp, toNumber,
-} from './float.js';
+import { Real, clone, csqrAdd } from 'jampary';
+import { realFrom, cameraSpec, digitsForScale, toNumber } from './scale.js';
 import { itersForScale } from './reference.js';
+
+/**
+ * Preallocated z²/w²/zw carriers for jampary's `csqrAdd(spec)` kernel.
+ * Every orbit state gets its own so kernels never share scratch.
+ */
+function makeOrbit(spec, cx, cy) {
+  const step = csqrAdd(spec);
+  const zx = Real(spec);
+  const zy = Real(spec);
+  const xx = Real(spec);
+  const yy = Real(spec);
+  const xy = Real(spec);
+  zx.from(0);
+  zy.from(0);
+  xx.from(0);
+  yy.from(0);
+  xy.from(0);
+  return { step, zx, zy, xx, yy, xy, cx, cy };
+}
 
 /** Neighbors (4-connected) for local DE filament checks. */
 const DE_NEIGHBORS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
@@ -109,8 +127,8 @@ export function autoIterations(aim, _prevIters = 2048, opts = {}) {
   const scaleFloor = itersForScale(aim.hx, { minIters, maxIters: cap, pixels });
   const seed = opts.seedIters != null ? Math.floor(opts.seedIters) : 0;
   let n = Math.max(minIters, scaleFloor, seed);
-  const hxN = Math.abs(toNumber(bd(aim.hx)));
-  // Deep zoom: skip float Mandelbrot probes (would force BigDecimal DE).
+  const hxN = Math.abs(toNumber(aim.hx));
+  // Deep zoom: skip float Mandelbrot probes (would force Real DE).
   // Scale floor + optional scout/escaped peak headroom (no permanent ratchet).
   if (!(hxN > 1e-12)) {
     const peak = opts.peakHint != null ? Number(opts.peakHint) : 0;
@@ -173,13 +191,22 @@ export function autoIterations(aim, _prevIters = 2048, opts = {}) {
   return Math.max(minIters, budget);
 }
 
-/** Same clip↔complex map as the compute shader / overlay. */
-function viewToComplex(win, fx, fy, cos, sin, r) {
-  const zx = mul(win.hx, bd(fx), r);
-  const zy = mul(win.hy, bd(fy), r);
+function alignWin(aim, spec) {
   return {
-    x: add(win.x, sub(mul(zx, bd(cos), r), mul(zy, bd(sin), r), r), r),
-    y: add(win.y, add(mul(zx, bd(sin), r), mul(zy, bd(cos), r), r), r),
+    x: realFrom(aim.x, spec),
+    y: realFrom(aim.y, spec),
+    hx: realFrom(aim.hx, spec),
+    hy: realFrom(aim.hy != null ? aim.hy : aim.hx, spec),
+  };
+}
+
+/** Same clip↔complex map as the compute shader / overlay. */
+function viewToComplex(win, fx, fy, cos, sin) {
+  const zx = clone(win.hx).mulNumber(fx);
+  const zy = clone(win.hy).mulNumber(fy);
+  return {
+    x: clone(win.x).add(clone(zx).mulNumber(cos).sub(clone(zy).mulNumber(sin))),
+    y: clone(win.y).add(clone(zx).mulNumber(sin).add(clone(zy).mulNumber(cos))),
   };
 }
 
@@ -334,21 +361,18 @@ function newtonNucleusF(cx, cy, period, maxSteps, stepTol) {
   return { x, y, period, residual };
 }
 
-function estimatePeriodBD(Cx, Cy, maxIters, r) {
-  const F = createFloat('auto', r.digits);
-  const cx = F.scalar(Cx);
-  const cy = F.scalar(Cy);
-  const zx = F.zero();
-  const zy = F.zero();
-  const step = F.csqrAdd;
+function estimatePeriodBD(Cx, Cy, maxIters, spec) {
+  const cx = Real.from(Cx, spec);
+  const cy = Real.from(Cy, spec);
+  const o = makeOrbit(spec, cx, cy);
   const r2s = new Float64Array(maxIters + 1);
   let best = Infinity;
   let bestN = 1;
   let nDone = 0;
   for (let n = 1; n <= maxIters; n++) {
-    step(zx, zy, cx, cy);
-    const fx = zx.toNumber();
-    const fy = zy.toNumber();
+    o.step(o.zx, o.zy, o.xx, o.yy, o.xy, cx, cy);
+    const fx = o.zx.toNumber();
+    const fy = o.zy.toNumber();
     const r2 = fx * fx + fy * fy;
     r2s[n] = r2;
     nDone = n;
@@ -365,84 +389,101 @@ function estimatePeriodBD(Cx, Cy, maxIters, r) {
   };
 }
 
-function dwellBD(Cx, Cy, maxIters, r) {
-  const F = createFloat('auto', r.digits);
-  const cx = F.scalar(Cx);
-  const cy = F.scalar(Cy);
-  const zx = F.zero();
-  const zy = F.zero();
-  const step = F.csqrAdd;
+function dwellBD(Cx, Cy, maxIters, spec) {
+  const cx = Real.from(Cx, spec);
+  const cy = Real.from(Cy, spec);
+  const o = makeOrbit(spec, cx, cy);
   for (let n = 1; n <= maxIters; n++) {
-    step(zx, zy, cx, cy);
-    const fx = zx.toNumber();
-    const fy = zy.toNumber();
+    o.step(o.zx, o.zy, o.xx, o.yy, o.xy, cx, cy);
+    const fx = o.zx.toNumber();
+    const fy = o.zy.toNumber();
     const r2 = fx * fx + fy * fy;
     if (!(r2 <= 256) || !Number.isFinite(r2)) return n;
   }
   return maxIters;
 }
 
-function orbitResidualBD(x, y, period, r) {
-  const F = createFloat('auto', r.digits);
-  const cx = F.scalar(x);
-  const cy = F.scalar(y);
-  const zx = F.zero();
-  const zy = F.zero();
-  const step = F.csqrAdd;
+function orbitResidualBD(x, y, period, spec) {
+  const cx = Real.from(x, spec);
+  const cy = Real.from(y, spec);
+  const o = makeOrbit(spec, cx, cy);
   for (let i = 0; i < period; i++) {
-    step(zx, zy, cx, cy);
+    o.step(o.zx, o.zy, o.xx, o.yy, o.xy, cx, cy);
   }
-  return Math.hypot(zx.toNumber(), zy.toNumber());
+  return Math.hypot(o.zx.toNumber(), o.zy.toNumber());
 }
 
-function newtonNucleusBD(Cx, Cy, period, r, maxSteps, stepTol) {
-  let x = bd(Cx);
-  let y = bd(Cy);
-  const two = bd(2);
-  const one = bd(1);
+function newtonNucleusBD(Cx, Cy, period, spec, maxSteps, stepTol) {
+  const x = Real.from(Cx, spec);
+  const y = Real.from(Cy, spec);
+  const zx = Real(spec);
+  const zy = Real(spec);
+  const dx = Real(spec);
+  const dy = Real(spec);
+  const ndx = Real(spec);
+  const ndy = Real(spec);
+  const t0 = Real(spec);
+  const t1 = Real(spec);
+  const sx = Real(spec);
+  const sy = Real(spec);
+  const denom = Real(spec);
+  const step = csqrAdd(spec);
+  const xx = Real(spec);
+  const yy = Real(spec);
+  const xy = Real(spec);
   for (let s = 0; s < maxSteps; s++) {
-    let zx = ZERO;
-    let zy = ZERO;
-    let dx = ZERO;
-    let dy = ZERO;
+    zx.from(0);
+    zy.from(0);
+    dx.from(0);
+    dy.from(0);
+    // Squares restart with z = 0 (the kernel carries them between steps).
+    xx.from(0);
+    yy.from(0);
+    xy.from(0);
     let diverged = false;
     for (let i = 0; i < period; i++) {
-      const ndx = add(mul(two, sub(mul(zx, dx, r), mul(zy, dy, r), r), r), one, r);
-      const ndy = mul(two, add(mul(zx, dy, r), mul(zy, dx, r), r), r);
-      const xx = mul(zx, zx, r);
-      const yy = mul(zy, zy, r);
-      const xy2 = mul(mul(zx, zy, r), two, r);
-      zx = add(sub(xx, yy, r), x, r);
-      zy = add(xy2, y, r);
-      dx = ndx;
-      dy = ndy;
-      const mag = toNumber(add(mul(zx, zx, r), mul(zy, zy, r), r));
+      Real.mul(zx, dx, t0);
+      Real.mul(zy, dy, t1);
+      ndx.copy(t0).sub(t1).mulNumber(2).addNumber(1);
+      Real.mul(zx, dy, t0);
+      Real.mul(zy, dx, t1);
+      ndy.copy(t0).add(t1).mulNumber(2);
+      step(zx, zy, xx, yy, xy, x, y);
+      dx.copy(ndx);
+      dy.copy(ndy);
+      const mag = zx.toNumber() * zx.toNumber() + zy.toNumber() * zy.toNumber();
       if (!Number.isFinite(mag) || mag > 1e12) {
         diverged = true;
         break;
       }
     }
     if (diverged) return null;
-    const denom = add(mul(dx, dx, r), mul(dy, dy, r), r);
-    if (cmp(denom, ZERO) === 0) return null;
-    const sx = div(add(mul(zx, dx, r), mul(zy, dy, r), r), denom, r);
-    const sy = div(sub(mul(zy, dx, r), mul(zx, dy, r), r), denom, r);
-    const step = Math.hypot(toNumber(sx), toNumber(sy));
+    denom.copy(dx).sqr();
+    t0.copy(dy).sqr();
+    denom.add(t0);
+    if (denom.isZero()) return null;
+    sx.copy(zx).mul(dx);
+    t0.copy(zy).mul(dy);
+    sx.add(t0).div(denom);
+    sy.copy(zy).mul(dx);
+    t0.copy(zx).mul(dy);
+    sy.sub(t0).div(denom);
+    const step = Math.hypot(sx.toNumber(), sy.toNumber());
     if (!Number.isFinite(step) || step > 64) return null;
-    x = sub(x, sx, r);
-    y = sub(y, sy, r);
+    x.sub(sx);
+    y.sub(sy);
     if (step <= stepTol) break;
   }
-  const residual = orbitResidualBD(x, y, period, r);
+  const residual = orbitResidualBD(x, y, period, spec);
   if (!(residual < 1e-3)) return null;
   return { x, y, period, residual };
 }
 
-function viewUnitOffset(aim, x, y, r) {
-  const hx = bd(aim.hx);
-  const hy = bd(aim.hy != null ? aim.hy : aim.hx);
-  const dx = toNumber(div(sub(bd(x), bd(aim.x), r), hx, r));
-  const dy = toNumber(div(sub(bd(y), bd(aim.y), r), hy, r));
+function viewUnitOffset(aim, x, y, spec) {
+  const hx = realFrom(aim.hx, spec);
+  const hy = realFrom(aim.hy != null ? aim.hy : aim.hx, spec);
+  const dx = toNumber(clone(realFrom(x, spec)).sub(realFrom(aim.x, spec)).div(hx));
+  const dy = toNumber(clone(realFrom(y, spec)).sub(realFrom(aim.y, spec)).div(hy));
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return Infinity;
   const phi = aim.phi || 0;
   const cos = Math.cos(phi);
@@ -452,13 +493,13 @@ function viewUnitOffset(aim, x, y, r) {
   return Math.hypot(fx, fy);
 }
 
-function pickNucleus(candidates, aim, r) {
+function pickNucleus(candidates, aim, spec) {
   if (!candidates.length) return null;
   let bestInside = null;
   let bestNear = null;
   let bestAny = null;
   for (const c of candidates) {
-    const d = viewUnitOffset(aim, c.x, c.y, r);
+    const d = viewUnitOffset(aim, c.x, c.y, spec);
     const item = { ...c, dist: d };
     if (!bestAny || d < bestAny.dist || (d === bestAny.dist && c.residual < bestAny.residual)) {
       bestAny = item;
@@ -470,15 +511,15 @@ function pickNucleus(candidates, aim, r) {
   return bestInside || bestNear || bestAny;
 }
 
-function sampleViewPoint(aim, fx, fy, useFloat, r) {
+function sampleViewPoint(aim, fx, fy, useFloat, spec) {
   const phi = aim.phi || 0;
   const cos = Math.cos(phi);
   const sin = Math.sin(phi);
   if (useFloat) {
-    const cx0 = toNumber(bd(aim.x));
-    const cy0 = toNumber(bd(aim.y));
-    const hx = toNumber(bd(aim.hx));
-    const hy = toNumber(bd(aim.hy != null ? aim.hy : aim.hx));
+    const cx0 = toNumber(aim.x);
+    const cy0 = toNumber(aim.y);
+    const hx = toNumber(aim.hx);
+    const hy = toNumber(aim.hy != null ? aim.hy : aim.hx);
     const zx = hx * fx;
     const zy = hy * fy;
     return {
@@ -486,13 +527,7 @@ function sampleViewPoint(aim, fx, fy, useFloat, r) {
       cy: cy0 + zx * sin + zy * cos,
     };
   }
-  const win = {
-    x: bd(aim.x),
-    y: bd(aim.y),
-    hx: bd(aim.hx),
-    hy: bd(aim.hy != null ? aim.hy : aim.hx),
-  };
-  const p = viewToComplex(win, fx, fy, cos, sin, r);
+  const p = viewToComplex(alignWin(aim, spec), fx, fy, cos, sin);
   return { Cx: p.x, Cy: p.y };
 }
 
@@ -508,10 +543,10 @@ function sampleViewPoint(aim, fx, fy, useFloat, r) {
 export function searchOriginNewtonRaphson(aim, opts = {}) {
   const maxIters = Math.max(32, (opts.maxIters != null ? opts.maxIters : 2048) | 0);
   const digits = opts.digits != null ? opts.digits : digitsForScale(aim.hx);
-  const hxN = Math.abs(toNumber(bd(aim.hx)));
+  const hxN = Math.abs(toNumber(aim.hx));
   const useFloat = Number.isFinite(hxN) && hxN > 1e-10;
   const workDigits = Math.max(16, (digits | 0) + 8);
-  const r = rounding(workDigits);
+  const spec = cameraSpec(aim.hx, workDigits);
   const probes = [];
   const found = [];
 
@@ -524,8 +559,8 @@ export function searchOriginNewtonRaphson(aim, opts = {}) {
       const fy = 1 - 2 * j / (grid - 1);
       for (let i = 0; i < grid; i++) {
         const fx = 2 * i / (grid - 1) - 1;
-        const p = sampleViewPoint(aim, fx, fy, true, r);
-        probes.push({ x: bd(p.cx), y: bd(p.cy) });
+        const p = sampleViewPoint(aim, fx, fy, true, spec);
+        probes.push({ x: realFrom(p.cx, spec), y: realFrom(p.cy, spec) });
         seeds.push({
           cx: p.cx,
           cy: p.cy,
@@ -543,7 +578,7 @@ export function searchOriginNewtonRaphson(aim, opts = {}) {
       for (const period of est.periods) {
         if (!(period >= 1)) continue;
         const nuc = newtonNucleusF(seed.cx, seed.cy, period, 32, stepTol);
-        if (nuc) found.push({ x: bd(nuc.x), y: bd(nuc.y), period: nuc.period, residual: nuc.residual });
+        if (nuc) found.push({ x: realFrom(nuc.x, spec), y: realFrom(nuc.y, spec), period: nuc.period, residual: nuc.residual });
       }
       if (found.length >= 3) break;
     }
@@ -556,12 +591,12 @@ export function searchOriginNewtonRaphson(aim, opts = {}) {
       const fy = 1 - 2 * j / (grid - 1);
       for (let i = 0; i < grid; i++) {
         const fx = 2 * i / (grid - 1) - 1;
-        const p = sampleViewPoint(aim, fx, fy, false, r);
+        const p = sampleViewPoint(aim, fx, fy, false, spec);
         probes.push({ x: p.Cx, y: p.Cy });
         seeds.push({
           Cx: p.Cx,
           Cy: p.Cy,
-          dwell: dwellBD(p.Cx, p.Cy, rankCap, r),
+          dwell: dwellBD(p.Cx, p.Cy, rankCap, spec),
           center: i === 1 && j === 1,
         });
       }
@@ -571,17 +606,17 @@ export function searchOriginNewtonRaphson(aim, opts = {}) {
     const tried = Math.min(3, seeds.length);
     for (let s = 0; s < tried; s++) {
       const seed = seeds[s];
-      const est = estimatePeriodBD(seed.Cx, seed.Cy, periodCap, r);
+      const est = estimatePeriodBD(seed.Cx, seed.Cy, periodCap, spec);
       for (const period of est.periods) {
         if (!(period >= 1)) continue;
-        const nuc = newtonNucleusBD(seed.Cx, seed.Cy, period, r, 16, stepTol);
+        const nuc = newtonNucleusBD(seed.Cx, seed.Cy, period, spec, 16, stepTol);
         if (nuc) found.push({ x: nuc.x, y: nuc.y, period: nuc.period, residual: nuc.residual });
       }
       if (found.length >= 2) break;
     }
   }
 
-  const picked = pickNucleus(found, aim, r);
+  const picked = pickNucleus(found, aim, spec);
   if (picked) {
     return {
       x: picked.x,
@@ -592,8 +627,8 @@ export function searchOriginNewtonRaphson(aim, opts = {}) {
     };
   }
   return {
-    x: bd(aim.x),
-    y: bd(aim.y),
+    x: realFrom(aim.x, spec),
+    y: realFrom(aim.y, spec),
     method: 'newton',
     peakIters: 0,
     probes,

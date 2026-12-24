@@ -1,98 +1,18 @@
 /**
- * High-precision Mandelbrot reference orbit (BigDecimal / BigInt → float storage).
+ * High-precision Mandelbrot reference orbit (jampary Real → float storage).
  *
  * orbit[0] = Z_1 = C (not Z_0 = 0).
  *   Z_0 = 0,  Z_{m+1} = Z_m^2 + C
  *
  * GPU packing is double-single vec4 per sample: (x_hi, y_hi, x_lo, y_lo).
- *
- * Uses limb-aligned (64-bit multiple) binary fixed-point BigInt with the
- * 2-multiplication recurrence:
- *   Zx_next = ((Zx - Zy) * (Zx + Zy)) >> B + Cx
- *   Zy_next = 2 * ((Zx * Zy) >> B) + Cy
- * Extra guard bits (+32, rounded up to 64-bit limb) let plain arithmetic >> B
- * replace per-step round-half-even masking/negation with zero accuracy loss.
  */
+import { Real, csqrAdd, clone, tierOf } from 'jampary';
 import {
-  Double, Triple, Quad, FixedPoint, DD_MAX_DIGITS, TD_MAX_DIGITS, QD_MAX_DIGITS, backendTierFor,
-  ONE, C, digitsForScale, bd, negLog10Abs, toNumber,
-} from './float.js';
+  digitsForScale, negLog10Abs, toNumber, bitsForDigits, isReal, realFrom,
+} from './scale.js';
 
-export { DD_MAX_DIGITS, TD_MAX_DIGITS, QD_MAX_DIGITS };
-
-/** Convert FixedPoint / number / string into an exact 106-bit double.js Double. */
-function bdToDouble(v) {
-  if (typeof v === 'number') return Double.fromNumber(v);
-  return Double.fromFixedPoint(bd(v));
-}
-
-/** Convert a 106-bit double.js Double back into an exact FixedPoint without string round-trips. */
-function doubleToBd(d) {
-  return FixedPoint.fromDouble(d);
-}
-
-/** Convert FixedPoint / number / string into an exact 159-bit double.js Triple. */
-function bdToTriple(v) {
-  if (typeof v === 'number') return Triple.fromNumber(v);
-  return Triple.fromFixedPoint(bd(v));
-}
-
-/** Convert a 159-bit double.js Triple back into an exact FixedPoint without string round-trips. */
-function tripleToBd(t) {
-  return FixedPoint.fromTriple(t);
-}
-
-/** Convert FixedPoint / number / string into an exact 212-bit double.js Quad. */
-function bdToQuad(v) {
-  if (typeof v === 'number') return Quad.fromNumber(v);
-  return Quad.fromFixedPoint(bd(v));
-}
-
-/** Convert a 212-bit double.js Quad back into an exact FixedPoint without string round-trips. */
-function quadToBd(q) {
-  return FixedPoint.fromQuad(q);
-}
-
-/**
- * One Mandelbrot step z <- z^2 + c in-place via fused zero-allocation Double.csqrAdd.
- * Uses 2 Veltkamp splits instead of 4 and zero intermediate object allocations.
- */
-function ddMandelStep(zx, zy, cx, cy) {
-  const xh = zx.hi, yh = zy.hi;
-  // Past |z| > 1e100 the orbit has already escaped (bailout is |z| > 256); avoid
-  // Dekker Veltkamp splitter overflow (2^27 * 1e300 = Infinity).
-  if (xh > 1e100 || xh < -1e100 || yh > 1e100 || yh < -1e100) {
-    zx.set(xh * xh - yh * yh + cx.hi, 0);
-    zy.set(2 * xh * yh + cy.hi, 0);
-    return;
-  }
-  Double.csqrAdd(zx, zy, cx, cy);
-}
-
-/**
- * One Mandelbrot step z <- z^2 + c in-place via fused zero-allocation 159-bit Triple.csqrAdd.
- */
-function tdMandelStep(zx, zy, cx, cy) {
-  const x0 = zx.x0, y0 = zy.x0;
-  if (x0 > 1e100 || x0 < -1e100 || y0 > 1e100 || y0 < -1e100) {
-    zx.set(x0 * x0 - y0 * y0 + cx.x0, 0, 0);
-    zy.set(2 * x0 * y0 + cy.x0, 0, 0);
-    return;
-  }
-  Triple.csqrAdd(zx, zy, cx, cy);
-}
-
-/**
- * One Mandelbrot step z <- z^2 + c in-place via fused zero-allocation 212-bit Quad.csqrAdd.
- */
-function qdMandelStep(zx, zy, cx, cy) {
-  const x0 = zx.x0, y0 = zy.x0;
-  if (x0 > 1e100 || x0 < -1e100 || y0 > 1e100 || y0 < -1e100) {
-    zx.set(x0 * x0 - y0 * y0 + cx.x0, 0, 0, 0);
-    zy.set(2 * x0 * y0 + cy.x0, 0, 0, 0);
-    return;
-  }
-  Quad.csqrAdd(zx, zy, cx, cy);
+function C(x, y = 0) {
+  return { x: realFrom(x), y: realFrom(y) };
 }
 
 /**
@@ -100,19 +20,34 @@ function qdMandelStep(zx, zy, cx, cy) {
  * Multiple-of-64 shifts in V8 BigInt copy whole 64-bit limbs without intra-limb shifting.
  */
 export function fixedBitsForDigits(digits) {
-  return FixedPoint.bitsForDigits(digits, true);
+  return bitsForDigits(digits, true);
 }
 
 /**
- * Convert FixedPoint (or numeric/string) directly to binary fixed-point:
+ * Convert a Real (or numeric/string) to a scaled integer:
  *   round(v * 2^bits)  (round-half-even).
  */
 export function toBinFixed(v, _digits, bits) {
-  return bd(v).toBigIntFixed(bits);
+  const x = isReal(v) ? v : realFrom(v);
+  return x.toBigIntFixed(bits);
 }
 
-/** Bit length of a positive bigint. */
-const bitLength = FixedPoint.bitLength;
+/** Bit length of a non-negative bigint. */
+function bitLength(mag) {
+  if (mag === 0n) return 0;
+  let v = mag;
+  let bits = 0;
+  while (v > 0xffffffffn) {
+    v >>= 32n;
+    bits += 32;
+  }
+  let x = Number(v);
+  while (x > 0) {
+    x >>>= 1;
+    bits += 1;
+  }
+  return bits;
+}
 
 /**
  * Threshold below which orbit samples Z_m are packed in f32e tiny-Z format
@@ -122,6 +57,10 @@ const TINY_Z_EXP = -124;
 const TINY_Z_ABS = 2 ** TINY_Z_EXP;
 const TINY_Z_PREFILTER = 2 ** (TINY_Z_EXP + 1); // 2× guard for f64 rounding near threshold
 const TINY_Z_MAX_NEG_EXP = 16383; // 14-bit unsigned magnitude → down to 2^-16383
+const POST_BAILOUT = 10;
+const INV_2_64 = 2 ** -64;
+const TWO_52 = 2 ** 52;
+const TWO_54 = 2 ** 54;
 
 /**
  * Encode a tiny non-zero complex sample (mx, my) * 2^e (with e <= -1, |mx|,|my| < 1)
@@ -147,7 +86,7 @@ function encodeTinyZWords(negX, qx, negY, qy, e) {
   return [u0, u1];
 }
 
-/** Extract tiny-Z words directly from BigInt fixed-point (scaled by 2^bits). */
+/** Extract tiny-Z words directly from a scaled BigInt (value * 2^bits). */
 function encodeTinyZBigInt(Zx, Zy, bits) {
   const negX = Zx < 0n;
   const negY = Zy < 0n;
@@ -188,18 +127,66 @@ function encodeTinyZFloat(zx, zy) {
   return encodeTinyZWords(zx < 0, qx, zy < 0, qy, e);
 }
 
-/**
- * Binary fixed → f64. Delegates to `FixedPoint.binToNumber` (single whole-limb
- * right-shift fast path when `|Z| >= 2^-12`, exact `bitLength` fallback for tiny `|Z|`).
- */
-export const binToNumber = FixedPoint.binToNumber;
+function encodeTinyZReal(zx, zy) {
+  const nx = zx.toNumber();
+  const ny = zy.toNumber();
+  if ((nx !== 0 || ny !== 0) || (zx.isZero() && zy.isZero())) {
+    return encodeTinyZFloat(nx, ny);
+  }
+  if (typeof zx.bits === 'number' && typeof zx.bn === 'bigint') {
+    return encodeTinyZBigInt(zx.bn, zy.bn, zx.bits);
+  }
+  return encodeTinyZFloat(nx, ny);
+}
 
 /**
- * Full-orbit escape lognu with the reference fixed-point step (no stored orbit).
+ * Binary fixed → f64. Fast top-limb path when `|Z| >= 2^-12`, with a
+ * bit-length fallback for tiny `|Z|`.
+ */
+export function binToNumber(bn, bits, drop64) {
+  if (bn === 0n) return 0;
+  if (bits >= 0 && bits <= 1022) {
+    const v = Number(bn);
+    if (Number.isFinite(v)) return v * (2 ** -bits);
+  }
+  if (bits >= 64) {
+    const d = drop64 !== undefined ? drop64 : BigInt(bits - 64);
+    const top = Number(bn >> d);
+    const absTop = top < 0 ? -top : top;
+    if (absTop >= TWO_52 && Number.isFinite(absTop)) {
+      return top * INV_2_64;
+    }
+    if (bits > 1022 && absTop < TWO_52) {
+      const mid = Number(bn >> BigInt(bits - 960));
+      const absMid = mid < 0 ? -mid : mid;
+      if (absMid >= TWO_52 && Number.isFinite(absMid)) {
+        return mid * (2 ** -960);
+      }
+    }
+  }
+  const neg = bn < 0n;
+  const mag = neg ? -bn : bn;
+  const bl = bitLength(mag);
+  const shift = bl - 54;
+  let m;
+  if (shift > 0) m = Number(mag >> BigInt(shift)) / TWO_54;
+  else if (shift < 0) m = Number(mag) / (2 ** bl);
+  else m = Number(mag) / TWO_54;
+  let e = bl - bits;
+  if (m >= 1) {
+    m *= 0.5;
+    e += 1;
+  }
+  const out = m * (2 ** e);
+  return neg ? -out : out;
+}
+
+/**
+ * Full-orbit escape lognu with the reference CPU step (no stored orbit).
  * Bailout |Z|² ≥ 256 and lognu = log(nu+1)·5, matching the CPU oracle / shader.
  *
- * @param {import('./float.js').FixedPoint|import('./float.js').Double|string|number} Cx
- * @param {import('./float.js').FixedPoint|import('./float.js').Double|string|number} Cy
+ * @param {*} Cx
+ * @param {*} Cy
  * @param {number} maxIters
  * @param {number} digits
  * @param {(n: number, limit: number) => void} [onProgress] called every 256 steps
@@ -237,26 +224,407 @@ export function mandelbrotLognu(Cx, Cy, maxIters, digits, onProgress) {
   return { escaped: false, n: limit, lognu: 0, capped: true };
 }
 
+function orbitReal(v, spec) {
+  return Real.from(v, spec);
+}
+
+/** Convert scaled integer `bn / 2^bits` into a camera Real. */
+function realFromBinFixed(bn, bits, digits) {
+  const spec = Math.max(64, digits | 0);
+  if (bn === 0n) return Real.from(0, spec);
+  const neg = bn < 0n;
+  const mag = neg ? -bn : bn;
+  const shift = BigInt(bits);
+  const intPart = mag >> shift;
+  let frac = mag - (intPart << shift);
+  let s = intPart.toString();
+  if (frac !== 0n) {
+    s += '.';
+    const places = spec + 8;
+    for (let i = 0; i < places; i++) {
+      frac *= 10n;
+      const d = frac >> shift;
+      s += d.toString();
+      frac -= d << shift;
+      if (frac === 0n) break;
+    }
+  }
+  return Real.from((neg ? '-' : '') + s, spec);
+}
+
 /**
- * @param {import('./float.js').FixedPoint|import('./float.js').Quad|import('./float.js').Triple|import('./float.js').Double|string|number} Cx
- * @param {import('./float.js').FixedPoint|import('./float.js').Quad|import('./float.js').Triple|import('./float.js').Double|string|number} Cy
+ * jampary's `csqrAdd(spec)` returns a kernel that carries z², w² and z·w
+ * between calls, so each state keeps its own preallocated squares.
+ */
+function makeStepper(spec) {
+  const step = csqrAdd(spec);
+  const xx = Real(spec);
+  const yy = Real(spec);
+  const xy = Real(spec);
+  function seed(zx, zy) {
+    Real.mul(zx, zx, xx);
+    Real.mul(zy, zy, yy);
+    Real.mul(zx, zy, xy);
+  }
+  function advance(zx, zy, cx, cy) {
+    const xh = zx.toNumber();
+    const yh = zy.toNumber();
+    if (xh > 1e100 || xh < -1e100 || yh > 1e100 || yh < -1e100) {
+      zx.from(xh * xh - yh * yh + cx.toNumber());
+      zy.from(2 * xh * yh + cy.toNumber());
+      seed(zx, zy);
+      return;
+    }
+    step(zx, zy, xx, yy, xy, cx, cy);
+  }
+  return { seed, advance };
+}
+
+/** Orbit state restarting from z = 0 at the same c (squares start cleared). */
+function freshState(spec, cx, cy) {
+  const zx = Real.from(0, spec);
+  const zy = Real.from(0, spec);
+  const step = makeStepper(spec);
+  step.seed(zx, zy);
+  return { spec, cx, cy, zx, zy, step };
+}
+
+const realBackend = {
+  init(Cx, Cy, digits) {
+    const spec = Math.max(2, digits | 0);
+    const cx = orbitReal(Cx, spec);
+    const cy = orbitReal(Cy, spec);
+    const zx = clone(cx);
+    const zy = clone(cy);
+    const step = makeStepper(spec);
+    step.seed(zx, zy);
+    return { spec, cx, cy, zx, zy, step };
+  },
+  cloneAndStep(prev) {
+    const { spec, cx, cy } = prev;
+    const zx = clone(prev.zx);
+    const zy = clone(prev.zy);
+    const step = makeStepper(spec);
+    step.seed(zx, zy);
+    step.advance(zx, zy, cx, cy);
+    return { spec, cx, cy, zx, zy, step };
+  },
+  runOrbit(st, Zxa, Zya, start, maxIters, escapeR2, tinyZ) {
+    const { cx, cy, zx, zy, step } = st;
+    let M = start;
+    let nMax = maxIters;
+
+    for (let i = start; i < nMax; i++) {
+      const zxh = zx.toNumber();
+      const zyh = zy.toNumber();
+      Zxa[i] = zxh;
+      Zya[i] = zyh;
+      if (
+        zxh > -TINY_Z_PREFILTER && zxh < TINY_Z_PREFILTER
+        && zyh > -TINY_Z_PREFILTER && zyh < TINY_Z_PREFILTER
+        && !(zx.isZero() && zy.isZero())
+      ) {
+        const words = encodeTinyZReal(zx, zy);
+        if (words) {
+          if (!tinyZ) tinyZ = new Map();
+          tinyZ.set(i, words);
+        }
+      }
+      M = i + 1;
+      if (nMax === maxIters && zxh * zxh + zyh * zyh >= escapeR2) {
+        nMax = Math.min(maxIters, i + 1 + POST_BAILOUT);
+      }
+      if (i + 1 >= nMax) break;
+      step.advance(zx, zy, cx, cy);
+    }
+    return { M, tinyZ, state: st };
+  },
+  initNewton(seedOrigin, viewAim, digits, viewR) {
+    const spec = Math.max(2, digits | 0);
+    return {
+      spec,
+      cx: orbitReal(seedOrigin.x, spec),
+      cy: orbitReal(seedOrigin.y, spec),
+      ox: orbitReal(viewAim.x, spec),
+      oy: orbitReal(viewAim.y, spec),
+      stepTol: spec <= 26 ? 1e-31 : Math.max(spec <= 41 ? 1e-45 : 1e-60, viewR * 1e-10),
+    };
+  },
+  newtonEval(ctx, p, out) {
+    const { spec, cx, cy } = ctx;
+    const zx = Real.from(0, spec);
+    const zy = Real.from(0, spec);
+    const step = makeStepper(spec);
+    step.seed(zx, zy);
+    let dzx = 0, dzy = 0, dzExp = 0;
+    for (let i = 0; i < p; i++) {
+      const zxh = zx.toNumber();
+      const zyh = zy.toNumber();
+      const add1 = dzExp === 0 ? 1 : (dzExp < 1000 ? Math.pow(2, -dzExp) : 0);
+      const ndzx = 2 * (zxh * dzx - zyh * dzy) + add1;
+      const ndzy = 2 * (zxh * dzy + zyh * dzx);
+      dzx = ndzx; dzy = ndzy;
+      if (dzx > 1e100 || dzx < -1e100 || dzy > 1e100 || dzy < -1e100) {
+        dzx *= 4.9090934652977266e-91; // 2^-300
+        dzy *= 4.9090934652977266e-91;
+        dzExp += 300;
+      }
+      step.advance(zx, zy, cx, cy);
+      if (!(zx.toNumber() * zx.toNumber() + zy.toNumber() * zy.toNumber() < 256)) return false;
+    }
+    out[0] = zx.toNumber();
+    out[1] = zy.toNumber();
+    out[2] = dzx; out[3] = dzy; out[4] = dzExp;
+    return true;
+  },
+  newtonStep(ctx, sx, sy) {
+    ctx.cx.subNumber(sx);
+    ctx.cy.subNumber(sy);
+  },
+  newtonDist(ctx) {
+    return Math.hypot(
+      clone(ctx.cx).sub(ctx.ox).toNumber(),
+      clone(ctx.cy).sub(ctx.oy).toNumber(),
+    );
+  },
+  buildPeriodicOrbit(ctx, p, residLimit) {
+    const { spec, cx, cy } = ctx;
+    const Zxa = new Float64Array(p);
+    const Zya = new Float64Array(p);
+    let tinyZ = null;
+    const zx = clone(cx);
+    const zy = clone(cy);
+    const step = makeStepper(spec);
+    step.seed(zx, zy);
+
+    for (let i = 0; i < p; i++) {
+      const zxh = zx.toNumber();
+      const zyh = zy.toNumber();
+      if (i === p - 1) {
+        if (!(Math.hypot(zxh, zyh) <= residLimit)) return null;
+        Zxa[i] = 0; Zya[i] = 0;
+        break;
+      }
+      Zxa[i] = zxh; Zya[i] = zyh;
+      if (
+        zxh > -TINY_Z_PREFILTER && zxh < TINY_Z_PREFILTER
+        && zyh > -TINY_Z_PREFILTER && zyh < TINY_Z_PREFILTER
+        && !(zx.isZero() && zy.isZero())
+      ) {
+        const words = encodeTinyZReal(zx, zy);
+        if (words) {
+          if (!tinyZ) tinyZ = new Map();
+          tinyZ.set(i, words);
+        }
+      }
+      if (!(zxh * zxh + zyh * zyh < 256)) return null;
+      step.advance(zx, zy, cx, cy);
+    }
+
+    return {
+      Zxa,
+      Zya,
+      tinyZ,
+      xBd: clone(cx),
+      yBd: clone(cy),
+      state: freshState(spec, cx, cy),
+    };
+  },
+};
+
+/** Wide Real orbit for high digit budgets (2 muls/step). */
+const fixedBackend = {
+  init(Cx, Cy, digits) {
+    const bits = fixedBitsForDigits(digits);
+    const Cx0 = toBinFixed(Cx, digits, bits);
+    const Cy0 = toBinFixed(Cy, digits, bits);
+    return { bits, Cx0, Cy0, Zx: Cx0, Zy: Cy0 };
+  },
+  cloneAndStep(prev) {
+    const { bits, Cx0, Cy0 } = prev;
+    const B = BigInt(bits);
+    let { Zx, Zy } = prev;
+    const nx = (((Zx - Zy) * (Zx + Zy)) >> B) + Cx0;
+    const xy = (Zx * Zy) >> B;
+    Zy = xy + xy + Cy0;
+    Zx = nx;
+    return { bits, Cx0, Cy0, Zx, Zy };
+  },
+  runOrbit(st, Zxa, Zya, start, maxIters, escapeR2, tinyZ) {
+    const { bits, Cx0, Cy0 } = st;
+    const B = BigInt(bits);
+    const drop64 = BigInt(bits - 64);
+    const checkTiny = bits > -TINY_Z_EXP;
+    let { Zx, Zy } = st;
+    let M = start;
+    let nMax = maxIters;
+
+    for (let i = start; i < nMax; i++) {
+      const zx = binToNumber(Zx, bits, drop64);
+      const zy = binToNumber(Zy, bits, drop64);
+      Zxa[i] = zx;
+      Zya[i] = zy;
+      if (
+        checkTiny
+        && zx > -TINY_Z_PREFILTER && zx < TINY_Z_PREFILTER
+        && zy > -TINY_Z_PREFILTER && zy < TINY_Z_PREFILTER
+        && (Zx !== 0n || Zy !== 0n)
+      ) {
+        const words = encodeTinyZBigInt(Zx, Zy, bits);
+        if (words) {
+          if (!tinyZ) tinyZ = new Map();
+          tinyZ.set(i, words);
+        }
+      }
+      M = i + 1;
+      if (nMax === maxIters && zx * zx + zy * zy >= escapeR2) {
+        nMax = Math.min(maxIters, i + 1 + POST_BAILOUT);
+      }
+      if (i + 1 >= nMax) break;
+
+      const nx = (((Zx - Zy) * (Zx + Zy)) >> B) + Cx0;
+      const xy = (Zx * Zy) >> B;
+      Zy = xy + xy + Cy0;
+      Zx = nx;
+    }
+    st.Zx = Zx;
+    st.Zy = Zy;
+    return { M, tinyZ, state: st };
+  },
+  initNewton(seedOrigin, viewAim, digits, viewR) {
+    const workDigits = digits + 10;
+    const bits = fixedBitsForDigits(workDigits);
+    return {
+      workDigits,
+      bits,
+      B: BigInt(bits),
+      drop64: BigInt(bits - 64),
+      checkTiny: bits > -TINY_Z_EXP,
+      Cx: toBinFixed(seedOrigin.x, workDigits, bits),
+      Cy: toBinFixed(seedOrigin.y, workDigits, bits),
+      Ox: toBinFixed(viewAim.x, workDigits, bits),
+      Oy: toBinFixed(viewAim.y, workDigits, bits),
+      stepTol: Math.max(1e-300, viewR * 1e-12),
+    };
+  },
+  newtonEval(ctx, p, out) {
+    const { bits, B, drop64, Cx, Cy } = ctx;
+    let Zx = 0n, Zy = 0n;
+    let dzx = 0, dzy = 0, dzExp = 0;
+    for (let i = 0; i < p; i++) {
+      const zx = binToNumber(Zx, bits, drop64);
+      const zy = binToNumber(Zy, bits, drop64);
+      const add1 = dzExp === 0 ? 1 : (dzExp < 1000 ? Math.pow(2, -dzExp) : 0);
+      const ndzx = 2 * (zx * dzx - zy * dzy) + add1;
+      const ndzy = 2 * (zx * dzy + zy * dzx);
+      dzx = ndzx; dzy = ndzy;
+      if (dzx > 1e100 || dzx < -1e100 || dzy > 1e100 || dzy < -1e100) {
+        dzx *= 4.9090934652977266e-91;
+        dzy *= 4.9090934652977266e-91;
+        dzExp += 300;
+      }
+      const nx = (((Zx - Zy) * (Zx + Zy)) >> B) + Cx;
+      const xy = (Zx * Zy) >> B;
+      Zy = xy + xy + Cy;
+      Zx = nx;
+      const fx = binToNumber(Zx, bits, drop64);
+      const fy = binToNumber(Zy, bits, drop64);
+      if (!(fx * fx + fy * fy < 256)) return false;
+    }
+    out[0] = binToNumber(Zx, bits, drop64);
+    out[1] = binToNumber(Zy, bits, drop64);
+    out[2] = dzx; out[3] = dzy; out[4] = dzExp;
+    return true;
+  },
+  newtonStep(ctx, sx, sy) {
+    ctx.Cx -= toBinFixed(sx, ctx.workDigits, ctx.bits);
+    ctx.Cy -= toBinFixed(sy, ctx.workDigits, ctx.bits);
+  },
+  newtonDist(ctx) {
+    const { bits, drop64 } = ctx;
+    return Math.hypot(
+      binToNumber(ctx.Cx - ctx.Ox, bits, drop64),
+      binToNumber(ctx.Cy - ctx.Oy, bits, drop64),
+    );
+  },
+  buildPeriodicOrbit(ctx, p, residLimit) {
+    const { workDigits, bits, B, drop64, checkTiny, Cx, Cy } = ctx;
+    const Zxa = new Float64Array(p);
+    const Zya = new Float64Array(p);
+    let tinyZ = null;
+    let Zx = Cx, Zy = Cy;
+    for (let i = 0; i < p; i++) {
+      const zx = binToNumber(Zx, bits, drop64);
+      const zy = binToNumber(Zy, bits, drop64);
+      if (i === p - 1) {
+        if (!(Math.hypot(zx, zy) <= residLimit)) return null;
+        Zxa[i] = 0; Zya[i] = 0;
+        break;
+      }
+      Zxa[i] = zx; Zya[i] = zy;
+      if (
+        checkTiny
+        && zx > -TINY_Z_PREFILTER && zx < TINY_Z_PREFILTER
+        && zy > -TINY_Z_PREFILTER && zy < TINY_Z_PREFILTER
+        && (Zx !== 0n || Zy !== 0n)
+      ) {
+        const words = encodeTinyZBigInt(Zx, Zy, bits);
+        if (words) {
+          if (!tinyZ) tinyZ = new Map();
+          tinyZ.set(i, words);
+        }
+      }
+      if (!(zx * zx + zy * zy < 256)) return null;
+      const nx = (((Zx - Zy) * (Zx + Zy)) >> B) + Cx;
+      const xy = (Zx * Zy) >> B;
+      Zy = xy + xy + Cy;
+      Zx = nx;
+    }
+    return {
+      Zxa,
+      Zya,
+      tinyZ,
+      xBd: realFromBinFixed(Cx, bits, workDigits),
+      yBd: realFromBinFixed(Cy, bits, workDigits),
+      state: { bits, Cx0: Cx, Cy0: Cy, Zx: 0n, Zy: 0n },
+    };
+  },
+};
+
+function backendForDigits(digits) {
+  return digits > 56 ? fixedBackend : realBackend;
+}
+
+function finalizeOrbit(Zxa, Zya, M, maxIters, cVal, digits, tinyZ, state) {
+  const shrink = M * 2 < maxIters && maxIters > 32768;
+  return {
+    Zx: shrink ? Zxa.slice(0, M) : Zxa.subarray(0, M),
+    Zy: shrink ? Zya.slice(0, M) : Zya.subarray(0, M),
+    M,
+    C: cVal,
+    digits,
+    tinyZ,
+    _state: state,
+  };
+}
+
+/**
+ * @param {*} Cx
+ * @param {*} Cy
  * @param {number} maxIters
- * @param {{ escapeR2?: number, digits?: number, scale?: any, floatMode?: 'auto'|'double'|'triple'|'quad'|'fixed' }} [opts]
+ * @param {{ escapeR2?: number, digits?: number, scale?: any }} [opts]
  */
 export function computeReference(Cx, Cy, maxIters, opts = {}) {
   const escapeR2 = opts.escapeR2 ?? 65536; // |Z| > 256
-  const digits = opts.digits ?? digitsForScale(opts.scale ?? ONE);
-  const tier = backendTierFor(digits, opts.floatMode);
-  if (tier === 'double') {
-    return computeReferenceDD(Cx, Cy, maxIters, digits, escapeR2);
-  }
-  if (tier === 'triple') {
-    return computeReferenceTD(Cx, Cy, maxIters, digits, escapeR2);
-  }
-  if (tier === 'quad') {
-    return computeReferenceQD(Cx, Cy, maxIters, digits, escapeR2);
-  }
-  return computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2);
+  const digits = opts.digits ?? digitsForScale(opts.scale ?? 1);
+  const backend = backendForDigits(digits);
+  const st = backend.init(Cx, Cy, digits);
+  const Zxa = new Float64Array(maxIters);
+  const Zya = new Float64Array(maxIters);
+  const res = backend.runOrbit(st, Zxa, Zya, 0, maxIters, escapeR2, null);
+  return finalizeOrbit(Zxa, Zya, res.M, maxIters, C(Cx, Cy), digits, res.tinyZ, {
+    wide: digits > 56, ...res.state, escapeR2, budget: maxIters,
+  });
 }
 
 /**
@@ -268,342 +636,21 @@ export function computeReference(Cx, Cy, maxIters, opts = {}) {
  * @param {{ escapeR2?: number }} [opts]
  */
 export function extendReference(ref, maxIters, opts = {}) {
-  if (!ref || ref.periodic || !(maxIters > ref.M)) return ref;
-  if (ref._dd) {
-    if (ref.M < (ref._dd.budget | 0)) return ref;
-    return extendReferenceDD(ref, maxIters, opts.escapeR2 ?? ref._dd.escapeR2);
-  }
-  if (ref._td) {
-    if (ref.M < (ref._td.budget | 0)) return ref;
-    return extendReferenceTD(ref, maxIters, opts.escapeR2 ?? ref._td.escapeR2);
-  }
-  if (ref._qd) {
-    if (ref.M < (ref._qd.budget | 0)) return ref;
-    return extendReferenceQD(ref, maxIters, opts.escapeR2 ?? ref._qd.escapeR2);
-  }
-  if (!ref._fp) return ref;
+  if (!ref || ref.periodic || !(maxIters > ref.M) || !ref._state) return ref;
   // Escaped early relative to the budget that produced this orbit — nothing to add.
-  if (ref.M < (ref._fp.budget | 0)) return ref;
-  return extendReferenceFixed(ref, maxIters, opts.escapeR2 ?? ref._fp.escapeR2);
-}
-
-/**
- * Zero-allocation 106-bit double-double reference orbit via double.js (digits ≤ 26).
- */
-function computeReferenceDD(Cx, Cy, maxIters, digits, escapeR2) {
-  const cx = bdToDouble(Cx);
-  const cy = bdToDouble(Cy);
-  const zx = Double.clone(cx);
-  const zy = Double.clone(cy);
-
-  const Zxa = new Float64Array(maxIters);
-  const Zya = new Float64Array(maxIters);
-  let tinyZ = null;
-  let M = maxIters;
-  let nMax = maxIters;
-  const POST_BAILOUT = 10;
-
-  for (let i = 0; i < nMax; i++) {
-    const zxh = zx.hi, zyh = zy.hi;
-    Zxa[i] = zxh;
-    Zya[i] = zyh;
-    if (
-      zxh > -TINY_Z_PREFILTER && zxh < TINY_Z_PREFILTER
-      && zyh > -TINY_Z_PREFILTER && zyh < TINY_Z_PREFILTER
-      && (zxh !== 0 || zx.lo !== 0 || zyh !== 0 || zy.lo !== 0)
-    ) {
-      const words = encodeTinyZFloat(zx.toNumber(), zy.toNumber());
-      if (words) {
-        if (!tinyZ) tinyZ = new Map();
-        tinyZ.set(i, words);
-      }
-    }
-    M = i + 1;
-
-    if (nMax === maxIters && zxh * zxh + zyh * zyh >= escapeR2) {
-      nMax = Math.min(maxIters, i + 1 + POST_BAILOUT);
-    }
-    if (i + 1 >= nMax) break;
-    ddMandelStep(zx, zy, cx, cy);
-  }
-
-  const shrink = M * 2 < maxIters && maxIters > 32768;
-  return {
-    Zx: shrink ? Zxa.slice(0, M) : Zxa.subarray(0, M),
-    Zy: shrink ? Zya.slice(0, M) : Zya.subarray(0, M),
-    M,
-    C: C(bd(Cx), bd(Cy)),
-    digits,
-    tinyZ,
-    _dd: { cx, cy, zx, zy, escapeR2, budget: maxIters },
-  };
-}
-
-/** Append samples onto a cap-hit double-double reference from its saved state. */
-function extendReferenceDD(ref, maxIters, escapeR2) {
-  const { cx, cy } = ref._dd;
-  const zx = Double.clone(ref._dd.zx);
-  const zy = Double.clone(ref._dd.zy);
-  const POST_BAILOUT = 10;
-
+  if (ref.M < (ref._state.budget | 0)) return ref;
+  const escapeR2 = opts.escapeR2 ?? ref._state.escapeR2;
+  const backend = backendForDigits(ref.digits);
+  const st = backend.cloneAndStep(ref._state);
   const Zxa = new Float64Array(maxIters);
   const Zya = new Float64Array(maxIters);
   Zxa.set(ref.Zx);
   Zya.set(ref.Zy);
-  let tinyZ = ref.tinyZ ? new Map(ref.tinyZ) : null;
-
-  let M = ref.M;
-  let nMax = maxIters;
-
-  // Advance one step past the last stored sample
-  ddMandelStep(zx, zy, cx, cy);
-
-  for (let i = M; i < nMax; i++) {
-    const zxh = zx.hi, zyh = zy.hi;
-    Zxa[i] = zxh;
-    Zya[i] = zyh;
-    if (
-      zxh > -TINY_Z_PREFILTER && zxh < TINY_Z_PREFILTER
-      && zyh > -TINY_Z_PREFILTER && zyh < TINY_Z_PREFILTER
-      && (zxh !== 0 || zx.lo !== 0 || zyh !== 0 || zy.lo !== 0)
-    ) {
-      const words = encodeTinyZFloat(zx.toNumber(), zy.toNumber());
-      if (words) {
-        if (!tinyZ) tinyZ = new Map();
-        tinyZ.set(i, words);
-      }
-    }
-    M = i + 1;
-
-    if (nMax === maxIters && zxh * zxh + zyh * zyh >= escapeR2) {
-      nMax = Math.min(maxIters, i + 1 + POST_BAILOUT);
-    }
-    if (i + 1 >= nMax) break;
-    ddMandelStep(zx, zy, cx, cy);
-  }
-
-  const shrink = M * 2 < maxIters && maxIters > 32768;
-  return {
-    Zx: shrink ? Zxa.slice(0, M) : Zxa.subarray(0, M),
-    Zy: shrink ? Zya.slice(0, M) : Zya.subarray(0, M),
-    M,
-    C: ref.C,
-    digits: ref.digits,
-    tinyZ,
-    _dd: { cx, cy, zx, zy, escapeR2, budget: maxIters },
-  };
-}
-
-/**
- * Zero-allocation 159-bit triple-double reference orbit via double.js (26 < digits ≤ 41).
- */
-function computeReferenceTD(Cx, Cy, maxIters, digits, escapeR2) {
-  const cx = bdToTriple(Cx);
-  const cy = bdToTriple(Cy);
-  const zx = Triple.clone(cx);
-  const zy = Triple.clone(cy);
-
-  const Zxa = new Float64Array(maxIters);
-  const Zya = new Float64Array(maxIters);
-  let tinyZ = null;
-  let M = maxIters;
-  let nMax = maxIters;
-  const POST_BAILOUT = 10;
-
-  for (let i = 0; i < nMax; i++) {
-    const zxh = zx.x0, zyh = zy.x0;
-    Zxa[i] = zxh;
-    Zya[i] = zyh;
-    if (
-      zxh > -TINY_Z_PREFILTER && zxh < TINY_Z_PREFILTER
-      && zyh > -TINY_Z_PREFILTER && zyh < TINY_Z_PREFILTER
-      && (zxh !== 0 || zx.x1 !== 0 || zyh !== 0 || zy.x1 !== 0)
-    ) {
-      const words = encodeTinyZFloat(zxh, zyh);
-      if (words) {
-        if (!tinyZ) tinyZ = new Map();
-        tinyZ.set(i, words);
-      }
-    }
-    M = i + 1;
-
-    if (nMax === maxIters && zxh * zxh + zyh * zyh >= escapeR2) {
-      nMax = Math.min(maxIters, i + 1 + POST_BAILOUT);
-    }
-    if (i + 1 >= nMax) break;
-    tdMandelStep(zx, zy, cx, cy);
-  }
-
-  const shrink = M * 2 < maxIters && maxIters > 32768;
-  return {
-    Zx: shrink ? Zxa.slice(0, M) : Zxa.subarray(0, M),
-    Zy: shrink ? Zya.slice(0, M) : Zya.subarray(0, M),
-    M,
-    C: C(bd(Cx), bd(Cy)),
-    digits,
-    tinyZ,
-    _td: { cx, cy, zx, zy, escapeR2, budget: maxIters },
-  };
-}
-
-/** Append samples onto a cap-hit triple-double reference from its saved state. */
-function extendReferenceTD(ref, maxIters, escapeR2) {
-  const { cx, cy } = ref._td;
-  const zx = Triple.clone(ref._td.zx);
-  const zy = Triple.clone(ref._td.zy);
-  const POST_BAILOUT = 10;
-
-  const Zxa = new Float64Array(maxIters);
-  const Zya = new Float64Array(maxIters);
-  Zxa.set(ref.Zx);
-  Zya.set(ref.Zy);
-  let tinyZ = ref.tinyZ ? new Map(ref.tinyZ) : null;
-
-  let M = ref.M;
-  let nMax = maxIters;
-
-  tdMandelStep(zx, zy, cx, cy);
-
-  for (let i = M; i < nMax; i++) {
-    const zxh = zx.x0, zyh = zy.x0;
-    Zxa[i] = zxh;
-    Zya[i] = zyh;
-    if (
-      zxh > -TINY_Z_PREFILTER && zxh < TINY_Z_PREFILTER
-      && zyh > -TINY_Z_PREFILTER && zyh < TINY_Z_PREFILTER
-      && (zxh !== 0 || zx.x1 !== 0 || zyh !== 0 || zy.x1 !== 0)
-    ) {
-      const words = encodeTinyZFloat(zxh, zyh);
-      if (words) {
-        if (!tinyZ) tinyZ = new Map();
-        tinyZ.set(i, words);
-      }
-    }
-    M = i + 1;
-
-    if (nMax === maxIters && zxh * zxh + zyh * zyh >= escapeR2) {
-      nMax = Math.min(maxIters, i + 1 + POST_BAILOUT);
-    }
-    if (i + 1 >= nMax) break;
-    tdMandelStep(zx, zy, cx, cy);
-  }
-
-  const shrink = M * 2 < maxIters && maxIters > 32768;
-  return {
-    Zx: shrink ? Zxa.slice(0, M) : Zxa.subarray(0, M),
-    Zy: shrink ? Zya.slice(0, M) : Zya.subarray(0, M),
-    M,
-    C: ref.C,
-    digits: ref.digits,
-    tinyZ,
-    _td: { cx, cy, zx, zy, escapeR2, budget: maxIters },
-  };
-}
-
-/**
- * Zero-allocation 212-bit quad-double reference orbit via double.js (41 < digits ≤ 56).
- */
-function computeReferenceQD(Cx, Cy, maxIters, digits, escapeR2) {
-  const cx = bdToQuad(Cx);
-  const cy = bdToQuad(Cy);
-  const zx = Quad.clone(cx);
-  const zy = Quad.clone(cy);
-
-  const Zxa = new Float64Array(maxIters);
-  const Zya = new Float64Array(maxIters);
-  let tinyZ = null;
-  let M = maxIters;
-  let nMax = maxIters;
-  const POST_BAILOUT = 10;
-
-  for (let i = 0; i < nMax; i++) {
-    const zxh = zx.x0, zyh = zy.x0;
-    Zxa[i] = zxh;
-    Zya[i] = zyh;
-    if (
-      zxh > -TINY_Z_PREFILTER && zxh < TINY_Z_PREFILTER
-      && zyh > -TINY_Z_PREFILTER && zyh < TINY_Z_PREFILTER
-      && (zxh !== 0 || zx.x1 !== 0 || zyh !== 0 || zy.x1 !== 0)
-    ) {
-      const words = encodeTinyZFloat(zxh, zyh);
-      if (words) {
-        if (!tinyZ) tinyZ = new Map();
-        tinyZ.set(i, words);
-      }
-    }
-    M = i + 1;
-
-    if (nMax === maxIters && zxh * zxh + zyh * zyh >= escapeR2) {
-      nMax = Math.min(maxIters, i + 1 + POST_BAILOUT);
-    }
-    if (i + 1 >= nMax) break;
-    qdMandelStep(zx, zy, cx, cy);
-  }
-
-  const shrink = M * 2 < maxIters && maxIters > 32768;
-  return {
-    Zx: shrink ? Zxa.slice(0, M) : Zxa.subarray(0, M),
-    Zy: shrink ? Zya.slice(0, M) : Zya.subarray(0, M),
-    M,
-    C: C(bd(Cx), bd(Cy)),
-    digits,
-    tinyZ,
-    _qd: { cx, cy, zx, zy, escapeR2, budget: maxIters },
-  };
-}
-
-/** Append samples onto a cap-hit quad-double reference from its saved state. */
-function extendReferenceQD(ref, maxIters, escapeR2) {
-  const { cx, cy } = ref._qd;
-  const zx = Quad.clone(ref._qd.zx);
-  const zy = Quad.clone(ref._qd.zy);
-  const POST_BAILOUT = 10;
-
-  const Zxa = new Float64Array(maxIters);
-  const Zya = new Float64Array(maxIters);
-  Zxa.set(ref.Zx);
-  Zya.set(ref.Zy);
-  let tinyZ = ref.tinyZ ? new Map(ref.tinyZ) : null;
-
-  let M = ref.M;
-  let nMax = maxIters;
-
-  qdMandelStep(zx, zy, cx, cy);
-
-  for (let i = M; i < nMax; i++) {
-    const zxh = zx.x0, zyh = zy.x0;
-    Zxa[i] = zxh;
-    Zya[i] = zyh;
-    if (
-      zxh > -TINY_Z_PREFILTER && zxh < TINY_Z_PREFILTER
-      && zyh > -TINY_Z_PREFILTER && zyh < TINY_Z_PREFILTER
-      && (zxh !== 0 || zx.x1 !== 0 || zyh !== 0 || zy.x1 !== 0)
-    ) {
-      const words = encodeTinyZFloat(zxh, zyh);
-      if (words) {
-        if (!tinyZ) tinyZ = new Map();
-        tinyZ.set(i, words);
-      }
-    }
-    M = i + 1;
-
-    if (nMax === maxIters && zxh * zxh + zyh * zyh >= escapeR2) {
-      nMax = Math.min(maxIters, i + 1 + POST_BAILOUT);
-    }
-    if (i + 1 >= nMax) break;
-    qdMandelStep(zx, zy, cx, cy);
-  }
-
-  const shrink = M * 2 < maxIters && maxIters > 32768;
-  return {
-    Zx: shrink ? Zxa.slice(0, M) : Zxa.subarray(0, M),
-    Zy: shrink ? Zya.slice(0, M) : Zya.subarray(0, M),
-    M,
-    C: ref.C,
-    digits: ref.digits,
-    tinyZ,
-    _qd: { cx, cy, zx, zy, escapeR2, budget: maxIters },
-  };
+  const tinyZ = ref.tinyZ ? new Map(ref.tinyZ) : null;
+  const res = backend.runOrbit(st, Zxa, Zya, ref.M, maxIters, escapeR2, tinyZ);
+  return finalizeOrbit(Zxa, Zya, res.M, maxIters, ref.C, ref.digits, res.tinyZ, {
+    wide: ref.digits > 56, ...res.state, escapeR2, budget: maxIters,
+  });
 }
 
 /**
@@ -642,6 +689,60 @@ export function detectRunningMinPeriods(ref, maxIters) {
   return records;
 }
 
+const _newtonOut = new Float64Array(5);
+
+function refinePeriodicNucleus(seedOrigin, viewAim, p, digits, viewR) {
+  const backend = backendForDigits(digits);
+  const ctx = backend.initNewton(seedOrigin, viewAim, digits, viewR);
+  const maxDist = viewR * 2.5;
+  const residLimit = Math.min(1e-22, viewR * 1e-4);
+
+  let converged = false;
+  for (let step = 0; step < 6; step++) {
+    if (!backend.newtonEval(ctx, p, _newtonOut)) return null;
+    const zxh = _newtonOut[0], zyh = _newtonOut[1];
+    const dzx = _newtonOut[2], dzy = _newtonOut[3], dzExp = _newtonOut[4];
+    if (Math.hypot(zxh, zyh) <= residLimit) {
+      converged = true;
+      break;
+    }
+    const denom = dzx * dzx + dzy * dzy;
+    if (!(denom > 0) || !Number.isFinite(denom)) return null;
+    const scaleDz = dzExp === 0 ? 1 : Math.pow(2, -dzExp);
+    const sx = ((zxh * dzx + zyh * dzy) / denom) * scaleDz;
+    const sy = ((zyh * dzx - zxh * dzy) / denom) * scaleDz;
+    const stepLen = Math.hypot(sx, sy);
+    if (!Number.isFinite(stepLen) || stepLen > maxDist) return null;
+    backend.newtonStep(ctx, sx, sy);
+
+    if (backend.newtonDist(ctx) > maxDist) return null;
+    if (stepLen <= ctx.stepTol) {
+      converged = true;
+      break;
+    }
+  }
+  if (!converged) return null;
+  if (!(backend.newtonDist(ctx) <= viewR * 1.5)) return null;
+
+  const orb = backend.buildPeriodicOrbit(ctx, p, residLimit);
+  if (!orb) return null;
+
+  return {
+    origin: { x: orb.xBd, y: orb.yBd },
+    period: p,
+    ref: {
+      Zx: orb.Zxa,
+      Zy: orb.Zya,
+      M: p,
+      C: C(orb.xBd, orb.yBd),
+      digits,
+      tinyZ: orb.tinyZ,
+      periodic: true,
+      _state: { wide: digits > 56, ...orb.state, escapeR2: 65536, budget: p },
+    },
+  };
+}
+
 /**
  * Hybrid Scout Step 3: Refine a candidate period-P minibrot nucleus from an
  * unescaped orbit via Newton–Raphson on f_c^P(0) = 0.
@@ -659,16 +760,13 @@ export function detectRunningMinPeriods(ref, maxIters) {
  *
  * @returns {null | { origin: { x, y }, period: number, ref: object }}
  */
-export function findPeriodicNucleus(seedOrigin, viewAim, ref, digits, maxIters, opts = {}) {
+export function findPeriodicNucleus(seedOrigin, viewAim, ref, digits, maxIters, _opts = {}) {
   if (!ref || ref.periodic || !ref.Zx || ref.M < 32 || maxIters < 16384) return null;
-  const budget = ref._dd ? ref._dd.budget
-    : (ref._td ? ref._td.budget
-      : (ref._qd ? ref._qd.budget
-        : (ref._fp ? ref._fp.budget : ref.M)));
+  const budget = ref._state ? ref._state.budget : ref.M;
   if (ref.M < (budget | 0)) return null; // seed escaped early
 
-  const hxN = Math.abs(toNumber(bd(viewAim.hx)));
-  const hyN = Math.abs(toNumber(bd(viewAim.hy != null ? viewAim.hy : viewAim.hx)));
+  const hxN = Math.abs(toNumber(viewAim.hx));
+  const hyN = Math.abs(toNumber(viewAim.hy != null ? viewAim.hy : viewAim.hx));
   if (!(hxN > 0) || !Number.isFinite(hxN)) return null;
   const viewR = Math.hypot(hxN, Number.isFinite(hyN) && hyN > 0 ? hyN : hxN);
 
@@ -692,642 +790,14 @@ export function findPeriodicNucleus(seedOrigin, viewAim, ref, digits, maxIters, 
     if (!candidates.includes(p)) candidates.push(p);
   }
 
-  const tier = backendTierFor(digits, opts.floatMode);
+  if (digits > 160) return null;
   for (let i = 0; i < candidates.length; i++) {
     const p = candidates[i];
     if (p < 2 || p * 2 > maxIters) continue;
-    let found = null;
-    if (tier === 'double') {
-      found = refinePeriodicNucleusDD(seedOrigin, viewAim, p, digits, viewR);
-    } else if (tier === 'triple') {
-      found = refinePeriodicNucleusTD(seedOrigin, viewAim, p, digits, viewR);
-    } else if (tier === 'quad') {
-      found = refinePeriodicNucleusQD(seedOrigin, viewAim, p, digits, viewR);
-    } else if (digits <= 160) {
-      found = refinePeriodicNucleusFixed(seedOrigin, viewAim, p, digits, viewR);
-    }
+    const found = refinePeriodicNucleus(seedOrigin, viewAim, p, digits, viewR);
     if (found) return found;
   }
   return null;
-}
-
-/**
- * Standalone hot DD Newton step via double.js so V8 compiles it on step 0.
- */
-function ddNewtonEval(cx, cy, p, out) {
-  const zx = new Double(0), zy = new Double(0);
-  let dzx = 0, dzy = 0, dzExp = 0;
-  for (let i = 0; i < p; i++) {
-    const zxh = zx.hi, zyh = zy.hi;
-    // dz <- 2 z dz + 1 (scaled by 2^-dzExp)
-    const add1 = dzExp === 0 ? 1 : (dzExp < 1000 ? Math.pow(2, -dzExp) : 0);
-    const ndzx = 2 * (zxh * dzx - zyh * dzy) + add1;
-    const ndzy = 2 * (zxh * dzy + zyh * dzx);
-    dzx = ndzx;
-    dzy = ndzy;
-    if (dzx > 1e100 || dzx < -1e100 || dzy > 1e100 || dzy < -1e100) {
-      dzx *= 4.9090934652977266e-91; // 2^-300
-      dzy *= 4.9090934652977266e-91;
-      dzExp += 300;
-    }
-    ddMandelStep(zx, zy, cx, cy);
-    if (!(zx.hi * zx.hi + zy.hi * zy.hi < 256)) return false;
-  }
-  out[0] = zx.hi; out[1] = zy.hi; out[2] = dzx; out[3] = dzy; out[4] = dzExp;
-  return true;
-}
-
-const _newtonOut = new Float64Array(5);
-
-function refinePeriodicNucleusDD(seedOrigin, viewAim, p, digits, viewR) {
-  const cx = bdToDouble(seedOrigin.x);
-  const cy = bdToDouble(seedOrigin.y);
-  const ox = bdToDouble(viewAim.x);
-  const oy = bdToDouble(viewAim.y);
-  const maxDist = viewR * 2.5;
-  const residLimit = Math.min(1e-22, viewR * 1e-4);
-
-  let converged = false;
-  for (let step = 0; step < 6; step++) {
-    if (!ddNewtonEval(cx, cy, p, _newtonOut)) return null;
-    const zxh = _newtonOut[0], zyh = _newtonOut[1];
-    const dzx = _newtonOut[2], dzy = _newtonOut[3], dzExp = _newtonOut[4];
-    const zAbs = Math.hypot(zxh, zyh);
-    if (zAbs <= residLimit) {
-      converged = true;
-      break;
-    }
-    const denom = dzx * dzx + dzy * dzy;
-    if (!(denom > 0) || !Number.isFinite(denom)) return null;
-    const scaleDz = dzExp === 0 ? 1 : Math.pow(2, -dzExp);
-    const sx = ((zxh * dzx + zyh * dzy) / denom) * scaleDz;
-    const sy = ((zyh * dzx - zxh * dzy) / denom) * scaleDz;
-    const stepLen = Math.hypot(sx, sy);
-    if (!Number.isFinite(stepLen) || stepLen > maxDist) return null;
-    Double.sub1(cx, sx);
-    Double.sub1(cy, sy);
-
-    const dx = (cx.hi - ox.hi) + (cx.lo - ox.lo);
-    const dy = (cy.hi - oy.hi) + (cy.lo - oy.lo);
-    if (Math.hypot(dx, dy) > maxDist) return null;
-    if (stepLen <= 1e-31) {
-      converged = true;
-      break;
-    }
-  }
-  if (!converged) return null;
-  const distView = Math.hypot((cx.hi - ox.hi) + (cx.lo - ox.lo), (cy.hi - oy.hi) + (cy.lo - oy.lo));
-  if (!(distView <= viewR * 1.5)) return null;
-
-  // Build exact periodic orbit Z_1..Z_p (verify final residual <= residLimit)
-  const Zxa = new Float64Array(p);
-  const Zya = new Float64Array(p);
-  let tinyZ = null;
-  const zx = Double.clone(cx);
-  const zy = Double.clone(cy);
-  for (let i = 0; i < p; i++) {
-    const zxh = zx.hi, zyh = zy.hi;
-    Zxa[i] = zxh;
-    Zya[i] = zyh;
-    if (i === p - 1) {
-      if (!(Math.hypot(zxh, zyh) <= residLimit)) return null;
-      Zxa[i] = 0;
-      Zya[i] = 0;
-      break;
-    }
-    if (
-      zxh > -TINY_Z_PREFILTER && zxh < TINY_Z_PREFILTER
-      && zyh > -TINY_Z_PREFILTER && zyh < TINY_Z_PREFILTER
-      && (zxh !== 0 || zx.lo !== 0 || zyh !== 0 || zy.lo !== 0)
-    ) {
-      const words = encodeTinyZFloat(zx.toNumber(), zy.toNumber());
-      if (words) {
-        if (!tinyZ) tinyZ = new Map();
-        tinyZ.set(i, words);
-      }
-    }
-    if (!(zxh * zxh + zyh * zyh < 256)) return null;
-    ddMandelStep(zx, zy, cx, cy);
-  }
-
-  const xBd = doubleToBd(cx);
-  const yBd = doubleToBd(cy);
-  return {
-    origin: { x: xBd, y: yBd },
-    period: p,
-    ref: {
-      Zx: Zxa,
-      Zy: Zya,
-      M: p,
-      C: C(xBd, yBd),
-      digits,
-      tinyZ,
-      periodic: true,
-      _dd: { cx, cy, zx: new Double(0), zy: new Double(0), escapeR2: 65536, budget: p },
-    },
-  };
-}
-
-/**
- * Standalone hot 159-bit TD Newton step via double.js so V8 compiles it on step 0.
- */
-function tdNewtonEval(cx, cy, p, out) {
-  const zx = new Triple(0), zy = new Triple(0);
-  let dzx = 0, dzy = 0, dzExp = 0;
-  for (let i = 0; i < p; i++) {
-    const zxh = zx.x0, zyh = zy.x0;
-    const add1 = dzExp === 0 ? 1 : (dzExp < 1000 ? Math.pow(2, -dzExp) : 0);
-    const ndzx = 2 * (zxh * dzx - zyh * dzy) + add1;
-    const ndzy = 2 * (zxh * dzy + zyh * dzx);
-    dzx = ndzx;
-    dzy = ndzy;
-    if (dzx > 1e100 || dzx < -1e100 || dzy > 1e100 || dzy < -1e100) {
-      dzx *= 4.9090934652977266e-91; // 2^-300
-      dzy *= 4.9090934652977266e-91;
-      dzExp += 300;
-    }
-    tdMandelStep(zx, zy, cx, cy);
-    if (!(zx.x0 * zx.x0 + zy.x0 * zy.x0 < 256)) return false;
-  }
-  out[0] = zx.x0; out[1] = zy.x0; out[2] = dzx; out[3] = dzy; out[4] = dzExp;
-  return true;
-}
-
-function refinePeriodicNucleusTD(seedOrigin, viewAim, p, digits, viewR) {
-  const cx = bdToTriple(seedOrigin.x);
-  const cy = bdToTriple(seedOrigin.y);
-  const ox = bdToTriple(viewAim.x);
-  const oy = bdToTriple(viewAim.y);
-  const maxDist = viewR * 2.5;
-  const residLimit = Math.min(1e-22, viewR * 1e-4);
-  const diffTmp = new Triple();
-
-  let converged = false;
-  for (let step = 0; step < 6; step++) {
-    if (!tdNewtonEval(cx, cy, p, _newtonOut)) return null;
-    const zxh = _newtonOut[0], zyh = _newtonOut[1];
-    const dzx = _newtonOut[2], dzy = _newtonOut[3], dzExp = _newtonOut[4];
-    const zAbs = Math.hypot(zxh, zyh);
-    if (zAbs <= residLimit) {
-      converged = true;
-      break;
-    }
-    const denom = dzx * dzx + dzy * dzy;
-    if (!(denom > 0) || !Number.isFinite(denom)) return null;
-    const scaleDz = dzExp === 0 ? 1 : Math.pow(2, -dzExp);
-    const sx = ((zxh * dzx + zyh * dzy) / denom) * scaleDz;
-    const sy = ((zyh * dzx - zxh * dzy) / denom) * scaleDz;
-    const stepLen = Math.hypot(sx, sy);
-    if (!Number.isFinite(stepLen) || stepLen > maxDist) return null;
-    Triple.sub1(cx, sx);
-    Triple.sub1(cy, sy);
-
-    const dx = Triple.sub(cx, ox, diffTmp).x0;
-    const dy = Triple.sub(cy, oy, diffTmp).x0;
-    if (Math.hypot(dx, dy) > maxDist) return null;
-    if (stepLen <= Math.max(1e-45, viewR * 1e-10)) {
-      converged = true;
-      break;
-    }
-  }
-  if (!converged) return null;
-  const distView = Math.hypot(
-    Triple.sub(cx, ox, diffTmp).x0,
-    Triple.sub(cy, oy, diffTmp).x0,
-  );
-  if (!(distView <= viewR * 1.5)) return null;
-
-  const Zxa = new Float64Array(p);
-  const Zya = new Float64Array(p);
-  let tinyZ = null;
-  const zx = Triple.clone(cx);
-  const zy = Triple.clone(cy);
-  for (let i = 0; i < p; i++) {
-    const zxh = zx.x0, zyh = zy.x0;
-    Zxa[i] = zxh;
-    Zya[i] = zyh;
-    if (i === p - 1) {
-      if (!(Math.hypot(zxh, zyh) <= residLimit)) return null;
-      Zxa[i] = 0;
-      Zya[i] = 0;
-      break;
-    }
-    if (
-      zxh > -TINY_Z_PREFILTER && zxh < TINY_Z_PREFILTER
-      && zyh > -TINY_Z_PREFILTER && zyh < TINY_Z_PREFILTER
-      && (zxh !== 0 || zx.x1 !== 0 || zyh !== 0 || zy.x1 !== 0)
-    ) {
-      const words = encodeTinyZFloat(zxh, zyh);
-      if (words) {
-        if (!tinyZ) tinyZ = new Map();
-        tinyZ.set(i, words);
-      }
-    }
-    if (!(zxh * zxh + zyh * zyh < 256)) return null;
-    tdMandelStep(zx, zy, cx, cy);
-  }
-
-  const xBd = tripleToBd(cx);
-  const yBd = tripleToBd(cy);
-  return {
-    origin: { x: xBd, y: yBd },
-    period: p,
-    ref: {
-      Zx: Zxa,
-      Zy: Zya,
-      M: p,
-      C: C(xBd, yBd),
-      digits,
-      tinyZ,
-      periodic: true,
-      _td: { cx, cy, zx: new Triple(0), zy: new Triple(0), escapeR2: 65536, budget: p },
-    },
-  };
-}
-
-/**
- * Standalone hot 212-bit QD Newton step via double.js so V8 compiles it on step 0.
- */
-function qdNewtonEval(cx, cy, p, out) {
-  const zx = new Quad(0), zy = new Quad(0);
-  let dzx = 0, dzy = 0, dzExp = 0;
-  for (let i = 0; i < p; i++) {
-    const zxh = zx.x0, zyh = zy.x0;
-    const add1 = dzExp === 0 ? 1 : (dzExp < 1000 ? Math.pow(2, -dzExp) : 0);
-    const ndzx = 2 * (zxh * dzx - zyh * dzy) + add1;
-    const ndzy = 2 * (zxh * dzy + zyh * dzx);
-    dzx = ndzx;
-    dzy = ndzy;
-    if (dzx > 1e100 || dzx < -1e100 || dzy > 1e100 || dzy < -1e100) {
-      dzx *= 4.9090934652977266e-91; // 2^-300
-      dzy *= 4.9090934652977266e-91;
-      dzExp += 300;
-    }
-    qdMandelStep(zx, zy, cx, cy);
-    if (!(zx.x0 * zx.x0 + zy.x0 * zy.x0 < 256)) return false;
-  }
-  out[0] = zx.x0; out[1] = zy.x0; out[2] = dzx; out[3] = dzy; out[4] = dzExp;
-  return true;
-}
-
-function refinePeriodicNucleusQD(seedOrigin, viewAim, p, digits, viewR) {
-  const cx = bdToQuad(seedOrigin.x);
-  const cy = bdToQuad(seedOrigin.y);
-  const ox = bdToQuad(viewAim.x);
-  const oy = bdToQuad(viewAim.y);
-  const maxDist = viewR * 2.5;
-  const residLimit = Math.min(1e-22, viewR * 1e-4);
-  const diffTmp = new Quad();
-
-  let converged = false;
-  for (let step = 0; step < 6; step++) {
-    if (!qdNewtonEval(cx, cy, p, _newtonOut)) return null;
-    const zxh = _newtonOut[0], zyh = _newtonOut[1];
-    const dzx = _newtonOut[2], dzy = _newtonOut[3], dzExp = _newtonOut[4];
-    const zAbs = Math.hypot(zxh, zyh);
-    if (zAbs <= residLimit) {
-      converged = true;
-      break;
-    }
-    const denom = dzx * dzx + dzy * dzy;
-    if (!(denom > 0) || !Number.isFinite(denom)) return null;
-    const scaleDz = dzExp === 0 ? 1 : Math.pow(2, -dzExp);
-    const sx = ((zxh * dzx + zyh * dzy) / denom) * scaleDz;
-    const sy = ((zyh * dzx - zxh * dzy) / denom) * scaleDz;
-    const stepLen = Math.hypot(sx, sy);
-    if (!Number.isFinite(stepLen) || stepLen > maxDist) return null;
-    Quad.sub1(cx, sx);
-    Quad.sub1(cy, sy);
-
-    const dx = Quad.sub(cx, ox, diffTmp).x0;
-    const dy = Quad.sub(cy, oy, diffTmp).x0;
-    if (Math.hypot(dx, dy) > maxDist) return null;
-    if (stepLen <= Math.max(1e-60, viewR * 1e-10)) {
-      converged = true;
-      break;
-    }
-  }
-  if (!converged) return null;
-  const distView = Math.hypot(
-    Quad.sub(cx, ox, diffTmp).x0,
-    Quad.sub(cy, oy, diffTmp).x0,
-  );
-  if (!(distView <= viewR * 1.5)) return null;
-
-  const Zxa = new Float64Array(p);
-  const Zya = new Float64Array(p);
-  let tinyZ = null;
-  const zx = Quad.clone(cx);
-  const zy = Quad.clone(cy);
-  for (let i = 0; i < p; i++) {
-    const zxh = zx.x0, zyh = zy.x0;
-    Zxa[i] = zxh;
-    Zya[i] = zyh;
-    if (i === p - 1) {
-      if (!(Math.hypot(zxh, zyh) <= residLimit)) return null;
-      Zxa[i] = 0;
-      Zya[i] = 0;
-      break;
-    }
-    if (
-      zxh > -TINY_Z_PREFILTER && zxh < TINY_Z_PREFILTER
-      && zyh > -TINY_Z_PREFILTER && zyh < TINY_Z_PREFILTER
-      && (zxh !== 0 || zx.x1 !== 0 || zyh !== 0 || zy.x1 !== 0)
-    ) {
-      const words = encodeTinyZFloat(zxh, zyh);
-      if (words) {
-        if (!tinyZ) tinyZ = new Map();
-        tinyZ.set(i, words);
-      }
-    }
-    if (!(zxh * zxh + zyh * zyh < 256)) return null;
-    qdMandelStep(zx, zy, cx, cy);
-  }
-
-  const xBd = quadToBd(cx);
-  const yBd = quadToBd(cy);
-  return {
-    origin: { x: xBd, y: yBd },
-    period: p,
-    ref: {
-      Zx: Zxa,
-      Zy: Zya,
-      M: p,
-      C: C(xBd, yBd),
-      digits,
-      tinyZ,
-      periodic: true,
-      _qd: { cx, cy, zx: new Quad(0), zy: new Quad(0), escapeR2: 65536, budget: p },
-    },
-  };
-}
-
-function refinePeriodicNucleusFixed(seedOrigin, viewAim, p, digits, viewR) {
-  const workDigits = digits + 10;
-  const bits = fixedBitsForDigits(workDigits);
-  const B = FixedPoint.shiftFor(bits);
-  const drop64 = FixedPoint.drop64For(bits);
-  const checkTiny = bits > -TINY_Z_EXP;
-  let Cx = toBinFixed(seedOrigin.x, workDigits, bits);
-  let Cy = toBinFixed(seedOrigin.y, workDigits, bits);
-  const Ox = toBinFixed(viewAim.x, workDigits, bits);
-  const Oy = toBinFixed(viewAim.y, workDigits, bits);
-  const maxDist = viewR * 2.5;
-  const residLimit = Math.min(1e-22, viewR * 1e-4);
-
-  let converged = false;
-  for (let step = 0; step < 6; step++) {
-    let Zx = 0n, Zy = 0n;
-    let dzx = 0, dzy = 0, dzExp = 0;
-    let diverged = false;
-    for (let i = 0; i < p; i++) {
-      const zx = binToNumber(Zx, bits, drop64);
-      const zy = binToNumber(Zy, bits, drop64);
-      const add1 = dzExp === 0 ? 1 : (dzExp < 1000 ? Math.pow(2, -dzExp) : 0);
-      const ndzx = 2 * (zx * dzx - zy * dzy) + add1;
-      const ndzy = 2 * (zx * dzy + zy * dzx);
-      dzx = ndzx; dzy = ndzy;
-      if (dzx > 1e100 || dzx < -1e100 || dzy > 1e100 || dzy < -1e100) {
-        dzx *= 4.9090934652977266e-91;
-        dzy *= 4.9090934652977266e-91;
-        dzExp += 300;
-      }
-      const nx = (((Zx - Zy) * (Zx + Zy)) >> B) + Cx;
-      const xy = (Zx * Zy) >> B;
-      Zy = xy + xy + Cy;
-      Zx = nx;
-      const fx = binToNumber(Zx, bits, drop64);
-      const fy = binToNumber(Zy, bits, drop64);
-      if (!(fx * fx + fy * fy < 256)) {
-        diverged = true;
-        break;
-      }
-    }
-    if (diverged) return null;
-    const zpx = binToNumber(Zx, bits, drop64);
-    const zpy = binToNumber(Zy, bits, drop64);
-    if (Math.hypot(zpx, zpy) <= residLimit) {
-      converged = true;
-      break;
-    }
-    const denom = dzx * dzx + dzy * dzy;
-    if (!(denom > 0) || !Number.isFinite(denom)) return null;
-    const scaleDz = dzExp === 0 ? 1 : Math.pow(2, -dzExp);
-    const sx = ((zpx * dzx + zpy * dzy) / denom) * scaleDz;
-    const sy = ((zpy * dzx - zpx * dzy) / denom) * scaleDz;
-    const stepLen = Math.hypot(sx, sy);
-    if (!Number.isFinite(stepLen) || stepLen > maxDist) return null;
-    Cx -= FixedPoint.fromNumber(sx, bits).bn;
-    Cy -= FixedPoint.fromNumber(sy, bits).bn;
-    const dx = binToNumber(Cx - Ox, bits, drop64);
-    const dy = binToNumber(Cy - Oy, bits, drop64);
-    if (Math.hypot(dx, dy) > maxDist) return null;
-    if (stepLen <= Math.max(1e-300, viewR * 1e-12)) {
-      converged = true;
-      break;
-    }
-  }
-  if (!converged) return null;
-  const distView = Math.hypot(binToNumber(Cx - Ox, bits, drop64), binToNumber(Cy - Oy, bits, drop64));
-  if (!(distView <= viewR * 1.5)) return null;
-
-  const Zxa = new Float64Array(p);
-  const Zya = new Float64Array(p);
-  let tinyZ = null;
-  let Zx = Cx, Zy = Cy;
-  for (let i = 0; i < p; i++) {
-    const zx = binToNumber(Zx, bits, drop64);
-    const zy = binToNumber(Zy, bits, drop64);
-    if (i === p - 1) {
-      if (!(Math.hypot(zx, zy) <= residLimit)) return null;
-      Zxa[i] = 0;
-      Zya[i] = 0;
-      break;
-    }
-    Zxa[i] = zx;
-    Zya[i] = zy;
-    if (
-      checkTiny
-      && zx > -TINY_Z_PREFILTER && zx < TINY_Z_PREFILTER
-      && zy > -TINY_Z_PREFILTER && zy < TINY_Z_PREFILTER
-      && (Zx !== 0n || Zy !== 0n)
-    ) {
-      const words = encodeTinyZBigInt(Zx, Zy, bits);
-      if (words) {
-        if (!tinyZ) tinyZ = new Map();
-        tinyZ.set(i, words);
-      }
-    }
-    if (!(zx * zx + zy * zy < 256)) return null;
-    const nx = (((Zx - Zy) * (Zx + Zy)) >> B) + Cx;
-    const xy = (Zx * Zy) >> B;
-    Zy = xy + xy + Cy;
-    Zx = nx;
-  }
-
-  const xBd = FixedPoint.roundToDigits(FixedPoint.fromBigIntFixed(Cx, bits), workDigits);
-  const yBd = FixedPoint.roundToDigits(FixedPoint.fromBigIntFixed(Cy, bits), workDigits);
-  return {
-    origin: { x: xBd, y: yBd },
-    period: p,
-    ref: {
-      Zx: Zxa,
-      Zy: Zya,
-      M: p,
-      C: C(xBd, yBd),
-      digits,
-      tinyZ,
-      periodic: true,
-      _fp: { bits, Cx0: Cx, Cy0: Cy, Zx: 0n, Zy: 0n, escapeR2: 65536, budget: p },
-    },
-  };
-}
-
-/** Fast limb-aligned binary fixed-point BigInt orbit (2 muls/step, no derivatives). */
-function computeReferenceFixed(Cx, Cy, maxIters, digits, escapeR2) {
-  const bits = fixedBitsForDigits(digits);
-  const B = BigInt(bits);
-  const drop64 = BigInt(bits - 64);
-  const checkTiny = bits > -TINY_Z_EXP;
-
-  const Cx0 = toBinFixed(Cx, digits, bits);
-  const Cy0 = toBinFixed(Cy, digits, bits);
-  let Zx = Cx0;
-  let Zy = Cy0;
-
-  const Zxa = new Float64Array(maxIters);
-  const Zya = new Float64Array(maxIters);
-  let tinyZ = null;
-
-  let M = maxIters;
-  let nMax = maxIters;
-  const POST_BAILOUT = 10;
-
-  for (let i = 0; i < nMax; i++) {
-    const zx = binToNumber(Zx, bits, drop64);
-    const zy = binToNumber(Zy, bits, drop64);
-    Zxa[i] = zx;
-    Zya[i] = zy;
-    if (
-      checkTiny
-      && zx > -TINY_Z_PREFILTER && zx < TINY_Z_PREFILTER
-      && zy > -TINY_Z_PREFILTER && zy < TINY_Z_PREFILTER
-      && (Zx !== 0n || Zy !== 0n)
-    ) {
-      const words = encodeTinyZBigInt(Zx, Zy, bits);
-      if (words) {
-        if (!tinyZ) tinyZ = new Map();
-        tinyZ.set(i, words);
-      }
-    }
-    M = i + 1;
-
-    if (nMax === maxIters && zx * zx + zy * zy >= escapeR2) {
-      nMax = Math.min(maxIters, i + 1 + POST_BAILOUT);
-    }
-    if (i + 1 >= nMax) break;
-
-    const nx = (((Zx - Zy) * (Zx + Zy)) >> B) + Cx0;
-    const xy = (Zx * Zy) >> B;
-    Zy = xy + xy + Cy0;
-    Zx = nx;
-  }
-
-  const shrink = M * 2 < maxIters && maxIters > 32768;
-  return {
-    Zx: shrink ? Zxa.slice(0, M) : Zxa.subarray(0, M),
-    Zy: shrink ? Zya.slice(0, M) : Zya.subarray(0, M),
-    M,
-    C: C(bd(Cx), bd(Cy)),
-    digits,
-    tinyZ,
-    // Continuation state for extendReference (same C / digits / bits).
-    _fp: {
-      bits,
-      Cx0,
-      Cy0,
-      Zx,
-      Zy,
-      escapeR2,
-      budget: maxIters,
-    },
-  };
-}
-
-/** Append samples onto a cap-hit reference from its saved fixed-point state. */
-function extendReferenceFixed(ref, maxIters, escapeR2) {
-  const { bits, Cx0, Cy0 } = ref._fp;
-  let Zx = ref._fp.Zx;
-  let Zy = ref._fp.Zy;
-  const B = BigInt(bits);
-  const drop64 = BigInt(bits - 64);
-  const checkTiny = bits > -TINY_Z_EXP;
-  const POST_BAILOUT = 10;
-
-  const Zxa = new Float64Array(maxIters);
-  const Zya = new Float64Array(maxIters);
-  Zxa.set(ref.Zx);
-  Zya.set(ref.Zy);
-  let tinyZ = ref.tinyZ ? new Map(ref.tinyZ) : null;
-
-  let M = ref.M;
-  let nMax = maxIters;
-  // Advance once past the last stored sample, then continue the usual loop.
-  {
-    const nx = (((Zx - Zy) * (Zx + Zy)) >> B) + Cx0;
-    const xy = (Zx * Zy) >> B;
-    Zy = xy + xy + Cy0;
-    Zx = nx;
-  }
-
-  for (let i = M; i < nMax; i++) {
-    const zx = binToNumber(Zx, bits, drop64);
-    const zy = binToNumber(Zy, bits, drop64);
-    Zxa[i] = zx;
-    Zya[i] = zy;
-    if (
-      checkTiny
-      && zx > -TINY_Z_PREFILTER && zx < TINY_Z_PREFILTER
-      && zy > -TINY_Z_PREFILTER && zy < TINY_Z_PREFILTER
-      && (Zx !== 0n || Zy !== 0n)
-    ) {
-      const words = encodeTinyZBigInt(Zx, Zy, bits);
-      if (words) {
-        if (!tinyZ) tinyZ = new Map();
-        tinyZ.set(i, words);
-      }
-    }
-    M = i + 1;
-
-    if (nMax === maxIters && zx * zx + zy * zy >= escapeR2) {
-      nMax = Math.min(maxIters, i + 1 + POST_BAILOUT);
-    }
-    if (i + 1 >= nMax) break;
-
-    const nx = (((Zx - Zy) * (Zx + Zy)) >> B) + Cx0;
-    const xy = (Zx * Zy) >> B;
-    Zy = xy + xy + Cy0;
-    Zx = nx;
-  }
-
-  const shrink = M * 2 < maxIters && maxIters > 32768;
-  return {
-    Zx: shrink ? Zxa.slice(0, M) : Zxa.subarray(0, M),
-    Zy: shrink ? Zya.slice(0, M) : Zya.subarray(0, M),
-    M,
-    C: ref.C,
-    digits: ref.digits,
-    tinyZ,
-    _fp: {
-      bits,
-      Cx0,
-      Cy0,
-      Zx,
-      Zy,
-      escapeR2,
-      budget: maxIters,
-    },
-  };
 }
 
 /**

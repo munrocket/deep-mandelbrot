@@ -1,7 +1,7 @@
 <script>
   import { onMount, onDestroy } from 'svelte';
   import landmarks from './landmarks.json';
-  import { bd } from './deepzoom/float.js';
+  import { realFrom, cameraSpec } from './deepzoom/scale.js';
   import { serializeAim } from './deepzoom/urlAim.js';
 
   export let open = false;
@@ -40,12 +40,13 @@
   }
 
   function jumpTo(lm) {
-    const hx = bd(lm.scale);
+    const hx = realFrom(lm.scale);
+    const spec = cameraSpec(hx);
     const aim = {
-      x: bd(lm.x),
-      y: bd(lm.y),
-      hx,
-      hy: hx,
+      x: realFrom(lm.x, spec),
+      y: realFrom(lm.y, spec),
+      hx: realFrom(hx, spec),
+      hy: realFrom(hx, spec),
       phi: lm.phi != null ? Number(lm.phi) : 0,
     };
     const q = serializeAim(aim, {

@@ -35,7 +35,7 @@
 
   /**
    * When the status line is narrower than the label, keep the tail:
-   * `BLA.h:12ms+34ms` → `…h:12ms+34ms`.
+   * `BLA.i:12ms+34ms` → `…i:12ms+34ms`.
    */
   function fitHudLabel(full) {
     if (!hudEl || typeof getComputedStyle !== 'function') return full;

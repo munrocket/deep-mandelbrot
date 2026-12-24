@@ -8,10 +8,10 @@
  * Layers follow the live gates. Ids are `lN-eN`, plus `-mbrot` when the
  * golden has a large interior region:
  *   L1  f32                  scale >= EXTENDED_SCALE_THRESHOLD
- *   L2  extended             EXTENDED > scale > AUTO_BLA_SCALE
- *   L3  extended skip-table  1e-38 <= scale <= AUTO_BLA_SCALE
- *   L4  soft σ from iter 0   F32EI < scale < 1e-38
- *   L5  f32ei + tiny-Z       shouldAutoTinyZ (scale <= F32EI, and f64 underflow)
+ *   L2  extended             EXTENDED > scale > AUTO_BQA_SCALE
+ *   L3  extended skip-table  1e-38 <= scale <= AUTO_BQA_SCALE
+ *   L4  soft σ from iter 0   F32E < scale < 1e-38
+ *   L5  f32e + tiny-Z       shouldAutoTinyZ (scale <= F32E, and f64 underflow)
  *
  * Usage:
  *   npm run fix-fixtures
@@ -22,12 +22,12 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
-  AUTO_BLA_SCALE,
+  AUTO_BQA_SCALE,
   shouldAutoTinyZ,
 } from '../src/deepzoom/index.js';
 import {
   EXTENDED_SCALE_THRESHOLD,
-  F32EI_DEPTH_THRESHOLD,
+  F32E_DEPTH_THRESHOLD,
 } from '../src/deepzoom/shaders.wgsl.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -201,9 +201,9 @@ export function renderChoices(scale) {
   const tinyz = shouldAutoTinyZ(hx, hx);
   const extended = tinyz || !(s >= EXTENDED_SCALE_THRESHOLD);
   let layer = 1;
-  if (tinyz || !(s > 0) || s <= F32EI_DEPTH_THRESHOLD) layer = 5;
+  if (tinyz || !(s > 0) || s <= F32E_DEPTH_THRESHOLD) layer = 5;
   else if (s < SOFT_SIGMA) layer = 4;
-  else if (s <= AUTO_BLA_SCALE) layer = 3;
+  else if (s <= AUTO_BQA_SCALE) layer = 3;
   else if (extended) layer = 2;
   return {
     layer,

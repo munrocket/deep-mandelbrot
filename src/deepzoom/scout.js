@@ -9,13 +9,14 @@
  * with center/size in absolute complex units (view.offsetX/Y, view.hx/hy)
  * relative to the seed reference origin.
  */
-import { add, bd, rounding, sub, toNumber } from './float.js';
+import { clone } from 'jampary';
+import { realFrom, cameraSpec, toNumber } from './scale.js';
 
 /**
  * @param {number} pixelIndex linear index y*width + x
  * @param {number} width
  * @param {number} height
- * @param {{ x, y }} seedOrigin BigDecimal reference used for the scout orbit
+ * @param {{ x, y }} seedOrigin jampary Real reference used for the scout orbit
  * @param {{ offsetX: number, offsetY: number, hx: number, hy: number }} view
  * @param {number} [phi] rotation radians
  * @param {number} [digits]
@@ -48,10 +49,10 @@ export function originFromScoutPixel(
   const dx = view.offsetX + (zx * cos - zy * sin);
   const dy = view.offsetY + (zx * sin + zy * cos);
 
-  const r = rounding(digits);
+  const spec = cameraSpec(view.hx, digits);
   return {
-    x: add(bd(seedOrigin.x), bd(dx), r),
-    y: add(bd(seedOrigin.y), bd(dy), r),
+    x: clone(realFrom(seedOrigin.x, spec)).addNumber(dx),
+    y: clone(realFrom(seedOrigin.y, spec)).addNumber(dy),
     px,
     py,
     method: 'scout',
@@ -96,14 +97,13 @@ export function pendingWinnerStillDeep(pending, imax, aim, opts = {}) {
 /** Rough f64 test: origin inside aim rectangle (margin scales half-width). */
 export function originInView(origin, aim, margin = 1.05) {
   const m = margin != null ? margin : 1.05;
-  const hx = Math.abs(toNumber(bd(aim.hx))) * m;
-  const hy = Math.abs(toNumber(bd(aim.hy))) * m;
+  const hx = Math.abs(toNumber(aim.hx)) * m;
+  const hy = Math.abs(toNumber(aim.hy)) * m;
   if (!(hx > 0) || !(hy > 0) || !Number.isFinite(hx) || !Number.isFinite(hy)) {
     return false;
   }
-  const dig = 20;
-  const r = rounding(dig);
-  const dx = Math.abs(toNumber(sub(bd(origin.x), bd(aim.x), r)));
-  const dy = Math.abs(toNumber(sub(bd(origin.y), bd(aim.y), r)));
+  const spec = cameraSpec(aim.hx, 20);
+  const dx = Math.abs(toNumber(clone(realFrom(origin.x, spec)).sub(realFrom(aim.x, spec))));
+  const dy = Math.abs(toNumber(clone(realFrom(origin.y, spec)).sub(realFrom(aim.y, spec))));
   return Number.isFinite(dx) && Number.isFinite(dy) && dx <= hx && dy <= hy;
 }

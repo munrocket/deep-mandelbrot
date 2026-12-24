@@ -25,7 +25,7 @@ import {
   blaEpsForScale,
   blaMinLevelForScale,
 } from '../../src/deepzoom/index.js';
-import { digitsForScale, bd } from '../../src/deepzoom/float.js';
+import { digitsForScale, realFrom } from '../../src/deepzoom/scale.js';
 import {
   EXPORT_W,
   EXPORT_H,
@@ -84,7 +84,21 @@ function percentile(sorted, p) {
 
 function packedRadii(bla) {
   const Rs = [];
-  if (!bla || !bla.entriesU32 || !bla.entryCount) return Rs;
+  if (!bla || !bla.entryCount) return Rs;
+  if (bla.probesU32) {
+    const u32 = bla.probesU32;
+    for (let i = 0; i < bla.entryCount; i++) {
+      const o = i * 2;
+      const l = u32[o];
+      if (!(l > 0)) continue;
+      const r = decodeRFromKey(u32[o + 1]);
+      if (!(r > 0) || !Number.isFinite(r)) continue;
+      Rs.push(r);
+    }
+    Rs.sort((a, b) => a - b);
+    return Rs;
+  }
+  if (!bla.entriesU32) return Rs;
   const u32 = bla.entriesU32;
   const stride = bla.stride || (bla.algo === 'BLA' ? 6 : 8);
   const lOff = stride === 8 ? 6 : 4;
@@ -234,7 +248,7 @@ function sweepFixture(fixture) {
     MAX_ITERS_ARG != null
       ? Math.min(fixture.iters, Number(MAX_ITERS_ARG) || 0)
       : fixture.iters;
-  const digits = digitsForScale(bd(hx));
+  const digits = digitsForScale(realFrom(hx));
   const cAbs = viewCAbsFromAim(aim, EXPORT_W, EXPORT_H);
   const { points, gridW, gridH } = sampleGridPoints(EXPORT_W, EXPORT_H, {
     digits,
@@ -251,7 +265,7 @@ function sweepFixture(fixture) {
   const t0 = performance.now();
   const ref = computeReference(aim.x, aim.y, maxIters, {
     digits,
-    scale: bd(hx),
+    scale: realFrom(hx),
     escapeR2: ESCAPE_R2,
   });
   const refMs = performance.now() - t0;
