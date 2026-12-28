@@ -30,7 +30,7 @@ import {
 
 const preparedCache = { key: null, entry: null };
 const refStore = new Map();
-const MAX_STORED_REFS = 6;
+const MAX_STORED_REFS = 2;
 
 let nextRefId = 1;
 let nextOrbitId = 1;
@@ -39,12 +39,23 @@ let nextBlaId = 1;
 /** Optional SharedArrayBuffer Int32 view for sub-ms cooperative cancellation. */
 let abortI32 = null;
 
+function packRefMeta(ref) {
+  if (!ref) return null;
+  return {
+    M: ref.M,
+    periodic: !!ref.periodic,
+    escaped: !!ref.escaped,
+    attracting: !!ref.attracting,
+    attractingPeriod: ref.attractingPeriod | 0,
+  };
+}
+
 function storeRef(ref) {
   if (!ref) return null;
   // Reuse existing ID if identical reference object is already stored.
   for (const [id, existing] of refStore) {
     if (existing === ref) {
-      return { refId: id, M: ref.M, periodic: !!ref.periodic };
+      return { refId: id, ...packRefMeta(ref) };
     }
   }
   const refId = nextRefId++;
@@ -53,7 +64,7 @@ function storeRef(ref) {
     const oldestKey = refStore.keys().next().value;
     refStore.delete(oldestKey);
   }
-  return { refId, M: ref.M, periodic: !!ref.periodic };
+  return { refId, ...packRefMeta(ref) };
 }
 
 function getRef(refId) {
@@ -71,8 +82,10 @@ function makeAbortCheck(reqId) {
  * so subsequent cache hits cost 0 bytes and never reference detached buffers.
  */
 function dehydratePrepared(entry, transfer) {
-  let orbitId = entry._orbitId || 0;
-  let orbitHasTinyZ = !!entry._orbitHasTinyZ;
+  let orbitId = entry._orbitId || (entry.orbit && entry.orbit._orbitId) || 0;
+  let orbitHasTinyZ = entry._orbitHasTinyZ != null
+    ? !!entry._orbitHasTinyZ
+    : !!(entry.orbit && entry.orbit.hasTinyZ);
   let orbitBuf = null;
 
   if (entry.orbit instanceof Float32Array) {
@@ -82,8 +95,12 @@ function dehydratePrepared(entry, transfer) {
     transfer.push(orbitBuf.buffer);
     entry._orbitId = orbitId;
     entry._orbitHasTinyZ = orbitHasTinyZ;
-    // Leave lightweight metadata stub on cached entry so index.js tinyZ checks work.
-    entry.orbit = { hasTinyZ: orbitHasTinyZ };
+    // Leave lightweight metadata stub on cached entry so index.js tinyZ checks
+    // and PT↔BQA/BLA ref-cache hits preserve orbitId cleanly without retaining RAM.
+    entry.orbit = { hasTinyZ: orbitHasTinyZ, _orbitId: orbitId };
+  } else if (orbitId) {
+    entry._orbitId = orbitId;
+    entry._orbitHasTinyZ = orbitHasTinyZ;
   }
 
   let blaId = 0;
@@ -101,9 +118,7 @@ function dehydratePrepared(entry, transfer) {
     }
   }
 
-  const refMeta = entry.ref
-    ? { M: entry.ref.M, periodic: !!entry.ref.periodic }
-    : null;
+  const refMeta = packRefMeta(entry.ref);
 
   return {
     algo: entry.algo,
@@ -213,7 +228,7 @@ function handleScoutSeed(payload, reqId, transfer) {
         origin: serializePoint(seedOrigin),
         precomputedRefId: refInfo.refId,
         precomputedBudget: scoutImax,
-        refMeta: { M: probe.M, periodic: !!probe.periodic },
+        refMeta: packRefMeta(probe),
       };
     }
     seedPrepared = prepareView(viewAim, scoutImax, {
@@ -304,7 +319,7 @@ function handleScoutNucleus(payload, reqId) {
     found: false,
     precomputedRefId: refInfo.refId,
     precomputedBudget: probeCap,
-    refMeta: { M: probe.M, periodic: !!probe.periodic },
+    refMeta: packRefMeta(probe),
   };
 }
 

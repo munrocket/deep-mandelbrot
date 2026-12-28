@@ -9,6 +9,15 @@ export {
 } from './scale.js';
 export { searchOriginNewtonRaphson, autoIterations } from './search.js';
 export {
+  DEFAULT_VISUAL_EPS,
+  MAX_AUTO_ITERS,
+  MAX_REFINE_HOPS,
+  antennaLowerBound,
+  initialProbeBudget,
+  extractCoarseEscape,
+  analyzeCoarseEscape,
+} from './autoIters.js';
+export {
   originFromScoutPixel,
   shouldUpgradeOrigin,
   pendingWinnerStillDeep,
@@ -496,7 +505,42 @@ export function prepareView(aim, maxIters, opts = {}) {
       refMs = 0;
     }
   } else if (needExtend) {
-    ref = extendReference(cachedRef, maxIters, { escapeR2: opts.escapeR2, shouldAbort });
+    const nucleusBudget = opts.tryNucleusIters != null ? opts.tryNucleusIters : maxIters;
+    const probeCap = Math.min(maxIters, 65536);
+    const shouldProbeNucleus = !cachedRef._nucleusTried
+      && nucleusBudget >= 65536
+      && digits <= 160
+      && probeCap >= 16384;
+    if (shouldProbeNucleus) {
+      const probe = cachedRef.M < probeCap
+        ? extendReference(cachedRef, probeCap, { escapeR2: opts.escapeR2, shouldAbort })
+        : cachedRef;
+      if (probe && !probe.aborted && !(shouldAbort && shouldAbort())) {
+        probe._nucleusTried = true;
+        let nuc = null;
+        if (!probe.escaped && probe.M >= probeCap) {
+          nuc = findPeriodicNucleus(origin, aim, probe, digits, nucleusBudget, { shouldAbort });
+        }
+        if (shouldAbort && shouldAbort()) return null;
+        if (nuc) {
+          origin = nuc.origin;
+          ref = nuc.ref;
+          finalKey = preparedCacheKey(origin, digits);
+          finalViewDigits = Math.max(digits + 10, 34);
+          finalViewEarly = null;
+        } else if (probe.M >= probeCap && maxIters > probeCap) {
+          ref = extendReference(probe, maxIters, { escapeR2: opts.escapeR2, shouldAbort });
+          if (ref) ref._nucleusTried = true;
+        } else {
+          ref = probe;
+        }
+      } else {
+        ref = probe;
+      }
+    } else {
+      ref = extendReference(cachedRef, maxIters, { escapeR2: opts.escapeR2, shouldAbort });
+      if (ref && cachedRef._nucleusTried) ref._nucleusTried = true;
+    }
     refMs = performance.now() - t0;
   } else {
     const nucleusBudget = opts.tryNucleusIters != null ? opts.tryNucleusIters : maxIters;

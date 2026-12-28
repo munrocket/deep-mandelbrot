@@ -1,0 +1,3 @@
+[submodule "third_party/jampary"]
+	path = third_party/jampary
+	url = https://github.com/munrocket/jampary.git

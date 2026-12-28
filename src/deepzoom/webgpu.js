@@ -2276,51 +2276,81 @@ struct VSOut {
     return { width, height, presentMode: useTransition ? PRESENT_MODE_TRANSITION : PRESENT_MODE_STATIC };
   }
 
+  let gbufferReadChain = Promise.resolve();
+
+  /** Read a gbuffer texture (screen or coarse_16) to Float32Array(w*h*4). */
+  function readGbufferTexture(tex, readW, readH) {
+    const run = async () => {
+      assertDeviceAlive();
+      if (!tex || readW < 1 || readH < 1) return null;
+
+      const bytesPerRow = gbufferBytesPerRow(readW);
+      ensureGbufferReadBuffer(bytesPerRow * readH);
+      const buf = gbufferReadBuffer;
+      if (!buf || buf.mapState !== 'unmapped') return null;
+
+      const encoder = device.createCommandEncoder();
+      encoder.copyTextureToBuffer(
+        { texture: tex, mipLevel: 0 },
+        { buffer: buf, bytesPerRow, rowsPerImage: readH },
+        { width: readW, height: readH },
+      );
+      submitEncoder(encoder);
+      await mapRead(buf);
+
+      try {
+        const mapped = new Uint8Array(buf.getMappedRange());
+        const view = new DataView(mapped.buffer, mapped.byteOffset, mapped.byteLength);
+        const data = new Float32Array(readW * readH * 4);
+        const rowFloats = readW * 4;
+        if (gbufferFormat === 'rg16float') {
+          for (let y = 0; y < readH; y++) {
+            const rowOff = y * bytesPerRow;
+            const dstRow = y * rowFloats;
+            for (let x = 0; x < readW; x++) {
+              const src = rowOff + x * 4;
+              const dst = dstRow + x * 4;
+              data[dst] = f16ToF32(view.getUint16(src, true));
+              data[dst + 1] = f16ToF32(view.getUint16(src + 2, true));
+            }
+          }
+        } else {
+          for (let y = 0; y < readH; y++) {
+            const rowOff = y * bytesPerRow;
+            const dstOff = y * rowFloats;
+            for (let i = 0; i < rowFloats; i++) {
+              data[dstOff + i] = f16ToF32(view.getUint16(rowOff + i * 2, true));
+            }
+          }
+        }
+        return { width: readW, height: readH, data, coloring: coloringId, format: gbufferFormat };
+      } finally {
+        if (buf.mapState === 'mapped') {
+          try { buf.unmap(); } catch { /* ignore */ }
+        }
+      }
+    };
+    const next = gbufferReadChain.then(run, run);
+    gbufferReadChain = next.catch(() => {});
+    return next;
+  }
+
   /** Read screen (full-res) for export capture. */
   async function readGbuffer() {
-    assertDeviceAlive();
     if (!screen || !hasScreen) return null;
+    return readGbufferTexture(screen, canvasW, canvasH);
+  }
 
-    const readW = canvasW;
-    const readH = canvasH;
-    const bytesPerRow = gbufferBytesPerRow(readW);
-    ensureGbufferReadBuffer(bytesPerRow * readH);
-
-    const encoder = device.createCommandEncoder();
-    encoder.copyTextureToBuffer(
-      { texture: screen, mipLevel: 0 },
-      { buffer: gbufferReadBuffer, bytesPerRow, rowsPerImage: readH },
-      { width: readW, height: readH },
-    );
-    submitEncoder(encoder);
-    await mapRead(gbufferReadBuffer);
-
-    const mapped = new Uint8Array(gbufferReadBuffer.getMappedRange());
-    const view = new DataView(mapped.buffer, mapped.byteOffset, mapped.byteLength);
-    const data = new Float32Array(readW * readH * 4);
-    const rowFloats = readW * 4;
-    if (gbufferFormat === 'rg16float') {
-      for (let y = 0; y < readH; y++) {
-        const rowOff = y * bytesPerRow;
-        const dstRow = y * rowFloats;
-        for (let x = 0; x < readW; x++) {
-          const src = rowOff + x * 4;
-          const dst = dstRow + x * 4;
-          data[dst] = f16ToF32(view.getUint16(src, true));
-          data[dst + 1] = f16ToF32(view.getUint16(src + 2, true));
-        }
-      }
-    } else {
-      for (let y = 0; y < readH; y++) {
-        const rowOff = y * bytesPerRow;
-        const dstOff = y * rowFloats;
-        for (let i = 0; i < rowFloats; i++) {
-          data[dstOff + i] = f16ToF32(view.getUint16(rowOff + i * 2, true));
-        }
-      }
-    }
-    gbufferReadBuffer.unmap();
-    return { width: readW, height: readH, data, coloring: coloringId, format: gbufferFormat };
+  /**
+   * Read the stride-16 coarse G-buffer (~80×60, ~16–32 KB) for the coarse
+   * escape-tail iteration tuner. Fast (< 0.3 ms) and resolution-independent.
+   */
+  async function readCoarse16() {
+    const tex = coarse[1];
+    if (!tex) return null;
+    const readW = Math.min(tex.width, Math.max(1, Math.ceil(canvasW / 16)));
+    const readH = Math.min(tex.height, Math.max(1, Math.ceil(canvasH / 16)));
+    return readGbufferTexture(tex, readW, readH);
   }
 
   function destroy() {
@@ -2385,6 +2415,7 @@ struct VSOut {
     setTileImage,
     getTextureSizes,
     readGbuffer,
+    readCoarse16,
     readWinner,
     get coloring() {
       return coloringId;

@@ -380,6 +380,7 @@ function main() {
 
   if (fs.existsSync(TIMINGS_PATH)) {
     const next = {};
+    if (timings._meta) next._meta = timings._meta;
     const map = new Map(planned.map((r) => [r.f.id, r.id]));
     // Keep timings key order aligned with fixtures.json, then leftovers.
     for (const row of planned) {
@@ -388,11 +389,13 @@ function main() {
       if (src) next[row.id] = src;
     }
     for (const [id, row] of Object.entries(timings)) {
+      if (id === '_meta') continue;
       const nid = map.get(id) || id;
       if (next[nid] == null) next[nid] = row;
     }
     fs.writeFileSync(TIMINGS_PATH, JSON.stringify(next, null, 2) + '\n');
-    console.log(`timings keys: ${Object.keys(next).length}`);
+    const keyCount = Object.keys(next).filter((k) => k !== '_meta').length;
+    console.log(`timings keys: ${keyCount}`);
   }
 
   console.log(`updated ${path.relative(ROOT, FIXTURES_PATH)}`);

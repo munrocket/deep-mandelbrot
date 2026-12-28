@@ -19,7 +19,9 @@ import {
 } from './workerCodec.js';
 
 const WORKER_URL = '/build/cpu.worker.js';
-const MAX_BUFFER_CACHE = 6;
+// Worker preparedCache only holds 1 active view; keeping >2 old multi-MB buffers
+// pinned on the main thread causes mobile OOM during deep coarse escape-tail iteration tuner hops.
+const MAX_BUFFER_CACHE = 2;
 const DEFAULT_PREEMPT_MS = 60;
 
 export class WorkerAbortError extends Error {

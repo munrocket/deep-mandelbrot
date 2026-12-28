@@ -5,7 +5,8 @@
  * Uses jampary `Real(spec)` + `csqrAdd(spec)` across all scales (`'f64'` at
  * shallow scales, wide `Real` at deep scales).
  */
-import { Real, clone, csqrAdd } from 'jampary';
+import { Real, clone } from 'jampary';
+import { csqrAdd } from 'jampary/mandel';
 import {
   realFrom, cameraSpec, digitsForScale, negLog10Abs, toNumber,
 } from './scale.js';

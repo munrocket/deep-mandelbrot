@@ -8,7 +8,10 @@ test/screenshots/*
 # e2e / bla recapture scratch; removed at start, finish, and Ctrl-C
 test/.tmp/
 .gpu-history*
-# LaTeX paper build output (docs/bqa-paper.tex is tracked)
-docs/bqa-paper.pdf
+# LaTeX paper build output
 docs/bqa-paper.aux
 docs/bqa-paper.log
+# Submodule local dependencies & build caches
+third_party/*/node_modules/
+third_party/*/.rpt2_cache/
+third_party/*/test/wasm/.build/

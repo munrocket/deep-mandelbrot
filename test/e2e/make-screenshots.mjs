@@ -22,8 +22,10 @@
  * Chrome capture uses --enable-webgpu-developer-features (GPU timestamps) and
  * cross-origin isolation (5µs performance.now()).
  */
+import { execFileSync } from 'child_process';
 import fs from 'fs';
 import https from 'https';
+import os from 'os';
 import path from 'path';
 import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
@@ -238,7 +240,47 @@ async function enablePreciseJsTimers(context) {
   });
 }
 
+/**
+ * When x86_64 Node runs under Rosetta 2 on Apple Silicon, Playwright's default
+ * `channel: 'chrome'` inherits the x86_64 slice of universal Google Chrome,
+ * triggering a ~150x Rosetta 2 V8 JIT slowdown in freshly spawned Web Workers.
+ * Launch Chrome's native arm64 slice via a tiny `arch -arm64` wrapper instead.
+ */
+function nativeArm64ChromeWrapper() {
+  if (process.platform !== 'darwin' || process.arch !== 'x64') return null;
+  const chromeBin = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  if (!fs.existsSync(chromeBin)) return null;
+  try {
+    const translated = execFileSync('sysctl', ['-n', 'sysctl.proc_translated'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (translated !== '1') return null;
+    const wrapper = path.join(os.tmpdir(), 'deep-mandelbrot-chrome-arm64.sh');
+    const script = `#!/bin/sh\nexec arch -arm64 "${chromeBin}" "$@"\n`;
+    if (!fs.existsSync(wrapper) || fs.readFileSync(wrapper, 'utf8') !== script) {
+      fs.writeFileSync(wrapper, script, { mode: 0o755 });
+    }
+    return wrapper;
+  } catch {
+    return null;
+  }
+}
+
 async function launchChrome() {
+  const arm64Wrapper = nativeArm64ChromeWrapper();
+  if (arm64Wrapper) {
+    try {
+      return await chromium.launch({
+        executablePath: arm64Wrapper,
+        headless: !HEADED,
+        ignoreDefaultArgs: ['--enable-automation'],
+        args: CHROME_ARGS,
+      });
+    } catch {
+      // Fall through to standard channel launch.
+    }
+  }
   try {
     return await chromium.launch({
       channel: 'chrome',
@@ -539,18 +581,68 @@ async function captureOne(session, fixture, algo) {
   };
 }
 
-/** Fixture-list order, then any leftover ids. */
+/** Fixture-list order, then any leftover ids (keeping _meta first). */
 function sortTimings(timings) {
   const order = new Map(allFixtures.map((f, i) => [f.id, i]));
   const sorted = {};
-  const ids = Object.keys(timings).sort((a, b) => {
-    const ia = order.has(a) ? order.get(a) : Number.POSITIVE_INFINITY;
-    const ib = order.has(b) ? order.get(b) : Number.POSITIVE_INFINITY;
-    if (ia !== ib) return ia - ib;
-    return a < b ? -1 : a > b ? 1 : 0;
-  });
+  if (timings._meta) sorted._meta = timings._meta;
+  const ids = Object.keys(timings)
+    .filter((id) => id !== '_meta')
+    .sort((a, b) => {
+      const ia = order.has(a) ? order.get(a) : Number.POSITIVE_INFINITY;
+      const ib = order.has(b) ? order.get(b) : Number.POSITIVE_INFINITY;
+      if (ia !== ib) return ia - ib;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
   for (const id of ids) sorted[id] = timings[id];
   return sorted;
+}
+
+function gitMeta() {
+  let commit = null;
+  try {
+    commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim() || null;
+  } catch {
+    commit = null;
+  }
+
+  let uncommittedFiles = null;
+  try {
+    const out = execFileSync('git', ['status', '--porcelain', '-uall'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const timingsRel = path.relative(ROOT, TIMINGS_PATH).split(path.sep).join('/');
+    const files = out
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => {
+        const p = line.slice(3).trim().replace(/^"(.*)"$/, '$1');
+        const arrow = p.indexOf(' -> ');
+        return arrow >= 0 ? p.slice(arrow + 4).replace(/^"(.*)"$/, '$1') : p;
+      })
+      .filter((p) => p !== timingsRel);
+    uncommittedFiles = files.length;
+  } catch {
+    uncommittedFiles = null;
+  }
+
+  return { commit, uncommittedFiles };
+}
+
+function formatMetaNote(meta) {
+  if (!meta) return '';
+  const parts = [];
+  if (meta.commit) parts.push(`commit ${meta.commit}`);
+  if (meta.uncommittedFiles != null) {
+    parts.push(`${meta.uncommittedFiles} uncommitted file${meta.uncommittedFiles === 1 ? '' : 's'}`);
+  }
+  return parts.length ? ` (${parts.join(', ')})` : '';
 }
 
 function loadTimings() {
@@ -710,7 +802,8 @@ function reportTimingDelta(results) {
 
 /** Write one capture's cpu/gpu/gpuTimestamp rows without touching timings.json. */
 function writeTimingDump(results, dumpPath) {
-  const out = {};
+  const meta = gitMeta();
+  const out = { _meta: meta };
   for (const r of results) {
     const algo = String(r.algo || '').toUpperCase() || 'AUTO';
     const row = {
@@ -727,12 +820,14 @@ function writeTimingDump(results, dumpPath) {
   }
   const abs = path.resolve(ROOT, dumpPath);
   fs.writeFileSync(abs, JSON.stringify(out, null, 2) + '\n');
-  console.log(`  dump: ${path.relative(ROOT, abs)}`);
+  console.log(`  dump: ${path.relative(ROOT, abs)}${formatMetaNote(meta)}`);
 }
 
 /** Merge captures into timings.json (includes failed flats for diagnosis). */
 function writeTimings(results) {
   const timings = loadTimings();
+  const meta = gitMeta();
+  timings._meta = meta;
   for (const r of results) {
     const { scale: _oldScale, ...rest } = timings[r.id] || {};
     const scale = timingScale(r.id, r.scale);
@@ -766,7 +861,7 @@ function writeTimings(results) {
   }
   const sorted = sortTimings(timings);
   fs.writeFileSync(TIMINGS_PATH, JSON.stringify(sorted, null, 2) + '\n');
-  console.log(`  timings: ${path.relative(ROOT, TIMINGS_PATH)}`);
+  console.log(`  timings: ${path.relative(ROOT, TIMINGS_PATH)}${formatMetaNote(meta)}`);
 }
 
 /** Fill JSON "algo" from the live render of each raw fixture URL. Leave `url` unchanged. */

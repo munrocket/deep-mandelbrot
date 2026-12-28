@@ -9,7 +9,8 @@
  * All orbit and derivative calculations use jampary's `Real(spec)` + `csqrAdd(spec)`
  * across every precision tier (`'f64'`, `'f64x2'`, `'f64x3'`, `'f64x4'`, `'fixed'`).
  */
-import { Real, clone, csqrAdd } from 'jampary';
+import { Real, clone } from 'jampary';
+import { csqrAdd } from 'jampary/mandel';
 import { realFrom, cameraSpec, digitsForScale, toNumber } from './scale.js';
 import { itersForScale } from './reference.js';
 

@@ -64,11 +64,12 @@ Needs a browser with [WebGPU](https://developer.mozilla.org/en-US/docs/Web/API/W
 ## Roadmap
 
 - [x] WebGPU rendering
-- [x] Auto iter count and precision
-- [x] Perturbation theory, bivariate approximation (BQA/BLA)
+- [x] Perturbation theory (PT), bivariate linear approximation (BLA)
 - [x] Scouts with periodic nucleus detection
-- [x] jampary reference orbits
 - [x] Progressive renderer and interior optimization
+- [x] Own arbitrary precision library (Jampary)
+- [x] Own reduced bivariate quadratic approximation (BQA)
+- [x] Coarse iteration tuner
 - [x] Hitchhiker's guide
 - [ ] Better coloring
 - [ ] Update og images

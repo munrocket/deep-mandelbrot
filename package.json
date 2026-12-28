@@ -20,7 +20,7 @@
     "test:cpu": "node --experimental-detect-module test/cpu/check-screenshots.mjs"
   },
   "dependencies": {
-    "jampary": "^1.0.5",
+    "jampary": "file:./third_party/jampary",
     "sirv-cli": "^0.4.4"
   },
   "devDependencies": {

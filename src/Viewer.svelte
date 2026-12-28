@@ -5,8 +5,8 @@
     digitsForScale, toNumber, negLog10Abs,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep, originInView,
     autoAlgoForView, shouldAutoTinyZ, viewHalfExtent,
+    initialProbeBudget, analyzeCoarseEscape, MAX_AUTO_ITERS, MAX_REFINE_HOPS,
   } from './deepzoom/index.js';
-  import { itersForScale } from './deepzoom/reference.js';
   import { AUTOPILOT_LOG_STEP, sampleItersForAutopilot } from './deepzoom/autopilot.js';
   import { createCpuWorkerClient, WorkerAbortError, isWorkerAbortError } from './deepzoom/cpuWorkerClient.js';
   import { realFrom, cameraSpec, frexp, deltaDivScale } from './deepzoom/scale.js';
@@ -176,8 +176,20 @@
     // Runtime cap learned if WebGPU rejects a BQA buffer allocation despite device.limits.
     let gpuBqaByteCap = 0;
     function algoBudgetOpts() {
+      const storageLimit = renderer ? (renderer.storageLimit || 0) : 0;
+      // Respect actual hardware memory limits (WebGPU storage limit + deviceMemory RAM hint
+      // when reported by the browser) rather than hardcoding device-type caps.
+      const devMemGb = (typeof navigator !== 'undefined' && Number(navigator.deviceMemory) > 0)
+        ? Number(navigator.deviceMemory)
+        : 0;
+      const ramTableCap = devMemGb > 0
+        ? Math.floor(devMemGb * 1024 * 1024 * 1024 * 0.03)
+        : 0;
+      const maxStorageBytes = storageLimit > 0 && ramTableCap > 0
+        ? Math.min(storageLimit, ramTableCap)
+        : (storageLimit || ramTableCap);
       return {
-        maxStorageBytes: renderer ? (renderer.storageLimit || 0) : 0,
+        maxStorageBytes,
         bqaByteCap: gpuBqaByteCap,
       };
     }
@@ -250,6 +262,8 @@
     let lastDrawnKey = '';
     /** Previous committed |hx| for zoom-in detection (NaN until first draw). */
     let prevHx = NaN;
+    /** Exact -log10(|hx|) of the last committed/calibrated view (never underflows below 1e-308). */
+    let prevLog10Hx = NaN;
     /** Scale ratio below this ⇒ zoom-in: seed scout from view center (match reload). */
     const ZOOM_IN_RATIO = 0.85;
 
@@ -335,15 +349,27 @@
       return Math.max(MIN_DIGITS, Math.min(MAX_DIGITS, autoDigitsFor(hx)));
     }
 
+    const ZOOM_LOG10_EPS = -Math.log10(ZOOM_IN_RATIO);
+
     function zoomInFromPrev(snap) {
+      const lgNow = negLog10Abs(snap.hx);
+      if (Number.isFinite(prevLog10Hx) && lgNow != null && Number.isFinite(lgNow)) {
+        return (lgNow - prevLog10Hx) > ZOOM_LOG10_EPS;
+      }
       const hxNow = Math.abs(toNumber(snap.hx));
       return Number.isFinite(prevHx) && prevHx > 0 && Number.isFinite(hxNow)
         && hxNow > 0 && (hxNow / prevHx) < ZOOM_IN_RATIO;
     }
 
-    /** Memoized autoIterations result to avoid double probing between previewBudget() and draw(). */
-    const autoBudgetCache = { key: '', value: MIN_ITERS };
-    let previewBudgetGen = 0;
+    function zoomOutFromPrev(snap) {
+      const lgNow = negLog10Abs(snap.hx);
+      if (Number.isFinite(prevLog10Hx) && lgNow != null && Number.isFinite(lgNow)) {
+        return (prevLog10Hx - lgNow) > ZOOM_LOG10_EPS;
+      }
+      const hxNow = Math.abs(toNumber(snap.hx));
+      return Number.isFinite(prevHx) && prevHx > 0 && Number.isFinite(hxNow)
+        && hxNow > 0 && (hxNow / prevHx) > (1 / ZOOM_IN_RATIO);
+    }
 
     function finalizeBudget(autoBase, sameView) {
       let imax;
@@ -360,18 +386,27 @@
       return { autoBase, imax, hashItersThisDraw, sameView };
     }
 
-    /** Fast O(1) synchronous budget floor (used immediately during pan/zoom/deep views). */
-    function fastFloorBudget(snap, seedIters, peakHint) {
-      const floor = itersForScale(snap.hx, { minIters: MIN_ITERS, pixels: digitPixels() });
-      let n = Math.max(MIN_ITERS, floor, seedIters);
-      if (peakHint > 0 && Number.isFinite(peakHint)) {
-        n = Math.max(n, Math.floor(peakHint * 1.25));
-      }
-      return Math.max(MIN_ITERS, Math.floor(n));
+    /**
+     * Fast O(1) initial probe budget before the coarse escape-tail iteration tuner calibrates
+     * exact minimal N* from the stride-16 GPU coarse pass.
+     */
+    function seedBudgetForView(snap, peakHint) {
+      const hasPrev = Number.isFinite(prevLog10Hx) || (Number.isFinite(prevHx) && prevHx > 0);
+      const zoomOut = hasPrev && zoomOutFromPrev(snap);
+      const prior = Math.max(committedAuto || 0, zoomOut ? 0 : (prevAuto || 0));
+      const seedIters = (hasPrev && prior > 0) ? prior : 0;
+      return initialProbeBudget(snap.hx, {
+        minIters: MIN_ITERS,
+        maxIters: MAX_AUTO_ITERS,
+        pixels: digitPixels(),
+        seedIters,
+        zoomOut,
+        peakHint,
+      });
     }
 
-    /** Iteration budget for a view: auto heuristic × user mult, or a hash/export pin. */
-    async function computeBudgetAsync(snap, { reuseSameView = false, gen = drawGen } = {}) {
+    /** Iteration budget for a view: O(1) coarse escape-tail iteration tuner probe seed × user mult, or hash/export pin. */
+    function computeBudget(snap, { reuseSameView = false } = {}) {
       const key = aimKey(snap);
       const sameView = !!(reuseSameView && cachedOrigin && cachedAimKey === key);
       let autoBase = prevAuto;
@@ -379,27 +414,7 @@
         const peakHint = pendingWinner && pendingWinner.maxIter > 0
           ? pendingWinner.maxIter
           : 0;
-        const pixels = digitPixels();
-        const seedIters = zoomInFromPrev(snap) ? committedAuto : 0;
-        const cacheKey = `${key}|${pixels}|${seedIters}|${peakHint}`;
-        if (autoBudgetCache.key === cacheKey) {
-          autoBase = autoBudgetCache.value;
-        } else {
-          const hxN = Math.abs(toNumber(snap.hx));
-          if (!(hxN > 1e-12)) {
-            autoBase = fastFloorBudget(snap, seedIters, peakHint);
-          } else {
-            autoBase = await cpuWorker.autoIterations(snap, committedAuto, {
-              minIters: MIN_ITERS,
-              grid: 8,
-              pixels,
-              seedIters,
-              peakHint,
-            }, { isStale: () => dead || gen !== drawGen });
-          }
-          autoBudgetCache.key = cacheKey;
-          autoBudgetCache.value = autoBase;
-        }
+        autoBase = seedBudgetForView(snap, peakHint);
       }
       return finalizeBudget(autoBase, sameView);
     }
@@ -417,48 +432,16 @@
     }
 
     /**
-     * Show the new budget as soon as the aim changes. Draw still commits the
-     * finished-frame value; this keeps footer/URL from sitting on the old count
-     * while a zoom-out orbit is still computing.
+     * Show the initial probe budget immediately on aim change; the coarse escape-tail
+     * iteration tuner then updates showIters to the exact minimal N* right after stride-16 lands.
      */
     function previewBudget() {
       if (exportLognu) return;
       const ratio = viewAspect();
       const snap = snapshotAim(aim);
       snap.hy = clone(realFrom(snap.hx, cameraSpec(snap.hx, currentDigits(snap.hx)))).divNumber(ratio);
-      const key = aimKey(snap);
       const peakHint = pendingWinner && pendingWinner.maxIter > 0 ? pendingWinner.maxIter : 0;
-      const pixels = digitPixels();
-      const seedIters = zoomInFromPrev(snap) ? committedAuto : 0;
-      const cacheKey = `${key}|${pixels}|${seedIters}|${peakHint}`;
-      if (autoBudgetCache.key === cacheKey) {
-        applyPreviewBudget(snap, autoBudgetCache.value);
-        return;
-      }
-      const floorBase = fastFloorBudget(snap, seedIters, peakHint);
-      applyPreviewBudget(snap, floorBase);
-
-      const hxN = Math.abs(toNumber(snap.hx));
-      if (!(hxN > 1e-12)) {
-        autoBudgetCache.key = cacheKey;
-        autoBudgetCache.value = floorBase;
-        return;
-      }
-      const pGen = ++previewBudgetGen;
-      cpuWorker.autoIterations(snap, committedAuto, {
-        minIters: MIN_ITERS,
-        grid: 8,
-        pixels,
-        seedIters,
-        peakHint,
-      }, { isStale: () => dead || pGen !== previewBudgetGen }).then((autoBase) => {
-        if (dead || pGen !== previewBudgetGen) return;
-        autoBudgetCache.key = cacheKey;
-        autoBudgetCache.value = autoBase;
-        applyPreviewBudget(snap, autoBase);
-      }).catch((err) => {
-        if (!isWorkerAbortError(err)) console.warn('autoIterations worker error:', err);
-      });
+      applyPreviewBudget(snap, seedBudgetForView(snap, peakHint));
     }
 
     /**
@@ -678,6 +661,7 @@
       cpuWorker.clearCache();
       searchProbes = [];
       prevHx = NaN;
+      prevLog10Hx = NaN;
     }
 
     /** GPU center/size. Sub-f64 views are already in units of σ. */
@@ -1648,13 +1632,26 @@
      * Export captures store the stride-1 timestamp-query duration on lastStepGpuTimestampMs.
      */
     let lastStepGpuTimestampMs = null;
-    async function gpuProgressive(prepared, imax, viewAim, gen, reuseEscaped = false) {
-      const frame = {
-        rotor: [Math.sin(viewAim.phi || 0), Math.cos(viewAim.phi || 0)],
-        ...computeFrameAim(prepared.view),
-        imax,
-        orbit: prepared.orbit,
-        blaBuffer: prepared.blaBuffer,
+    async function gpuProgressive(
+      prepared,
+      imax,
+      viewAim,
+      gen,
+      reuseEscaped = false,
+      calOpts = null,
+    ) {
+      let curPrepared = prepared;
+      let curAutoBase = calOpts ? calOpts.autoBase : imax;
+      let curImax = imax;
+      let extraCpuMs = 0;
+      const autoCalibrate = !!(calOpts && calOpts.enabled && renderer.readCoarse16);
+      const rotor = [Math.sin(viewAim.phi || 0), Math.cos(viewAim.phi || 0)];
+      let frame = {
+        rotor,
+        ...computeFrameAim(curPrepared.view),
+        imax: curImax,
+        orbit: curPrepared.orbit,
+        blaBuffer: curPrepared.blaBuffer,
         squareRadius: 65536.0,
         fgpu: fgpuForce,
       };
@@ -1681,7 +1678,7 @@
       // Pre-compile the exact single compute pipeline needed outside GPU pass timing.
       if (renderer.ensurePipelineForFrame) {
         await renderer.ensurePipelineForFrame(frame, { stride: 16 });
-        if (!stillCurrent()) return -1;
+        if (!stillCurrent()) return null;
       }
 
       // Tiled submits (computePassAsync): cancel can land between strips, and
@@ -1735,7 +1732,6 @@
         } else {
           coarseAim = bakedViewAim;
         }
-        // Only yield an animation frame after slower coarse passes so fast
         if (deviceLostMarked || (renderer && renderer.lost)) {
           syncDeviceLost();
           return -1;
@@ -1753,7 +1749,204 @@
         reusePrev: false,
         skipInterior: false,
         reuseEscaped,
-      }) < 0) return -1;
+      }) < 0) return null;
+
+      // Coarse escape-tail iteration tuner on coarse_16.
+      // Converges to the minimal visually sufficient N* before running stride 4 & 1.
+      if (autoCalibrate) {
+        let probeN = curImax;
+        let resolvedAuto = curAutoBase;
+        let usedProbeTable = false;
+        for (let hop = 0; hop < MAX_REFINE_HOPS; hop++) {
+          const coarse = await renderer.readCoarse16();
+          if (!stillCurrent() || !coarse) return null;
+          const res = analyzeCoarseEscape(coarse, probeN, {
+            minIters: MIN_ITERS,
+            maxIters: MAX_AUTO_ITERS,
+            refMeta: curPrepared.refMeta || null,
+            hop,
+          });
+          if (res.status === 'shrink' || res.status === 'all-black-interior') {
+            resolvedAuto = res.targetN;
+            break;
+          }
+          if (res.status === 'ok') {
+            resolvedAuto = res.targetN > 0 ? res.targetN : probeN;
+            break;
+          }
+          // res.status === 'grow'
+          const nextProbe = Math.max(MIN_ITERS, Math.min(MAX_AUTO_ITERS, Math.floor(res.targetN)));
+          if (nextProbe <= probeN) {
+            resolvedAuto = probeN;
+            break;
+          }
+          probeN = nextProbe;
+          resolvedAuto = nextProbe;
+          // Persist exceeded budget immediately so a mid-render zoom-in never resets
+          // back down to the antenna lower bound.
+          if (nextProbe > committedAuto) {
+            committedAuto = nextProbe;
+            const lgProbe = negLog10Abs(viewAim.hx);
+            if (lgProbe != null && Number.isFinite(lgProbe)) prevLog10Hx = lgProbe;
+          }
+          showIters = Math.max(MIN_ITERS, Math.round(resolvedAuto * itersMult));
+
+          if (!lockAlgo && !algoPinned) {
+            const nextAlgo = autoAlgoForView(viewAim.hx, probeN, algoBudgetOpts());
+            if (nextAlgo !== showAlgo) showAlgo = nextAlgo;
+          }
+
+          const meta = curPrepared.refMeta || null;
+          const isPeriodic = !!(meta && meta.periodic);
+          const isEscaped = !!(meta && meta.escaped && !isPeriodic);
+          // Re-center onto the deepest interior black blob whenever growing past an
+          // already-escaped reference (re-running the same escaped center can't extend M).
+          const needReCenter = !!(
+            isEscaped
+            && probeN > meta.M * 1.15
+            && res.bestBlackIdx >= 0
+          );
+          // On tiny probes (<= 16k), PT runs coarse-16 in < 2 ms without building a table.
+          // Above 16k, use showAlgo directly (avoiding BLA→BQA double builds) and enable
+          // periodic nucleus search once probeN >= 65536 so minibrots lock to M = P (~5k–30k)!
+          const probeFastOpts = !lockAlgo && !algoPinned && probeN <= 16384
+            ? { algo: 'PT', algoPinned: true }
+            : null;
+          const probeFastAlgo = probeFastOpts ? probeFastOpts.algo : showAlgo;
+          const needPrep = needReCenter
+            || (!isPeriodic && !isEscaped && (!meta || meta.M < probeN))
+            || (!lockAlgo && !algoPinned && curPrepared.algo !== probeFastAlgo);
+
+          if (needPrep) {
+            let nextOrigin = curPrepared.origin;
+            if (needReCenter) {
+              const rec = originFromScoutPixel(
+                res.bestBlackIdx,
+                coarse.width,
+                coarse.height,
+                curPrepared.origin,
+                curPrepared.view,
+                viewAim.phi || 0,
+                calOpts.dig,
+                probeN,
+              );
+              nextOrigin = { x: realFrom(rec.x), y: realFrom(rec.y) };
+            }
+            const tExt0 = performance.now();
+            const tryNuc = probeN >= 65536 ? probeN : 0;
+            const nextPrep = await prepareForOrigin(
+              nextOrigin,
+              probeN,
+              calOpts.dig,
+              viewAim,
+              tryNuc,
+              probeFastOpts,
+              gen,
+            );
+            if (!stillCurrent() || !nextPrep) return null;
+            extraCpuMs += performance.now() - tExt0;
+            curPrepared = nextPrep;
+            usedProbeTable = !!probeFastOpts;
+            if (!probeFastOpts && !lockAlgo && !algoPinned && curPrepared.algo && curPrepared.algo !== showAlgo) {
+              showAlgo = curPrepared.algo;
+            }
+            // Phase 1 escape anchor: if extended reference escaped well below probeN,
+            // tighten right to 1.4× ref.M so we never overshoot deep fast exteriors.
+            const nm = curPrepared.refMeta;
+            if (nm && nm.escaped && !nm.periodic && !needReCenter && nm.M * 1.6 < probeN) {
+              probeN = Math.max(MIN_ITERS, Math.ceil(nm.M * 1.4));
+              resolvedAuto = probeN;
+              showIters = Math.max(MIN_ITERS, Math.round(resolvedAuto * itersMult));
+            }
+            frame = {
+              rotor,
+              ...computeFrameAim(curPrepared.view),
+              imax: probeN,
+              orbit: curPrepared.orbit,
+              blaBuffer: curPrepared.blaBuffer,
+              squareRadius: 65536.0,
+              fgpu: fgpuForce,
+            };
+            if (renderer.ensurePipelineForFrame) {
+              await renderer.ensurePipelineForFrame(frame, { stride: 16 });
+              if (!stillCurrent()) return null;
+            }
+          } else {
+            frame = { ...frame, imax: probeN };
+          }
+
+          showTiming = formatTiming((calOpts.baseCpuMs || 0) + extraCpuMs, null);
+          if (await runStride(16, {
+            stride: 16,
+            reusePrev: false,
+            skipInterior: false,
+            reuseEscaped: false,
+          }) < 0) return null;
+        }
+
+        curAutoBase = Math.max(MIN_ITERS, Math.floor(resolvedAuto));
+        curImax = Math.max(MIN_ITERS, Math.round(curAutoBase * itersMult));
+        // Commit calibrated budget as soon as stride-16 converges so subsequent zoom-ins
+        // start from curAutoBase even if the user zooms before stride-1 finishes.
+        committedAuto = curAutoBase;
+        prevAuto = curAutoBase;
+        const lgCal = negLog10Abs(viewAim.hx);
+        if (lgCal != null && Number.isFinite(lgCal)) prevLog10Hx = lgCal;
+        const hxCal = Math.abs(toNumber(viewAim.hx));
+        if (Number.isFinite(hxCal) && hxCal > 0) prevHx = hxCal;
+        if (!lockAlgo && !algoPinned) {
+          const finalAlgo = autoAlgoForView(viewAim.hx, curImax, algoBudgetOpts());
+          if (finalAlgo !== showAlgo) showAlgo = finalAlgo;
+        }
+        // Build the final BQA/BLA skip table once at exact curImax (reusing the cached
+        // reference orbit in 0ms), or extend once if itersMult > 1 pushed past probeN.
+        const finalMeta = curPrepared.refMeta || null;
+        const needFinalExtend = curImax > probeN
+          && finalMeta && !finalMeta.periodic && !finalMeta.escaped && finalMeta.M < curImax;
+        const needFinalTable = curPrepared.algo !== showAlgo || usedProbeTable;
+        if (needFinalExtend || needFinalTable) {
+          const tExt0 = performance.now();
+          const nextPrep = await prepareForOrigin(
+            curPrepared.origin,
+            curImax,
+            calOpts.dig,
+            viewAim,
+            exportLognu ? curImax : 0,
+            null,
+            gen,
+          );
+          if (!stillCurrent() || !nextPrep) return null;
+          extraCpuMs += performance.now() - tExt0;
+          curPrepared = nextPrep;
+          if (!lockAlgo && !algoPinned && curPrepared.algo && curPrepared.algo !== showAlgo) {
+            showAlgo = curPrepared.algo;
+          }
+          frame = {
+            rotor,
+            ...computeFrameAim(curPrepared.view),
+            imax: curImax,
+            orbit: curPrepared.orbit,
+            blaBuffer: curPrepared.blaBuffer,
+            squareRadius: 65536.0,
+            fgpu: fgpuForce,
+          };
+          if (renderer.ensurePipelineForFrame) {
+            await renderer.ensurePipelineForFrame(frame, { stride: curImax > probeN ? 16 : 4 });
+            if (!stillCurrent()) return null;
+          }
+        } else {
+          frame = { ...frame, imax: curImax };
+        }
+        if (curImax > probeN) {
+          if (await runStride(16, {
+            stride: 16,
+            reusePrev: false,
+            skipInterior: false,
+            reuseEscaped: false,
+          }) < 0) return null;
+        }
+        showIters = curImax;
+      }
 
       // Mobile tap storms: stay at coarse until aim has been stable ~120ms so
       // we never enqueue stride 4/1 back-to-back while the user keeps zooming.
@@ -1762,9 +1955,9 @@
         const wait = SETTLE_MS - (performance.now() - aimStableSince);
         if (wait > 0) {
           await new Promise((r) => setTimeout(r, wait));
-          if (!stillCurrent()) return -1;
+          if (!stillCurrent()) return null;
           // Still dirty after settle — bail; finally will restart for latest aim.
-          if (needsDraw || gen !== drawGen) return -1;
+          if (needsDraw || gen !== drawGen) return null;
         }
       }
 
@@ -1773,14 +1966,14 @@
         reusePrev: true,
         skipInterior,
         reuseEscaped,
-      }) < 0) return -1;
+      }) < 0) return null;
 
       if (isCompactTimingUi() && !exportLognu) {
         const wait = SETTLE_MS - (performance.now() - aimStableSince);
         if (wait > 0) {
           await new Promise((r) => setTimeout(r, wait));
-          if (!stillCurrent()) return -1;
-          if (needsDraw || gen !== drawGen) return -1;
+          if (!stillCurrent()) return null;
+          if (needsDraw || gen !== drawGen) return null;
         }
       }
 
@@ -1789,9 +1982,15 @@
         reusePrev: true,
         skipInterior,
         reuseEscaped,
-      }) < 0) return -1;
+      }) < 0) return null;
 
-      return totalPassMs;
+      return {
+        totalPassMs,
+        prepared: curPrepared,
+        autoBase: curAutoBase,
+        imax: curImax,
+        extraCpuMs,
+      };
     }
 
     async function draw() {
@@ -1822,11 +2021,12 @@
 
       const key = aimKey(snap);
       // Export (`?export=lognu`): hash iters exactly so fixtures stay reproducible.
-      // Interactive: apply user mult; on hash load use exact iters once and set
-      // magnifier = hashIters / auto so later +/- stay relative to the heuristic.
-      const budget = await computeBudgetAsync(snap, { reuseSameView: true, gen });
+      // Interactive: O(1) probe seed → coarse escape-tail iteration tuner calibrates exact minimal N* on stride-16.
+      const budget = computeBudget(snap, { reuseSameView: true });
       if (dead || gen !== drawGen) return;
-      const { autoBase, imax, hashItersThisDraw, sameView } = budget;
+      let { autoBase, imax } = budget;
+      const { hashItersThisDraw, sameView } = budget;
+      const autoCalibrate = !sameView && exportItersExact == null && hashItersThisDraw == null;
       // Automatic scientific shader routing (PT / BQA / BLA); skipped when hash algo= pins.
       if (!lockAlgo && !algoPinned) {
         const nextAlgo = autoAlgoForView(snap.hx, imax, algoBudgetOpts());
@@ -1899,6 +2099,20 @@
         if (!lockAlgo && !algoPinned && preparedSnap.algo && preparedSnap.algo !== showAlgo) {
           showAlgo = preparedSnap.algo;
         }
+        // Phase 1 escape anchor: if the center reference orbit escaped well below the
+        // initial probe budget, tighten probe budget before stride-16 (stride-16 will
+        // refine further to exact minimal N* or grow if a corner is deeper).
+        if (
+          autoCalibrate
+          && preparedSnap.refMeta
+          && preparedSnap.refMeta.escaped
+          && !preparedSnap.refMeta.periodic
+          && preparedSnap.refMeta.M * 2 < imax
+        ) {
+          autoBase = Math.max(MIN_ITERS, Math.ceil(preparedSnap.refMeta.M * 2));
+          imax = Math.max(MIN_ITERS, Math.round(autoBase * itersMult));
+          showIters = imax;
+        }
         cpuMs = sameView ? 0 : (performance.now() - tCpu0);
         // Scout/CPU done — show cpu only until the last progressive lands.
         showTiming = formatTiming(cpuMs, null);
@@ -1907,8 +2121,10 @@
           await yieldFrame();
         }
 
+        const calOpts = { enabled: autoCalibrate, autoBase, dig, baseCpuMs: cpuMs };
+        let progRes = null;
         try {
-          gpuMs = await gpuProgressive(preparedSnap, imax, snap, gen, refineEscaped);
+          progRes = await gpuProgressive(preparedSnap, imax, snap, gen, refineEscaped, calOpts);
         } catch (gpuErr) {
           if (
             isGpuStorageError(gpuErr)
@@ -1940,16 +2156,28 @@
               showAlgo = preparedSnap.algo;
             }
             showTiming = formatTiming(cpuMs, null);
-            gpuMs = await gpuProgressive(preparedSnap, imax, snap, gen, refineEscaped);
+            progRes = await gpuProgressive(
+              preparedSnap,
+              imax,
+              snap,
+              gen,
+              refineEscaped,
+              { ...calOpts, baseCpuMs: cpuMs },
+            );
           } else {
             throw gpuErr;
           }
         }
         // Cancelled by a newer gesture/draw — do not reschedule (that raced pan and
         // inflated iters / broke the second pan).
-        if (syncDeviceLost() || gpuMs < 0 || dead || gen !== drawGen) {
+        if (syncDeviceLost() || !progRes || progRes.totalPassMs < 0 || dead || gen !== drawGen) {
           return;
         }
+        gpuMs = progRes.totalPassMs;
+        preparedSnap = progRes.prepared;
+        autoBase = progRes.autoBase;
+        imax = progRes.imax;
+        cpuMs += progRes.extraCpuMs || 0;
 
         screenReady = true;
         screenImax = imax;
@@ -1976,19 +2204,17 @@
         }
         const hxCommitted = Math.abs(toNumber(snap.hx));
         if (Number.isFinite(hxCommitted) && hxCommitted > 0) prevHx = hxCommitted;
-        // Finished frame is the committed auto seed for the next zoom-in.
-        if (!sameView) {
+        const lgCommitted = negLog10Abs(snap.hx);
+        if (lgCommitted != null && Number.isFinite(lgCommitted)) prevLog10Hx = lgCommitted;
+        // Finished frame is the committed auto seed for the next move.
+        if (hashItersThisDraw != null) {
+          prevAuto = hashItersThisDraw;
+          committedAuto = hashItersThisDraw;
+          itersMult = ITERS_MULT_DEFAULT;
+          pendingHashIters = null;
+        } else if (!sameView) {
           prevAuto = autoBase;
           committedAuto = autoBase;
-        }
-        if (hashItersThisDraw != null) {
-          if (autoBase > 0) {
-            const raw = hashItersThisDraw / autoBase;
-            const lo = Math.pow(ITER_STEP, -24);
-            const hi = Math.pow(ITER_STEP, 40);
-            itersMult = Math.max(lo, Math.min(hi, raw));
-          }
-          pendingHashIters = null;
         }
         prevIters = imax;
         showIters = imax;
@@ -3103,6 +3329,7 @@
       screenImax = 0;
       firstFrame = true;
       prevHx = NaN;
+      prevLog10Hx = NaN;
       beginAimTransition(aim, prevLiveAim);
       syncLocLabels(aim, true);
       (async () => {

@@ -364,7 +364,7 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
     select(u_ang, 0.0, interior),
     exit,
     select(v_pot, 0.0, interior),
-    0.0,
+    select(lognu, 0.0, interior),
   )));
 `,
     present: COMMON + /* wgsl */ `

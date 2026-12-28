@@ -8,7 +8,8 @@
  * All precision tiers ('f64', 'f64x2', 'f64x3', 'f64x4', 'fixed') are dispatched
  * natively by jampary's `Real(spec)` and `csqrAdd(spec)`.
  */
-import { Real, csqrAdd, clone } from 'jampary';
+import { Real, clone } from 'jampary';
+import { csqrAdd, mandelOrbit, mandelNewtonEval } from 'jampary/mandel';
 import {
   digitsForScale, negLog10Abs, toNumber, realFrom,
 } from './scale.js';
@@ -180,29 +181,81 @@ function initOrbitState(Cx, Cy, digits) {
   const zy = clone(cy);
   const step = makeStepper(spec);
   step.seed(zx, zy);
-  return { spec, cx, cy, zx, zy, step };
+  return {
+    spec, cx, cy, zx, zy, step,
+    attracting: false, attractingPeriod: 0,
+  };
 }
 
-function cloneAndStepState(prev) {
+function cloneState(prev) {
   const { spec, cx, cy } = prev;
   const zx = clone(prev.zx);
   const zy = clone(prev.zy);
   const step = makeStepper(spec);
   step.seed(zx, zy);
-  step.advance(zx, zy, cx, cy);
-  return { spec, cx, cy, zx, zy, step };
+  return {
+    spec, cx, cy, zx, zy, step,
+    attracting: !!prev.attracting,
+    attractingPeriod: prev.attractingPeriod || 0,
+  };
 }
 
-function runOrbit(st, Zxa, Zya, start, maxIters, escapeR2, tinyZ, shouldAbort) {
-  const { cx, cy, zx, zy, step } = st;
-  const rawStep = step.step;
-  const { xx, yy, xy } = step;
-  let M = start;
-  let nMax = maxIters;
+/**
+ * Fatou multiplier verification for a candidate cycle period p ending at index `endIdx`:
+ * an orbit is attracting (true interior) iff |∏_{k=0}^{p-1} 2·Z_{endIdx-p+k}| < 1.
+ * Repelling/Misiurewicz orbits have |λ| > 1 and are never falsely marked interior.
+ */
+function verifyAttractingCycle(Zxa, Zya, endIdx, p) {
+  if (!(p >= 1) || endIdx - p < 0 || p > 16384) return false;
+  let logMul = 0;
+  for (let k = endIdx - p + 1; k <= endIdx; k++) {
+    const r2 = Zxa[k] * Zxa[k] + Zya[k] * Zya[k];
+    if (!(r2 > 0)) return true; // superattracting critical cycle (|λ| = 0)
+    logMul += 0.5 * Math.log(4 * r2);
+    if (logMul > 32) return false;
+  }
+  return logMul < -1e-4;
+}
 
+/**
+ * Post-loop attracting-cycle check for shallow views (`spec <= 26`).
+ *
+ * Kept out of the hot orbit loop (zero per-iteration cost) and restricted to
+ * shallow depths where f64 separation `< 1e-13` cannot falsely collide with
+ * an ancestor deep minibrot (at deep zoom, true interiors are already detected
+ * by exact full-precision `findPeriodicNucleus`).
+ */
+function detectShallowAttractingCycle(Zxa, Zya, M, spec) {
+  if (spec > 26 || M < 64) return 0;
+  const end = M - 1;
+  const ex = Zxa[end];
+  const ey = Zya[end];
+  if (ex * ex + ey * ey >= 4) return 0;
+  const maxP = Math.min(4096, end >> 1);
+  for (let p = 1; p <= maxP; p++) {
+    const px = Zxa[end - p];
+    const py = Zya[end - p];
+    if (Math.abs(ex - px) < 1e-13 && Math.abs(ey - py) < 1e-13) {
+      if (
+        end >= 2 * p
+        && Math.abs(px - Zxa[end - 2 * p]) < 1e-10
+        && Math.abs(py - Zya[end - 2 * p]) < 1e-10
+        && verifyAttractingCycle(Zxa, Zya, end, p)
+      ) {
+        return p;
+      }
+    }
+  }
+  return 0;
+}
+
+function runPostBailout(st, Zxa, Zya, start, nMax, tinyZ, shouldAbort) {
+  const { cx, cy, zx, zy, step } = st;
+  let M = start;
+  if (start >= nMax) return { M, tinyZ, aborted: false };
   for (let i = start; i < nMax; i++) {
     if (shouldAbort && (i & 4095) === 0 && shouldAbort()) {
-      return { M, tinyZ, state: st, aborted: true };
+      return { M, tinyZ, aborted: true };
     }
     const zxh = zx.toNumber();
     const zyh = zy.toNumber();
@@ -217,22 +270,62 @@ function runOrbit(st, Zxa, Zya, start, maxIters, escapeR2, tinyZ, shouldAbort) {
       }
     }
     M = i + 1;
-    if (nMax === maxIters) {
-      if (z2 >= escapeR2) {
-        nMax = Math.min(maxIters, i + 1 + POST_BAILOUT);
-        if (i + 1 >= nMax) break;
-        step.advance(zx, zy, cx, cy);
-      } else {
-        if (i + 1 >= nMax) break;
-        // Pre-bailout |z| <= sqrt(escapeR2) << 1e100: skip redundant toNumber + overflow guard.
-        rawStep(zx, zy, xx, yy, xy, cx, cy);
+    if (i + 1 >= nMax) break;
+    step.advance(zx, zy, cx, cy);
+  }
+  return { M, tinyZ, aborted: false };
+}
+
+function runOrbit(st, Zxa, Zya, start, maxIters, escapeR2, tinyZ, shouldAbort) {
+  const { spec, cx, cy, zx, zy, step } = st;
+  const res = mandelOrbit({
+    cx,
+    cy,
+    zx,
+    zy,
+    Zxa,
+    Zya,
+    start,
+    maxIters,
+    escapeR2,
+    tinyR2: TINY_Z_PREFILTER_SQ,
+    onTiny: (i, ozx, ozy) => {
+      const words = encodeTinyZReal(ozx, ozy);
+      if (words) {
+        if (!tinyZ) tinyZ = new Map();
+        tinyZ.set(i, words);
       }
-    } else {
-      if (i + 1 >= nMax) break;
-      step.advance(zx, zy, cx, cy);
+    },
+    shouldAbort,
+    xx: step.xx,
+    yy: step.yy,
+    xy: step.xy,
+    spec,
+  });
+
+  let M = res.M;
+  const escaped = res.escaped;
+  let aborted = res.aborted;
+  if (!aborted && escaped) {
+    const tailMax = Math.min(maxIters, M + POST_BAILOUT);
+    const tail = runPostBailout(st, Zxa, Zya, M, tailMax, tinyZ, shouldAbort);
+    M = tail.M;
+    tinyZ = tail.tinyZ;
+    aborted = tail.aborted;
+  }
+
+  let attracting = !!st.attracting;
+  let attractingPeriod = st.attractingPeriod || 0;
+  if (!aborted && !escaped && !attracting) {
+    const p = detectShallowAttractingCycle(Zxa, Zya, M, spec);
+    if (p > 0) {
+      attracting = true;
+      attractingPeriod = p;
     }
   }
-  return { M, tinyZ, state: st };
+  st.attracting = attracting;
+  st.attractingPeriod = attractingPeriod;
+  return { M, tinyZ, state: st, escaped, attracting, attractingPeriod, aborted };
 }
 
 function stepTolForSpec(spec, viewR) {
@@ -256,36 +349,7 @@ function initNewton(seedOrigin, viewAim, digits, viewR) {
 }
 
 function newtonEval(ctx, p, out, shouldAbort) {
-  const { spec, cx, cy } = ctx;
-  const zx = Real.from(0, spec);
-  const zy = Real.from(0, spec);
-  const step = makeStepper(spec);
-  step.seed(zx, zy);
-  const rawStep = step.step;
-  const { xx, yy, xy } = step;
-  let dzx = 0, dzy = 0, dzExp = 0;
-  for (let i = 0; i < p; i++) {
-    if (shouldAbort && (i & 4095) === 0 && shouldAbort()) return false;
-    const zxh = zx.toNumber();
-    const zyh = zy.toNumber();
-    const add1 = dzExp === 0 ? 1 : (dzExp < 1000 ? Math.pow(2, -dzExp) : 0);
-    const ndzx = 2 * (zxh * dzx - zyh * dzy) + add1;
-    const ndzy = 2 * (zxh * dzy + zyh * dzx);
-    dzx = ndzx; dzy = ndzy;
-    if (dzx > 1e100 || dzx < -1e100 || dzy > 1e100 || dzy < -1e100) {
-      dzx *= 4.9090934652977266e-91; // 2^-300
-      dzy *= 4.9090934652977266e-91;
-      dzExp += 300;
-    }
-    rawStep(zx, zy, xx, yy, xy, cx, cy);
-    const nx = zx.toNumber();
-    const ny = zy.toNumber();
-    if (!(nx * nx + ny * ny < 256)) return false;
-  }
-  out[0] = zx.toNumber();
-  out[1] = zy.toNumber();
-  out[2] = dzx; out[3] = dzy; out[4] = dzExp;
-  return true;
+  return mandelNewtonEval(ctx.cx, ctx.cy, p, out, shouldAbort);
 }
 
 function newtonStep(ctx, sx, sy) {
@@ -347,7 +411,10 @@ function buildPeriodicOrbit(ctx, p, residLimit, shouldAbort) {
   };
 }
 
-function finalizeOrbit(Zxa, Zya, M, maxIters, cVal, digits, tinyZ, state, aborted = false) {
+function finalizeOrbit(
+  Zxa, Zya, M, maxIters, cVal, digits, tinyZ, state,
+  aborted = false, escaped = false, attracting = false, attractingPeriod = 0,
+) {
   const shrink = M * 2 < maxIters && maxIters > 32768;
   return {
     Zx: shrink ? Zxa.slice(0, M) : Zxa.subarray(0, M),
@@ -356,6 +423,9 @@ function finalizeOrbit(Zxa, Zya, M, maxIters, cVal, digits, tinyZ, state, aborte
     C: cVal,
     digits,
     tinyZ,
+    escaped: !!escaped,
+    attracting: !!attracting,
+    attractingPeriod: attractingPeriod | 0,
     _state: state,
     aborted,
   };
@@ -374,9 +444,11 @@ export function computeReference(Cx, Cy, maxIters, opts = {}) {
   const Zxa = new Float64Array(maxIters);
   const Zya = new Float64Array(maxIters);
   const res = runOrbit(st, Zxa, Zya, 0, maxIters, escapeR2, null, opts.shouldAbort);
-  return finalizeOrbit(Zxa, Zya, res.M, maxIters, C(Cx, Cy), digits, res.tinyZ, {
-    ...res.state, escapeR2, budget: maxIters,
-  }, !!res.aborted);
+  return finalizeOrbit(
+    Zxa, Zya, res.M, maxIters, C(Cx, Cy), digits, res.tinyZ,
+    { ...res.state, escapeR2, budget: maxIters },
+    !!res.aborted, !!res.escaped, !!res.attracting, res.attractingPeriod | 0,
+  );
 }
 
 /**
@@ -390,18 +462,20 @@ export function computeReference(Cx, Cy, maxIters, opts = {}) {
 export function extendReference(ref, maxIters, opts = {}) {
   if (!ref || ref.periodic || !(maxIters > ref.M) || !ref._state) return ref;
   // Escaped early relative to the budget that produced this orbit — nothing to add.
-  if (ref.M < (ref._state.budget | 0)) return ref;
+  if (ref.escaped || ref.M < (ref._state.budget | 0)) return ref;
   const escapeR2 = opts.escapeR2 ?? ref._state.escapeR2;
-  const st = cloneAndStepState(ref._state);
+  const st = cloneState(ref._state);
   const Zxa = new Float64Array(maxIters);
   const Zya = new Float64Array(maxIters);
   Zxa.set(ref.Zx);
   Zya.set(ref.Zy);
   const tinyZ = ref.tinyZ ? new Map(ref.tinyZ) : null;
   const res = runOrbit(st, Zxa, Zya, ref.M, maxIters, escapeR2, tinyZ, opts.shouldAbort);
-  return finalizeOrbit(Zxa, Zya, res.M, maxIters, ref.C, ref.digits, res.tinyZ, {
-    ...res.state, escapeR2, budget: maxIters,
-  }, !!res.aborted);
+  return finalizeOrbit(
+    Zxa, Zya, res.M, maxIters, ref.C, ref.digits, res.tinyZ,
+    { ...res.state, escapeR2, budget: maxIters },
+    !!res.aborted, !!res.escaped, !!res.attracting, res.attractingPeriod | 0,
+  );
 }
 
 /**

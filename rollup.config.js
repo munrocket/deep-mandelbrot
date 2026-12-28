@@ -107,8 +107,13 @@ function stampServiceWorker() {
 const resolveJampary = {
 	name: 'resolve-jampary',
 	resolveId(id) {
-		if (id === 'jampary') {
-			return path.resolve(__dirname, 'node_modules/jampary/dist/jampary.esm.js');
+		if (id === 'jampary' || id === 'jampary/mandel' || id === 'jampary/math') {
+			const file = id === 'jampary' ? 'jampary.esm.js'
+				: id === 'jampary/mandel' ? 'mandel.esm.js'
+				: 'math.esm.js';
+			const subPath = path.resolve(__dirname, 'third_party/jampary/dist', file);
+			if (fs.existsSync(subPath)) return subPath;
+			return path.resolve(__dirname, 'node_modules/jampary/dist', file);
 		}
 		return null;
 	}

@@ -61,7 +61,7 @@ Both `buildBLA` and `buildBQA` emit a single zero-copy `ArrayBuffer`:
 
 ---
 
-## 4. Automatic Scientific Algo Selection & GPU Memory Guard
+## 4. Automatic Algo Selection & GPU Memory Guard
 
 Implemented in `autoAlgoForView(hx, imax, opts)` (`src/deepzoom/index.js`), `prepareView`, and `src/Viewer.svelte`:
 
