@@ -173,6 +173,14 @@
 
   onMount(() => {
     let renderer = null;
+    // Runtime cap learned if WebGPU rejects a BQA buffer allocation despite device.limits.
+    let gpuBqaByteCap = 0;
+    function algoBudgetOpts() {
+      return {
+        maxStorageBytes: renderer ? (renderer.storageLimit || 0) : 0,
+        bqaByteCap: gpuBqaByteCap,
+      };
+    }
     /** Tiling source image for the `tiling` coloring (loaded once, re-uploaded per device). */
     const TILE_IMAGE_URL = 'images/doge.jpg';
     /** @type {Promise<ImageBitmap|null>|null} */
@@ -402,7 +410,7 @@
       prevIters = imax;
       showIters = imax;
       if (!lockAlgo && !algoPinned) {
-        const nextAlgo = autoAlgoForView(snap.hx, imax);
+        const nextAlgo = autoAlgoForView(snap.hx, imax, algoBudgetOpts());
         if (nextAlgo !== showAlgo) showAlgo = nextAlgo;
       }
       refreshShowFloat(snap.hx, snap.hy);
@@ -1482,6 +1490,8 @@
         digits: dig,
         origin,
         algo: showAlgo,
+        algoPinned: !!(lockAlgo || algoPinned),
+        ...algoBudgetOpts(),
         tinyz: useTinyZ,
         tryNucleusIters,
         ...(extraOpts || {}),
@@ -1817,9 +1827,9 @@
       const budget = await computeBudgetAsync(snap, { reuseSameView: true, gen });
       if (dead || gen !== drawGen) return;
       const { autoBase, imax, hashItersThisDraw, sameView } = budget;
-      // Automatic tiered shader routing (PT / BQA / BLA); skipped when hash algo= pins.
+      // Automatic scientific shader routing (PT / BQA / BLA); skipped when hash algo= pins.
       if (!lockAlgo && !algoPinned) {
-        const nextAlgo = autoAlgoForView(snap.hx, imax);
+        const nextAlgo = autoAlgoForView(snap.hx, imax, algoBudgetOpts());
         if (nextAlgo !== showAlgo) {
           showAlgo = nextAlgo;
         }
@@ -1884,8 +1894,11 @@
           }
           if (dead || gen !== drawGen) return;
         }
-        const preparedSnap = await prepPromise;
+        let preparedSnap = await prepPromise;
         if (dead || gen !== drawGen) return;
+        if (!lockAlgo && !algoPinned && preparedSnap.algo && preparedSnap.algo !== showAlgo) {
+          showAlgo = preparedSnap.algo;
+        }
         cpuMs = sameView ? 0 : (performance.now() - tCpu0);
         // Scout/CPU done — show cpu only until the last progressive lands.
         showTiming = formatTiming(cpuMs, null);
@@ -1894,7 +1907,44 @@
           await yieldFrame();
         }
 
-        gpuMs = await gpuProgressive(preparedSnap, imax, snap, gen, refineEscaped);
+        try {
+          gpuMs = await gpuProgressive(preparedSnap, imax, snap, gen, refineEscaped);
+        } catch (gpuErr) {
+          if (
+            isGpuStorageError(gpuErr)
+            && !lockAlgo
+            && !algoPinned
+            && preparedSnap
+            && preparedSnap.algo === 'BQA'
+          ) {
+            const failedBytes = preparedSnap.blaBuffer ? preparedSnap.blaBuffer.byteLength : 0;
+            if (failedBytes > 1) {
+              gpuBqaByteCap = gpuBqaByteCap > 0
+                ? Math.min(gpuBqaByteCap, failedBytes - 1)
+                : failedBytes - 1;
+            }
+            showAlgo = 'BLA';
+            const tFallback = performance.now();
+            preparedSnap = await prepareForOrigin(
+              preparedSnap.origin,
+              imax,
+              dig,
+              snap,
+              0,
+              { algo: 'BLA' },
+              gen,
+            );
+            if (dead || gen !== drawGen) return;
+            cpuMs += performance.now() - tFallback;
+            if (preparedSnap.algo && preparedSnap.algo !== showAlgo) {
+              showAlgo = preparedSnap.algo;
+            }
+            showTiming = formatTiming(cpuMs, null);
+            gpuMs = await gpuProgressive(preparedSnap, imax, snap, gen, refineEscaped);
+          } else {
+            throw gpuErr;
+          }
+        }
         // Cancelled by a newer gesture/draw — do not reschedule (that raced pan and
         // inflated iters / broke the second pan).
         if (syncDeviceLost() || gpuMs < 0 || dead || gen !== drawGen) {
@@ -3142,7 +3192,7 @@
         showAlgo = next.algo || 'PT';
       } else {
         algoPinned = false;
-        showAlgo = autoAlgoForView(next.hx, next.iters || 0);
+        showAlgo = autoAlgoForView(next.hx, next.iters || 0, algoBudgetOpts());
       }
       tinyzForce = urlTinyZOverride();
       fgpuForce = urlFgpuOverride();

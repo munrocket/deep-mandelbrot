@@ -17,7 +17,7 @@ export {
 
 import { clone } from 'jampary';
 import {
-  realFrom, cameraSpec, digitsForScale, toNumber, frexp,
+  realFrom, cameraSpec, digitsForScale, toNumber, frexp, negLog10Abs,
 } from './scale.js';
 import {
   computeReference,
@@ -26,7 +26,15 @@ import {
   findPeriodicNucleus,
   detectRunningMinPeriods,
 } from './reference.js';
-import { buildBLA, buildBQA, packBLABuffer, skipBufferAlgo } from './perturbation.js';
+import {
+  buildBLA,
+  buildBQA,
+  packBLABuffer,
+  skipBufferAlgo,
+  skipTableEntryCount,
+  skipTableBytes,
+  orbitBufferBytes,
+} from './perturbation.js';
 import { EXTENDED_SCALE_THRESHOLD, F32E_DEPTH_THRESHOLD } from './shaders.wgsl.js';
 
 export {
@@ -38,6 +46,9 @@ export {
   buildBQA,
   packBLABuffer,
   skipBufferAlgo,
+  skipTableEntryCount,
+  skipTableBytes,
+  orbitBufferBytes,
 };
 
 /** Cache key for reusable reference orbit + skip table (view offsets recomputed separately). */
@@ -68,18 +79,32 @@ export function blaMinLevelForScale(_hx, M = 0) {
 }
 
 /**
- * Automatic tiered shader algo thresholds (used whenever URL omits `algo=`):
- *   - scale <= 1e-120 (or sub-f64) → 'BLA' (24 B linear; Q saturates & |δ| stays in f32 underflow)
- *   - scale <= 1e-90 & imax < 2M   → 'BLA' (linear wins total CPU+GPU wall time)
- *   - scale <= 1e-20 OR (imax >= 150k & scale <= 1e-12) → 'BQA' (32 B quadratic)
- *   - otherwise → 'PT' (pure perturbation, no skip table overhead)
+ * Physical IEEE-754 f32 perturbation constants governing automatic algo selection:
+ *   - F32_MANTISSA_BITS   = 24   (ε = 2^-24: linear BLA truncation precision)
+ *   - BQA_RADIUS_GAIN_BITS = 12  (√ε / ε = 2^12: quadratic BQA radius advantage)
+ *   - F32_UNDERFLOW_BITS  = 126  (2^-126: f32 normal floor where GPU skips Q·δ²)
+ *   - BQA_BANDWIDTH_RATIO = 4/3  (32 B / 24 B exact SoA entry size ratio vs BLA)
+ *   - AUTO_BQA_MIN_BITS   = 32   (~2.3e-10: minimum depth with 8+ bits past R_BQA(l_min) ≈ 2^-24)
+ *   - AUTO_BQA_BASE_BITS  = 40   (~9.1e-13: depth where BQA beats f32 PT at any budget)
  */
-export const AUTO_BQA_SCALE = 1e-20;
-export const AUTO_BQA_HIGH_ITER_SCALE = 1e-12;
-export const AUTO_BQA_HIGH_ITER_MIN = 150000;
-export const AUTO_BLA_SCALE = 1e-90;
-export const AUTO_BLA_FORCE_SCALE = 1e-120;
+export const AUTO_MIN_SKIP_ITERS = 4096;
+export const F32_MANTISSA_BITS = 24;
+export const BQA_RADIUS_GAIN_BITS = 12;
+export const F32_UNDERFLOW_BITS = 126;
+export const BQA_BANDWIDTH_RATIO = 32 / 24;
+export const AUTO_BQA_MIN_BITS = 32;
+export const AUTO_BQA_BASE_BITS = 40;
+export const AUTO_BQA_SCALE = Math.pow(2, -AUTO_BQA_BASE_BITS); // ~9.09e-13
+export const AUTO_BQA_HIGH_ITER_SCALE = Math.pow(2, -AUTO_BQA_MIN_BITS); // ~2.33e-10
+export const AUTO_BQA_HIGH_ITER_MIN = 50000;
+export const AUTO_BLA_SCALE = Math.pow(2, -(F32_UNDERFLOW_BITS * 2)); // ~1.38e-76 (qActive <= 50%)
+export const AUTO_BLA_FORCE_SCALE = F32E_DEPTH_THRESHOLD; // 1e-151 (tiny-Z gate)
 export const AUTO_BLA_HIGH_ITER_MAX = 2000000;
+/** Default BQA table ceiling (256 MiB) when device storageLimit is not supplied. */
+export const AUTO_BQA_MAX_BYTES = 256 * 1024 * 1024;
+
+const LOG2_10 = Math.LOG2E * Math.LN10;
+const TINYZ_DEPTH_BITS = -Math.log2(F32E_DEPTH_THRESHOLD); // ~501.6 bits
 
 /**
  * Auto tiny-Z once the larger half-extent hits the tiny-Z depth gate (1e-151).
@@ -87,6 +112,58 @@ export const AUTO_BLA_HIGH_ITER_MAX = 2000000;
  * views stay on lean plain shaders unless tinyz is forced on.
  */
 export const TINYZ_AUTO_SCALE = F32E_DEPTH_THRESHOLD;
+
+/** Zoom depth in bits: b = −log2(|hx|). Exact past 1e-1000 via jampary Real. */
+export function zoomDepthBits(hx) {
+  if (typeof hx === 'number') {
+    const a = Math.abs(hx);
+    return Number.isFinite(a) && a > 0 ? -Math.log2(a) : 0;
+  }
+  const lg = negLog10Abs(hx);
+  return lg != null && Number.isFinite(lg) ? lg * LOG2_10 : 0;
+}
+
+/**
+ * True when a BQA table (32 B/entry) fits comfortably within GPU storage & VRAM
+ * headroom for orbit length `M` and tree `minLevel`. When false, BLA (24 B/entry)
+ * is preferred to avoid WebGPU storage-limit failures and VRAM pressure.
+ */
+export function bqaFitsGpuMemory(M, minLevel, maxStorageBytes = 0, bqaByteCap = 0) {
+  const n = Math.floor(Number(M) || 0);
+  if (n < 1) return true;
+  const bqaBytes = skipTableBytes(n, 'BQA', minLevel);
+  if (bqaByteCap > 0 && bqaBytes > bqaByteCap) return false;
+  if (maxStorageBytes > 0) {
+    // Hard WebGPU single-buffer limit (maxStorageBufferBindingSize / maxBufferSize).
+    if (bqaBytes > maxStorageBytes) return false;
+    const orbitBytes = orbitBufferBytes(n);
+    // Constrained GPUs (<= 256 MiB limit, e.g. mobile / default WebGPU tier) need
+    // stricter VRAM headroom because orbit + skip table + G-buffers share memory.
+    const constrained = maxStorageBytes <= 256 * 1024 * 1024;
+    const singleRatio = constrained ? 0.5 : 0.75;
+    const combinedRatio = constrained ? 1.1 : 1.25;
+    if (bqaBytes > maxStorageBytes * singleRatio) return false;
+    if (orbitBytes + bqaBytes > maxStorageBytes * combinedRatio) return false;
+    return true;
+  }
+  return bqaBytes <= AUTO_BQA_MAX_BYTES;
+}
+
+/**
+ * Raise `minLevel` (if needed) so a skip table for `algo` fits inside `maxStorageBytes`.
+ * Returns `-1` if even the root level cannot fit.
+ */
+export function minLevelForMemoryBudget(M, algo, baseMinLevel, maxStorageBytes) {
+  if (!(maxStorageBytes > 0) || algo === 'PT') return baseMinLevel;
+  const n = Math.floor(Number(M) || 0);
+  if (n < 1) return baseMinLevel;
+  const L = (31 - Math.clz32(Math.max(n - 1, 1))) + 1;
+  let ml = Math.max(0, Math.min(baseMinLevel | 0, L));
+  while (ml <= L && skipTableBytes(n, algo, ml) > maxStorageBytes) {
+    ml++;
+  }
+  return ml <= L ? ml : -1;
+}
 
 function halfExtent(v) {
   const n = Math.abs(typeof v === 'number' ? v : toNumber(v));
@@ -117,28 +194,69 @@ export function wantTinyZPack(hx, hy = hx, forced = null) {
 }
 
 /**
- * Tiered automatic shader selection when URL does not explicitly pin `algo=`.
- * @param hx view half-width (number or jampary Real)
- * @param {number} [imax=0] active iteration budget
+ * Scientific, memory-aware automatic shader selection when URL does not pin `algo=`.
+ *
+ * Balances three physical effects derived from IEEE-754 f32 perturbation theory:
+ *   1. PT vs Skip Table: BQA's quadratic validity radius R_BQA ≈ 2^-12 / |A_l| needs
+ *      depth b >= 32 bits (and effective depth b + 3.5·log2(N/50k) >= 40) to amortize
+ *      probe overhead over native f32 PT; budgets < 4096 always stay on PT.
+ *   2. BQA vs BLA: BQA adds +12 bits of radius (R_BQA / R_BLA = 2^12) at 4/3 the
+ *      memory/bandwidth (32 B vs 24 B) while Q·δ² is disabled below f32 underflow
+ *      (2^-126, leaving active fraction q = min(1, 126/b)). Once depth pushes
+ *      expected BQA advantage below 4/3 (b ≳ 252, ~1e-76) or hits tiny-Z (b >= 502),
+ *      BLA wins both GPU throughput and VRAM.
+ *   3. GPU Memory Fit: Whenever BQA exceeds device storage/VRAM headroom, downgrade
+ *      BQA → BLA proactively (25% smaller table, faster CPU build).
+ *
+ * @param hx view half-width (number, string, or jampary Real)
+ * @param {number} [imax=0] active iteration budget (0 = not yet known)
+ * @param {{ maxStorageBytes?: number, bqaByteCap?: number, orbitLen?: number, minLevel?: number }} [opts]
  * @returns {'PT' | 'BLA' | 'BQA'}
  */
-export function autoAlgoForView(hx, imax = 0) {
-  const x = typeof hx === 'number' ? null : realFrom(hx);
-  const s = Math.abs(typeof hx === 'number' ? hx : toNumber(x));
-  if (Number.isFinite(s) && s > 0) {
-    if (s <= AUTO_BLA_FORCE_SCALE) return 'BLA';
-    if (s <= AUTO_BLA_SCALE && imax < AUTO_BLA_HIGH_ITER_MAX) return 'BLA';
-    if (s <= AUTO_BQA_SCALE) return 'BQA';
-    if (imax >= AUTO_BQA_HIGH_ITER_MIN && s <= AUTO_BQA_HIGH_ITER_SCALE) return 'BQA';
+export function autoAlgoForView(hx, imax = 0, opts = {}) {
+  const N = Math.max(0, imax | 0);
+  if (N > 0 && N < AUTO_MIN_SKIP_ITERS) return 'PT';
+
+  const b = zoomDepthBits(hx);
+  if (!(b > 0)) return 'PT';
+
+  // 1. PT vs Skip-table gate (effective quadratic skip headroom).
+  const iterDepthBonus = N > AUTO_BQA_HIGH_ITER_MIN
+    ? 3.5 * Math.log2(N / AUTO_BQA_HIGH_ITER_MIN)
+    : 0;
+  if (b < AUTO_BQA_MIN_BITS || (b + iterDepthBonus) < AUTO_BQA_BASE_BITS) {
     return 'PT';
   }
-  // Nonzero half-extent that flushed to 0 in f64 (~1e-324) is ultra-deep → linear BLA.
-  return (x && !x.isZero()) ? 'BLA' : 'PT';
+
+  // 2. BQA vs BLA cost model.
+  // In tiny-Z (<= 1e-151), >75% of depth is in f32 underflow and extra BQA payload
+  // registers reduce GPU occupancy — linear BLA wins decisively.
+  if (b >= TINYZ_DEPTH_BITS) return 'BLA';
+
+  const qActive = Math.min(1, F32_UNDERFLOW_BITS / b);
+  const radGain = BQA_RADIUS_GAIN_BITS / Math.max(12, b - F32_MANTISSA_BITS);
+  const iterDensity = N > 0 ? N / b : 1000;
+  const rebaseBoost = 1 + 0.15 * Math.max(0, Math.log2(Math.max(1, iterDensity / 2000)));
+  const bqaAdvantage = 1 + 6.0 * qActive * radGain * rebaseBoost;
+  if (bqaAdvantage < BQA_BANDWIDTH_RATIO) {
+    return 'BLA';
+  }
+
+  // 3. GPU memory fit gate: fall back to BLA (24 B/entry) when BQA (32 B/entry)
+  // exceeds WebGPU storage or VRAM headroom.
+  const M = opts.orbitLen > 0 ? opts.orbitLen : N;
+  if (M > 0) {
+    const ml = opts.minLevel != null ? opts.minLevel : blaMinLevelForScale(hx, M);
+    if (!bqaFitsGpuMemory(M, ml, opts.maxStorageBytes || 0, opts.bqaByteCap || 0)) {
+      return 'BLA';
+    }
+  }
+  return 'BQA';
 }
 
 /** Backwards-compatible predicate: true whenever auto algo uses a skip table (BLA or BQA). */
-export function shouldAutoBla(hx, imax = 0) {
-  return autoAlgoForView(hx, imax) !== 'PT';
+export function shouldAutoBla(hx, imax = 0, opts = {}) {
+  return autoAlgoForView(hx, imax, opts) !== 'PT';
 }
 
 /** Normalize requested shader algo from opts (`algo` takes precedence over legacy `useBla`). */
@@ -151,7 +269,32 @@ function resolveRequestedAlgo(opts, maxIters) {
   if (!m) {
     m = opts.useBla === true ? 'BQA' : 'PT';
   }
-  return maxIters >= 4096 ? m : 'PT';
+  return maxIters >= AUTO_MIN_SKIP_ITERS ? m : 'PT';
+}
+
+/** Apply exact-M GPU memory fitting to the requested algo and minLevel. */
+function fitSkipPlanForMemory(algo, hx, M, opts) {
+  let effectiveAlgo = algo;
+  let minLevel = opts.blaMinLevel != null
+    ? opts.blaMinLevel
+    : blaMinLevelForScale(hx, M);
+  const maxStorageBytes = opts.maxStorageBytes || 0;
+  const bqaByteCap = opts.bqaByteCap || 0;
+
+  if (effectiveAlgo === 'BQA' && !opts.algoPinned) {
+    if (!bqaFitsGpuMemory(M, minLevel, maxStorageBytes, bqaByteCap)) {
+      effectiveAlgo = 'BLA';
+    }
+  }
+  if (effectiveAlgo !== 'PT' && maxStorageBytes > 0) {
+    const fitted = minLevelForMemoryBudget(M, effectiveAlgo, minLevel, maxStorageBytes);
+    if (fitted < 0) {
+      effectiveAlgo = 'PT';
+    } else {
+      minLevel = fitted;
+    }
+  }
+  return { algo: effectiveAlgo, minLevel };
 }
 
 /** True when a nonzero half-extent flushed to 0 in f64 (~1e-324). */
@@ -296,11 +439,14 @@ export function prepareView(aim, maxIters, opts = {}) {
     const baked = cache.entry.blaCAbs ?? 0;
     const cAbsOk = !(cAbsEarly > baked * 1.25);
     const cachedAlgo = cache.entry.algo || (cache.entry.bla ? (cache.entry.bla.algo || 'BQA') : 'PT');
+    const fittedEarly = cachedRef
+      ? fitSkipPlanForMemory(wantAlgo, viewEarly.hx, cachedRef.M, opts).algo
+      : wantAlgo;
     // Honor PT↔BLA↔BQA algo switches even on orbit cache hits.
-    if (cAbsOk && wantAlgo === cachedAlgo) {
+    if (cAbsOk && fittedEarly === cachedAlgo) {
       return {
         ...cache.entry,
-        algo: wantAlgo,
+        algo: fittedEarly,
         view: viewEarly,
         digits,
         maxIters,
@@ -309,7 +455,7 @@ export function prepareView(aim, maxIters, opts = {}) {
         blaMs: 0,
       };
     }
-    if (cAbsOk && wantAlgo === 'PT' && cachedAlgo !== 'PT') {
+    if (cAbsOk && fittedEarly === 'PT' && cachedAlgo !== 'PT') {
       return {
         ...cache.entry,
         algo: 'PT',
@@ -398,14 +544,17 @@ export function prepareView(aim, maxIters, opts = {}) {
   const blaEps = opts.blaEps != null ? opts.blaEps : blaEpsForScale(view.hx);
 
   // Build skip table before packing the orbit so Z[] stays cache-hot.
-  const blaMinLevel = opts.blaMinLevel != null
-    ? opts.blaMinLevel
-    : blaMinLevelForScale(view.hx, ref.M);
+  // Re-check GPU memory fit against the exact orbit length ref.M (which may be
+  // much smaller than maxIters when a periodic nucleus or early escape occurs,
+  // or require BQA → BLA downgrade / minLevel raise on tight GPU storage limits).
+  const skipPlan = fitSkipPlanForMemory(wantAlgo, view.hx, ref.M, opts);
+  const finalAlgo = skipPlan.algo;
+  const blaMinLevel = skipPlan.minLevel;
   let bla = null;
-  if (wantAlgo === 'BQA') {
+  if (finalAlgo === 'BQA') {
     bla = buildBQA(ref, { eps: blaEps, cAbs, minLevel: blaMinLevel, shouldAbort });
     if (!bla) return null;
-  } else if (wantAlgo === 'BLA') {
+  } else if (finalAlgo === 'BLA') {
     bla = buildBLA(ref, { eps: blaEps, cAbs, minLevel: blaMinLevel, shouldAbort });
     if (!bla) return null;
   }
@@ -421,7 +570,7 @@ export function prepareView(aim, maxIters, opts = {}) {
   }
 
   const entry = {
-    algo: wantAlgo,
+    algo: finalAlgo,
     origin,
     ref,
     bla,

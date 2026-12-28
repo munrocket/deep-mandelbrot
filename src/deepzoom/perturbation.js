@@ -92,6 +92,48 @@ export function skipBufferAlgo(buf) {
 }
 
 /**
+ * Exact skip-table entry count for orbit length M and minimum tree level `minLevel`.
+ * Mirrors the exact level-width reduction in `buildBLA` / `buildBQA`.
+ */
+export function skipTableEntryCount(M, minLevel = 1) {
+  const n = Math.floor(Number(M) || 0);
+  if (n < 1) return 0;
+  const L = (31 - Math.clz32(Math.max(n - 1, 1))) + 1;
+  const ml = Math.max(0, Math.min(minLevel | 0, L));
+  let w = n;
+  let count = 0;
+  for (let lv = 0; lv <= L; lv++) {
+    if (lv >= ml) count += w;
+    w = (w + 1) >> 1;
+  }
+  return count;
+}
+
+/**
+ * Exact 16-byte-aligned GPU storage buffer size in bytes for a packed skip table.
+ *   - 'PT'  → 0 bytes
+ *   - 'BLA' → 272 B header + 24 B/entry (2 u32 probe + 4 f32 payload)
+ *   - 'BQA' → 272 B header + 32 B/entry (2 u32 probe + 6 f32 payload)
+ */
+export function skipTableBytes(M, algo, minLevel = 1) {
+  const a = typeof algo === 'string' ? algo.toUpperCase() : '';
+  if (a !== 'BLA' && a !== 'BQA') return 0;
+  const strideWords = a === 'BQA' ? 8 : 6;
+  const entries = skipTableEntryCount(M, minLevel);
+  const totalWords = HEADER_U32 + entries * strideWords;
+  return (totalWords * 4 + 15) & ~15;
+}
+
+/**
+ * Exact 16-byte-aligned GPU storage buffer size in bytes for a double-single reference orbit
+ * (`vec4f` = 16 B per step).
+ */
+export function orbitBufferBytes(M) {
+  const n = Math.max(0, Math.floor(Number(M) || 0));
+  return Math.max(16, (n * 16 + 15) & ~15);
+}
+
+/**
  * Encode positive finite radius r into monotonic u32 key for r², rounded down.
  * Uses a single f64→u32 bit read and 21-bit mantissa squaring (exact in f64,
  * conservatively rounded down by ≤ 2^-19). Returns 0 for invalid/underflowed radii.

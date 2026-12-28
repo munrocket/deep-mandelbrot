@@ -61,18 +61,24 @@ Both `buildBLA` and `buildBQA` emit a single zero-copy `ArrayBuffer`:
 
 ---
 
-## 4. Automatic Tiered Algo Selection & URL Forcing
+## 4. Automatic Scientific Algo Selection & GPU Memory Guard
 
-Implemented in `autoAlgoForView(hx, imax)` (`src/deepzoom/index.js`) and `src/deepzoom/urlAim.js`:
+Implemented in `autoAlgoForView(hx, imax, opts)` (`src/deepzoom/index.js`), `prepareView`, and `src/Viewer.svelte`:
 
 ```
 URL hash has explicit `algo=`?
   ├─ YES (#algo=pt | #algo=bla | #algo=bqa) → pin exact algo and preserve `algo=` in URL
   └─ NO  (default auto algo; `algo=` is OMITTED from URL)
-        ├─ scale <= 1e-100 (or sub-f64)                      → BLA (24 B linear; Q saturates & |δ| stays in f32 underflow)
-        ├─ scale <= 1e-80  AND imax < 2M                     → BLA (linear wins total CPU+GPU wall time)
-        ├─ scale <= 4e-19  OR  (imax >= 65k & scale <= 1e-10) → BQA (32 B quadratic; 1000–2300× wider radii)
-        └─ otherwise                                         → PT  (zero skip-table overhead)
+        ├─ imax < 4096 (when known) OR b < 32 OR b + 3.5·log2(max(1, imax/50k)) < 40
+        │    → PT  (zoom depth b = -log2(scale) too shallow to amortize BQA lookup overhead)
+        ├─ tiny-Z (scale <= 1e-151, b >= 502)
+        │    → BLA (>75% in f32 underflow + tiny-Z register pressure → BLA wins 1.3–2.8× & 25% less VRAM)
+        ├─ 1 + 6·qActive(b)·radGain(b)·rebaseBoost(imax, b) < 4/3   [qActive = min(1, 126/b), radGain = 12/(b-24)]
+        │    → BLA (quadratic radius gain drops below BQA's 32 B / 24 B = 4/3 bandwidth ratio; crosses ~1e-76)
+        ├─ !bqaFitsGpuMemory(M, minLevel, renderer.storageLimit)
+        │    → BLA (BQA exceeds WebGPU storage/VRAM headroom → proactive 25% memory reduction; runtime OOM fallback also downgrades BQA → BLA)
+        └─ otherwise
+             → BQA (32 B quadratic; +12-bit validity radius beats PT and BLA from ~1e-12 to ~1e-75)
 ```
 
 ---

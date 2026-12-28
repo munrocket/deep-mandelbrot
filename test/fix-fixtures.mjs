@@ -203,7 +203,7 @@ export function renderChoices(scale) {
   let layer = 1;
   if (tinyz || !(s > 0) || s <= F32E_DEPTH_THRESHOLD) layer = 5;
   else if (s < SOFT_SIGMA) layer = 4;
-  else if (s <= AUTO_BQA_SCALE) layer = 3;
+  else if (extended && s <= AUTO_BQA_SCALE) layer = 3;
   else if (extended) layer = 2;
   return {
     layer,

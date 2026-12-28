@@ -2427,6 +2427,9 @@ struct VSOut {
     get hasPrevCoarse() {
       return hasPrevCoarse;
     },
+    get storageLimit() {
+      return storageLimit();
+    },
     get hasAnyPrev() {
       return hasPrevScreen || hasPrevCoarse;
     },
