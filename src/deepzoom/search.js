@@ -502,10 +502,12 @@ export function searchOriginNewtonRaphson(aim, opts = {}) {
   const grid = shallow ? 5 : 3;
   const rankCap = Math.min(maxIters, shallow ? 4096 : 2048);
   const periodCap = Math.min(maxIters, shallow ? 50000 : 20000);
+  const shouldAbort = opts.shouldAbort;
   const seeds = [];
   for (let j = 0; j < grid; j++) {
-    const fy = 1 - 2 * j / (grid - 1);
     for (let i = 0; i < grid; i++) {
+      if (shouldAbort && shouldAbort()) return null;
+      const fy = 1 - 2 * j / (grid - 1);
       const fx = 2 * i / (grid - 1) - 1;
       const p = viewToComplex(win, fx, fy, cos, sin);
       probes.push({ x: realFrom(p.x, camSpec), y: realFrom(p.y, camSpec) });
@@ -525,9 +527,11 @@ export function searchOriginNewtonRaphson(aim, opts = {}) {
   const maxFound = shallow ? 3 : 2;
   const tried = Math.min(shallow ? 4 : 3, seeds.length);
   for (let s = 0; s < tried; s++) {
+    if (shouldAbort && shouldAbort()) return null;
     const seed = seeds[s];
     const est = estimatePeriodReal(seed.Cx, seed.Cy, periodCap, workSpec);
     for (const period of est.periods) {
+      if (shouldAbort && shouldAbort()) return null;
       if (!(period >= 1)) continue;
       const nuc = newtonNucleusReal(seed.Cx, seed.Cy, period, workSpec, maxSteps, stepTol);
       if (nuc) {

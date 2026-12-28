@@ -119,8 +119,10 @@ export function acquireAutopilotTarget(aim, opts = {}) {
       : realFrom(aim.hy != null ? aim.hy : aim.hx, workSpec),
   };
 
+  const shouldAbort = opts.shouldAbort;
   const values = new Float64Array(cols * rows);
   for (let y = 0; y < rows; y++) {
+    if (shouldAbort && shouldAbort()) return null;
     for (let x = 0; x < cols; x++) {
       const { fx, fy } = gridFxFy(x, y, cols, rows, coverage);
       values[y * cols + x] = sampleAt(fx, fy, iter, win, cos, sin, workSpec);

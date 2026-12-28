@@ -104,7 +104,17 @@ function stampServiceWorker() {
 	};
 }
 
-export default {
+const resolveJampary = {
+	name: 'resolve-jampary',
+	resolveId(id) {
+		if (id === 'jampary') {
+			return path.resolve(__dirname, 'node_modules/jampary/dist/jampary.esm.js');
+		}
+		return null;
+	}
+};
+
+const appConfig = {
 	input: 'src/app.js',
 	output: {
 		sourcemap: !production,
@@ -132,15 +142,7 @@ export default {
 
 		// rollup-plugin-svelte@5 resolves bare imports via require-relative, which
 		// throws on packages whose "exports" omit ./package.json (jampary).
-		{
-			name: 'resolve-jampary',
-			resolveId(id) {
-				if (id === 'jampary') {
-					return path.resolve(__dirname, 'node_modules/jampary/dist/jampary.esm.js');
-				}
-				return null;
-			}
-		},
+		resolveJampary,
 
 		svelte({
 			dev: !production,
@@ -177,6 +179,27 @@ export default {
 		clearScreen: false
 	}
 };
+
+const workerConfig = {
+	input: 'src/deepzoom/cpu.worker.js',
+	output: {
+		sourcemap: !production,
+		format: 'iife',
+		file: 'public/build/cpu.worker.js',
+		inlineDynamicImports: true,
+	},
+	plugins: [
+		resolveJampary,
+		resolve({ browser: true }),
+		commonjs(),
+		production && terser({ toplevel: true }),
+	],
+	watch: {
+		clearScreen: false
+	}
+};
+
+export default [appConfig, workerConfig];
 
 /** Keep index.html's modulepreload on the chunk this build's bundle.js imports. */
 function syncAppPreload() {

@@ -193,7 +193,7 @@ function cloneAndStepState(prev) {
   return { spec, cx, cy, zx, zy, step };
 }
 
-function runOrbit(st, Zxa, Zya, start, maxIters, escapeR2, tinyZ) {
+function runOrbit(st, Zxa, Zya, start, maxIters, escapeR2, tinyZ, shouldAbort) {
   const { cx, cy, zx, zy, step } = st;
   const rawStep = step.step;
   const { xx, yy, xy } = step;
@@ -201,6 +201,9 @@ function runOrbit(st, Zxa, Zya, start, maxIters, escapeR2, tinyZ) {
   let nMax = maxIters;
 
   for (let i = start; i < nMax; i++) {
+    if (shouldAbort && (i & 4095) === 0 && shouldAbort()) {
+      return { M, tinyZ, state: st, aborted: true };
+    }
     const zxh = zx.toNumber();
     const zyh = zy.toNumber();
     Zxa[i] = zxh;
@@ -252,7 +255,7 @@ function initNewton(seedOrigin, viewAim, digits, viewR) {
   };
 }
 
-function newtonEval(ctx, p, out) {
+function newtonEval(ctx, p, out, shouldAbort) {
   const { spec, cx, cy } = ctx;
   const zx = Real.from(0, spec);
   const zy = Real.from(0, spec);
@@ -262,6 +265,7 @@ function newtonEval(ctx, p, out) {
   const { xx, yy, xy } = step;
   let dzx = 0, dzy = 0, dzExp = 0;
   for (let i = 0; i < p; i++) {
+    if (shouldAbort && (i & 4095) === 0 && shouldAbort()) return false;
     const zxh = zx.toNumber();
     const zyh = zy.toNumber();
     const add1 = dzExp === 0 ? 1 : (dzExp < 1000 ? Math.pow(2, -dzExp) : 0);
@@ -296,7 +300,7 @@ function newtonDist(ctx) {
   );
 }
 
-function buildPeriodicOrbit(ctx, p, residLimit) {
+function buildPeriodicOrbit(ctx, p, residLimit, shouldAbort) {
   const { spec, cx, cy } = ctx;
   const Zxa = new Float64Array(p);
   const Zya = new Float64Array(p);
@@ -309,6 +313,7 @@ function buildPeriodicOrbit(ctx, p, residLimit) {
   const { xx, yy, xy } = step;
 
   for (let i = 0; i < p; i++) {
+    if (shouldAbort && (i & 4095) === 0 && shouldAbort()) return null;
     const zxh = zx.toNumber();
     const zyh = zy.toNumber();
     if (i === p - 1) {
@@ -342,7 +347,7 @@ function buildPeriodicOrbit(ctx, p, residLimit) {
   };
 }
 
-function finalizeOrbit(Zxa, Zya, M, maxIters, cVal, digits, tinyZ, state) {
+function finalizeOrbit(Zxa, Zya, M, maxIters, cVal, digits, tinyZ, state, aborted = false) {
   const shrink = M * 2 < maxIters && maxIters > 32768;
   return {
     Zx: shrink ? Zxa.slice(0, M) : Zxa.subarray(0, M),
@@ -352,6 +357,7 @@ function finalizeOrbit(Zxa, Zya, M, maxIters, cVal, digits, tinyZ, state) {
     digits,
     tinyZ,
     _state: state,
+    aborted,
   };
 }
 
@@ -359,7 +365,7 @@ function finalizeOrbit(Zxa, Zya, M, maxIters, cVal, digits, tinyZ, state) {
  * @param {*} Cx
  * @param {*} Cy
  * @param {number} maxIters
- * @param {{ escapeR2?: number, digits?: number, scale?: any }} [opts]
+ * @param {{ escapeR2?: number, digits?: number, scale?: any, shouldAbort?: () => boolean }} [opts]
  */
 export function computeReference(Cx, Cy, maxIters, opts = {}) {
   const escapeR2 = opts.escapeR2 ?? 65536; // |Z| > 256
@@ -367,10 +373,10 @@ export function computeReference(Cx, Cy, maxIters, opts = {}) {
   const st = initOrbitState(Cx, Cy, digits);
   const Zxa = new Float64Array(maxIters);
   const Zya = new Float64Array(maxIters);
-  const res = runOrbit(st, Zxa, Zya, 0, maxIters, escapeR2, null);
+  const res = runOrbit(st, Zxa, Zya, 0, maxIters, escapeR2, null, opts.shouldAbort);
   return finalizeOrbit(Zxa, Zya, res.M, maxIters, C(Cx, Cy), digits, res.tinyZ, {
     ...res.state, escapeR2, budget: maxIters,
-  });
+  }, !!res.aborted);
 }
 
 /**
@@ -379,7 +385,7 @@ export function computeReference(Cx, Cy, maxIters, opts = {}) {
  *
  * @param {ReturnType<typeof computeReference>} ref
  * @param {number} maxIters
- * @param {{ escapeR2?: number }} [opts]
+ * @param {{ escapeR2?: number, shouldAbort?: () => boolean }} [opts]
  */
 export function extendReference(ref, maxIters, opts = {}) {
   if (!ref || ref.periodic || !(maxIters > ref.M) || !ref._state) return ref;
@@ -392,10 +398,10 @@ export function extendReference(ref, maxIters, opts = {}) {
   Zxa.set(ref.Zx);
   Zya.set(ref.Zy);
   const tinyZ = ref.tinyZ ? new Map(ref.tinyZ) : null;
-  const res = runOrbit(st, Zxa, Zya, ref.M, maxIters, escapeR2, tinyZ);
+  const res = runOrbit(st, Zxa, Zya, ref.M, maxIters, escapeR2, tinyZ, opts.shouldAbort);
   return finalizeOrbit(Zxa, Zya, res.M, maxIters, ref.C, ref.digits, res.tinyZ, {
     ...res.state, escapeR2, budget: maxIters,
-  });
+  }, !!res.aborted);
 }
 
 /**
@@ -436,14 +442,14 @@ export function detectRunningMinPeriods(ref, maxIters) {
 
 const _newtonOut = new Float64Array(5);
 
-function refinePeriodicNucleus(seedOrigin, viewAim, p, digits, viewR) {
+function refinePeriodicNucleus(seedOrigin, viewAim, p, digits, viewR, shouldAbort) {
   const ctx = initNewton(seedOrigin, viewAim, digits, viewR);
   const maxDist = viewR * 2.5;
   const residLimit = Math.min(1e-22, viewR * 1e-4);
 
   let converged = false;
   for (let step = 0; step < 6; step++) {
-    if (!newtonEval(ctx, p, _newtonOut)) return null;
+    if (!newtonEval(ctx, p, _newtonOut, shouldAbort)) return null;
     const zxh = _newtonOut[0], zyh = _newtonOut[1];
     const dzx = _newtonOut[2], dzy = _newtonOut[3], dzExp = _newtonOut[4];
     if (Math.hypot(zxh, zyh) <= residLimit) {
@@ -468,7 +474,7 @@ function refinePeriodicNucleus(seedOrigin, viewAim, p, digits, viewR) {
   if (!converged) return null;
   if (!(newtonDist(ctx) <= viewR * 1.5)) return null;
 
-  const orb = buildPeriodicOrbit(ctx, p, residLimit);
+  const orb = buildPeriodicOrbit(ctx, p, residLimit, shouldAbort);
   if (!orb) return null;
 
   return {
@@ -534,11 +540,13 @@ export function findPeriodicNucleus(seedOrigin, viewAim, ref, digits, maxIters, 
     if (!candidates.includes(p)) candidates.push(p);
   }
 
+  const shouldAbort = _opts && _opts.shouldAbort;
   if (digits > 160) return null;
   for (let i = 0; i < candidates.length; i++) {
+    if (shouldAbort && shouldAbort()) return null;
     const p = candidates[i];
     if (p < 2 || p * 2 > maxIters) continue;
-    const found = refinePeriodicNucleus(seedOrigin, viewAim, p, digits, viewR);
+    const found = refinePeriodicNucleus(seedOrigin, viewAim, p, digits, viewR, shouldAbort);
     if (found) return found;
   }
   return null;

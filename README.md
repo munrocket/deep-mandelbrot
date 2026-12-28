@@ -87,5 +87,5 @@ Short names in parentheses are what the code comments cite.
 8. **Heiland-Allen precision** — Claude Heiland-Allen. *Reliable Mandelbrot* (precision vs zoom). https://mathr.co.uk/web/m-reliable.html
 9. **Mu-Ency** — Robert P. Munafo. *Exploring the Mandelbrot Set*. https://mrob.com/pub/muency/exploring.html
 10. **Cheritat** — Arnaud Chéritat. *Mandelbrot set.* https://www.math.univ-toulouse.fr/~cheritat/wiki-draw/index.php/Mandelbrot_set
-11. **Härkönen** — Jussi Härkönen. *On Smooth Fractal Coloring Techniques.* https://www.scribd.com/document/91355075/On-Fractal-Coloring-res
+11. **Härkönen** — Jussi Härkönen. *On Smooth Fractal Coloring Techniques.* https://tralomine.gay/mandel/on_fractal_coloring_techniques(lo-res).pdf
 12. **Barrallo–Jones** — Javier Barrallo, Damien Jones. *Coloring algorithms for dynamical systems in the complex plane.* http://math.unipa.it/~grim/Jbarrallo.PDF

@@ -326,6 +326,7 @@ export function prepareView(aim, maxIters, opts = {}) {
     // Same origin/orbit, but rebuild skip table for a different algo or larger cAbs below.
   }
 
+  const shouldAbort = opts.shouldAbort;
   const t0 = performance.now();
   let ref;
   let orbit;
@@ -342,14 +343,14 @@ export function prepareView(aim, maxIters, opts = {}) {
   } else if (precomputedRef) {
     // Reuse a scout-traced probe orbit (extend if it survived to probeCap < maxIters).
     if (!precomputedRef.periodic && maxIters > precomputedRef.M && precomputedRef.M >= (opts.precomputedBudget || precomputedRef.M)) {
-      ref = extendReference(precomputedRef, maxIters, { escapeR2: opts.escapeR2 });
+      ref = extendReference(precomputedRef, maxIters, { escapeR2: opts.escapeR2, shouldAbort });
       refMs = performance.now() - t0;
     } else {
       ref = precomputedRef;
       refMs = 0;
     }
   } else if (needExtend) {
-    ref = extendReference(cachedRef, maxIters, { escapeR2: opts.escapeR2 });
+    ref = extendReference(cachedRef, maxIters, { escapeR2: opts.escapeR2, shouldAbort });
     refMs = performance.now() - t0;
   } else {
     const nucleusBudget = opts.tryNucleusIters != null ? opts.tryNucleusIters : maxIters;
@@ -360,11 +361,14 @@ export function prepareView(aim, maxIters, opts = {}) {
         digits,
         scale,
         escapeR2: opts.escapeR2,
+        shouldAbort,
       });
+      if (probe.aborted) return null;
       let nuc = null;
       if (probe.M >= probeCap) {
-        nuc = findPeriodicNucleus(origin, aim, probe, digits, nucleusBudget);
+        nuc = findPeriodicNucleus(origin, aim, probe, digits, nucleusBudget, { shouldAbort });
       }
+      if (shouldAbort && shouldAbort()) return null;
       if (nuc) {
         origin = nuc.origin;
         ref = nuc.ref;
@@ -372,7 +376,7 @@ export function prepareView(aim, maxIters, opts = {}) {
         finalViewDigits = Math.max(digits + 10, 34);
         finalViewEarly = null;
       } else if (probe.M >= probeCap && maxIters > probeCap) {
-        ref = extendReference(probe, maxIters, { escapeR2: opts.escapeR2 });
+        ref = extendReference(probe, maxIters, { escapeR2: opts.escapeR2, shouldAbort });
       } else {
         ref = probe;
       }
@@ -381,10 +385,12 @@ export function prepareView(aim, maxIters, opts = {}) {
         digits,
         scale,
         escapeR2: opts.escapeR2,
+        shouldAbort,
       });
     }
     refMs = performance.now() - t0;
   }
+  if ((ref && ref.aborted) || (shouldAbort && shouldAbort())) return null;
   const t1 = performance.now();
 
   const view = finalViewEarly || viewFromAim(aim, origin, finalViewDigits);
@@ -397,9 +403,11 @@ export function prepareView(aim, maxIters, opts = {}) {
     : blaMinLevelForScale(view.hx, ref.M);
   let bla = null;
   if (wantAlgo === 'BQA') {
-    bla = buildBQA(ref, { eps: blaEps, cAbs, minLevel: blaMinLevel });
+    bla = buildBQA(ref, { eps: blaEps, cAbs, minLevel: blaMinLevel, shouldAbort });
+    if (!bla) return null;
   } else if (wantAlgo === 'BLA') {
-    bla = buildBLA(ref, { eps: blaEps, cAbs, minLevel: blaMinLevel });
+    bla = buildBLA(ref, { eps: blaEps, cAbs, minLevel: blaMinLevel, shouldAbort });
+    if (!bla) return null;
   }
   const blaBuffer = bla ? packBLABuffer(bla) : null;
   const t2 = performance.now();

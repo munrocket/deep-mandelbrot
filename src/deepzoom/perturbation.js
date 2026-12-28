@@ -292,7 +292,7 @@ function finishBLARoots(
 }
 
 function buildBLAMinLevel0(
-  Zx, Zy, M, L, levelWidths, offsets, eps, cAbs, useCAbs, probesU32, payload,
+  Zx, Zy, M, L, levelWidths, offsets, eps, cAbs, useCAbs, probesU32, payload, shouldAbort,
 ) {
   const tileL = L < TILE_SHIFT ? L : TILE_SHIFT;
   const numBlocks = (M + TILE_SIZE - 1) >>> TILE_SHIFT;
@@ -332,6 +332,7 @@ function buildBLAMinLevel0(
   const base0 = offsets[0];
 
   for (let blk = 0; blk < numBlocks; blk++) {
+    if (shouldAbort && (blk & 3) === 0 && shouldAbort()) return -1;
     const start = blk * TILE_SIZE;
     const remM = M - start;
     const blkM = remM < TILE_SIZE ? remM : TILE_SIZE;
@@ -494,11 +495,13 @@ export function buildBLA(ref, opts = {}) {
   const Zx = ref.Zx;
   const Zy = ref.Zy;
   const useCAbs = cAbs > 0;
+  const shouldAbort = opts.shouldAbort;
 
   if (minLevel === 0) {
     const maxPackedR = buildBLAMinLevel0(
-      Zx, Zy, M, L, levelWidths, offsets, eps, cAbs, useCAbs, probesU32, payload,
+      Zx, Zy, M, L, levelWidths, offsets, eps, cAbs, useCAbs, probesU32, payload, shouldAbort,
     );
+    if (maxPackedR < 0) return null;
     writeHeaderBounds(outF32, outU32, maxPackedR);
     return {
       algo: 'BLA', stride: 6, payloadStride: 4,
@@ -545,6 +548,7 @@ export function buildBLA(ref, opts = {}) {
   const doPack1 = minLevel <= 1;
 
   for (let blk = 0; blk < numBlocks; blk++) {
+    if (shouldAbort && (blk & 3) === 0 && shouldAbort()) return null;
     const start = blk * TILE_SIZE;
     const remM = M - start;
     const blkM = remM < TILE_SIZE ? remM : TILE_SIZE;
@@ -858,7 +862,7 @@ function finishBQARoots(
 }
 
 function buildBQAMinLevel0(
-  Zx, Zy, M, L, levelWidths, offsets, eps, cAbs, useCAbs, probesU32, payload,
+  Zx, Zy, M, L, levelWidths, offsets, eps, cAbs, useCAbs, probesU32, payload, shouldAbort,
 ) {
   const tileL = L < TILE_SHIFT ? L : TILE_SHIFT;
   const numBlocks = (M + TILE_SIZE - 1) >>> TILE_SHIFT;
@@ -904,6 +908,7 @@ function buildBQAMinLevel0(
   const base0 = offsets[0];
 
   for (let blk = 0; blk < numBlocks; blk++) {
+    if (shouldAbort && (blk & 3) === 0 && shouldAbort()) return -1;
     const start = blk * TILE_SIZE;
     const remM = M - start;
     const blkM = remM < TILE_SIZE ? remM : TILE_SIZE;
@@ -1129,11 +1134,13 @@ export function buildBQA(ref, opts = {}) {
   const Zx = ref.Zx;
   const Zy = ref.Zy;
   const useCAbs = cAbs > 0;
+  const shouldAbort = opts.shouldAbort;
 
   if (minLevel === 0) {
     const maxPackedR = buildBQAMinLevel0(
-      Zx, Zy, M, L, levelWidths, offsets, eps, cAbs, useCAbs, probesU32, payload,
+      Zx, Zy, M, L, levelWidths, offsets, eps, cAbs, useCAbs, probesU32, payload, shouldAbort,
     );
+    if (maxPackedR < 0) return null;
     writeHeaderBounds(outF32, outU32, maxPackedR);
     return {
       algo: 'BQA', stride: 8, payloadStride: 6,
@@ -1186,6 +1193,7 @@ export function buildBQA(ref, opts = {}) {
   const doPack1 = minLevel <= 1;
 
   for (let blk = 0; blk < numBlocks; blk++) {
+    if (shouldAbort && (blk & 3) === 0 && shouldAbort()) return null;
     const start = blk * TILE_SIZE;
     const remM = M - start;
     const blkM = remM < TILE_SIZE ? remM : TILE_SIZE;

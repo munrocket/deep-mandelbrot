@@ -2,12 +2,13 @@
   import { onMount } from 'svelte';
   import { clone } from 'jampary';
   import {
-    prepareView, digitsForScale, toNumber, negLog10Abs,
-    autoIterations, searchOriginNewtonRaphson,
+    digitsForScale, toNumber, negLog10Abs,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep, originInView,
-    autoAlgoForView, shouldAutoBla, shouldAutoTinyZ, preparedCacheKey, viewHalfExtent,
-    computeReference, findPeriodicNucleus,
+    autoAlgoForView, shouldAutoTinyZ, viewHalfExtent,
   } from './deepzoom/index.js';
+  import { itersForScale } from './deepzoom/reference.js';
+  import { AUTOPILOT_LOG_STEP, sampleItersForAutopilot } from './deepzoom/autopilot.js';
+  import { createCpuWorkerClient, WorkerAbortError, isWorkerAbortError } from './deepzoom/cpuWorkerClient.js';
   import { realFrom, cameraSpec, frexp, deltaDivScale } from './deepzoom/scale.js';
   import {
     createRenderer,
@@ -222,8 +223,8 @@
     let cachedAimKey = null;
     /** Last GPU-scout winner for temporal reuse on the next aim change. */
     let pendingWinner = null;
-    /** Reuse orbit+BLA across pans when origin/imax/digits match. */
-    const preparedCache = { key: null, entry: null };
+    /** Dedicated Web Workers for all heavy CPU calculations (ref, BLA/BQA, Newton, DE, autopilot). */
+    const cpuWorker = createCpuWorkerClient();
     /** @type {{x:any,y:any}[]} probe sites from last origin search */
     let searchProbes = [];
     let drawGen = 0;
@@ -334,33 +335,9 @@
 
     /** Memoized autoIterations result to avoid double probing between previewBudget() and draw(). */
     const autoBudgetCache = { key: '', value: MIN_ITERS };
+    let previewBudgetGen = 0;
 
-    /** Iteration budget for a view: auto heuristic × user mult, or a hash/export pin. */
-    function computeBudget(snap, { reuseSameView = false } = {}) {
-      const key = aimKey(snap);
-      const sameView = !!(reuseSameView && cachedOrigin && cachedAimKey === key);
-      let autoBase = prevAuto;
-      if (!sameView && exportItersExact == null) {
-        const peakHint = pendingWinner && pendingWinner.maxIter > 0
-          ? pendingWinner.maxIter
-          : 0;
-        const pixels = digitPixels();
-        const seedIters = zoomInFromPrev(snap) ? committedAuto : 0;
-        const cacheKey = `${key}|${pixels}|${seedIters}|${peakHint}`;
-        if (autoBudgetCache.key === cacheKey) {
-          autoBase = autoBudgetCache.value;
-        } else {
-          autoBase = autoIterations(snap, committedAuto, {
-            minIters: MIN_ITERS,
-            grid: 8,
-            pixels,
-            seedIters,
-            peakHint,
-          });
-          autoBudgetCache.key = cacheKey;
-          autoBudgetCache.value = autoBase;
-        }
-      }
+    function finalizeBudget(autoBase, sameView) {
       let imax;
       let hashItersThisDraw = null;
       if (exportItersExact != null) {
@@ -375,6 +352,62 @@
       return { autoBase, imax, hashItersThisDraw, sameView };
     }
 
+    /** Fast O(1) synchronous budget floor (used immediately during pan/zoom/deep views). */
+    function fastFloorBudget(snap, seedIters, peakHint) {
+      const floor = itersForScale(snap.hx, { minIters: MIN_ITERS, pixels: digitPixels() });
+      let n = Math.max(MIN_ITERS, floor, seedIters);
+      if (peakHint > 0 && Number.isFinite(peakHint)) {
+        n = Math.max(n, Math.floor(peakHint * 1.25));
+      }
+      return Math.max(MIN_ITERS, Math.floor(n));
+    }
+
+    /** Iteration budget for a view: auto heuristic × user mult, or a hash/export pin. */
+    async function computeBudgetAsync(snap, { reuseSameView = false, gen = drawGen } = {}) {
+      const key = aimKey(snap);
+      const sameView = !!(reuseSameView && cachedOrigin && cachedAimKey === key);
+      let autoBase = prevAuto;
+      if (!sameView && exportItersExact == null) {
+        const peakHint = pendingWinner && pendingWinner.maxIter > 0
+          ? pendingWinner.maxIter
+          : 0;
+        const pixels = digitPixels();
+        const seedIters = zoomInFromPrev(snap) ? committedAuto : 0;
+        const cacheKey = `${key}|${pixels}|${seedIters}|${peakHint}`;
+        if (autoBudgetCache.key === cacheKey) {
+          autoBase = autoBudgetCache.value;
+        } else {
+          const hxN = Math.abs(toNumber(snap.hx));
+          if (!(hxN > 1e-12)) {
+            autoBase = fastFloorBudget(snap, seedIters, peakHint);
+          } else {
+            autoBase = await cpuWorker.autoIterations(snap, committedAuto, {
+              minIters: MIN_ITERS,
+              grid: 8,
+              pixels,
+              seedIters,
+              peakHint,
+            }, { isStale: () => dead || gen !== drawGen });
+          }
+          autoBudgetCache.key = cacheKey;
+          autoBudgetCache.value = autoBase;
+        }
+      }
+      return finalizeBudget(autoBase, sameView);
+    }
+
+    function applyPreviewBudget(snap, autoBase) {
+      const { imax } = finalizeBudget(autoBase, false);
+      if (pendingHashIters == null) prevAuto = autoBase;
+      prevIters = imax;
+      showIters = imax;
+      if (!lockAlgo && !algoPinned) {
+        const nextAlgo = autoAlgoForView(snap.hx, imax);
+        if (nextAlgo !== showAlgo) showAlgo = nextAlgo;
+      }
+      refreshShowFloat(snap.hx, snap.hy);
+    }
+
     /**
      * Show the new budget as soon as the aim changes. Draw still commits the
      * finished-frame value; this keeps footer/URL from sitting on the old count
@@ -385,15 +418,39 @@
       const ratio = viewAspect();
       const snap = snapshotAim(aim);
       snap.hy = clone(realFrom(snap.hx, cameraSpec(snap.hx, currentDigits(snap.hx)))).divNumber(ratio);
-      const { autoBase, imax } = computeBudget(snap);
-      if (pendingHashIters == null) prevAuto = autoBase;
-      prevIters = imax;
-      showIters = imax;
-      if (!lockAlgo && !algoPinned) {
-        const nextAlgo = autoAlgoForView(snap.hx, imax);
-        if (nextAlgo !== showAlgo) showAlgo = nextAlgo;
+      const key = aimKey(snap);
+      const peakHint = pendingWinner && pendingWinner.maxIter > 0 ? pendingWinner.maxIter : 0;
+      const pixels = digitPixels();
+      const seedIters = zoomInFromPrev(snap) ? committedAuto : 0;
+      const cacheKey = `${key}|${pixels}|${seedIters}|${peakHint}`;
+      if (autoBudgetCache.key === cacheKey) {
+        applyPreviewBudget(snap, autoBudgetCache.value);
+        return;
       }
-      refreshShowFloat(snap.hx, snap.hy);
+      const floorBase = fastFloorBudget(snap, seedIters, peakHint);
+      applyPreviewBudget(snap, floorBase);
+
+      const hxN = Math.abs(toNumber(snap.hx));
+      if (!(hxN > 1e-12)) {
+        autoBudgetCache.key = cacheKey;
+        autoBudgetCache.value = floorBase;
+        return;
+      }
+      const pGen = ++previewBudgetGen;
+      cpuWorker.autoIterations(snap, committedAuto, {
+        minIters: MIN_ITERS,
+        grid: 8,
+        pixels,
+        seedIters,
+        peakHint,
+      }, { isStale: () => dead || pGen !== previewBudgetGen }).then((autoBase) => {
+        if (dead || pGen !== previewBudgetGen) return;
+        autoBudgetCache.key = cacheKey;
+        autoBudgetCache.value = autoBase;
+        applyPreviewBudget(snap, autoBase);
+      }).catch((err) => {
+        if (!isWorkerAbortError(err)) console.warn('autoIterations worker error:', err);
+      });
     }
 
     /**
@@ -483,19 +540,6 @@
     let autopilotDiveStarted = 0;
     let autopilotSettling = false;
     let autopilotAcquireBusy = false;
-    let autopilotMod = null;
-    let autopilotModPromise = null;
-
-    function loadAutopilot() {
-      if (autopilotMod) return Promise.resolve(autopilotMod);
-      if (!autopilotModPromise) {
-        autopilotModPromise = import('./deepzoom/autopilot.js').then((m) => {
-          autopilotMod = m;
-          return m;
-        });
-      }
-      return autopilotModPromise;
-    }
 
     function stopAutopilot() {
       const wasOn = autopilotOn;
@@ -518,25 +562,32 @@
     }
 
     function maybeAcquireAutopilotTarget(force = false) {
-      if (!autopilotOn || autopilotAcquireBusy || !autopilotMod) return;
+      if (!autopilotOn || autopilotAcquireBusy) return;
       const logZ = negLog10Abs(aim.hx);
       if (logZ == null || !Number.isFinite(logZ)) return;
-      const step = autopilotMod.AUTOPILOT_LOG_STEP;
+      const step = AUTOPILOT_LOG_STEP;
       if (!force && logZ - lastAutopilotLogZoom < step) return;
       autopilotAcquireBusy = true;
       lastAutopilotLogZoom = logZ;
-      try {
-        const found = autopilotMod.acquireAutopilotTarget(aim, {
-          maxIter: autopilotMod.sampleItersForAutopilot(prevIters || showIters || 1000, aim.hx),
-        });
+      const maxIter = sampleItersForAutopilot(prevIters || showIters || 1000, aim.hx);
+      cpuWorker.acquireAutopilotTarget(
+        snapshotAim(aim),
+        maxIter,
+        { isStale: () => !autopilotOn || dead || deviceLostMarked },
+      ).then((found) => {
+        if (!autopilotOn || dead || deviceLostMarked) return;
         if (found) {
           autopilotTarget = { x: found.x, y: found.y };
         } else {
           lastAutopilotLogZoom -= step * 0.65;
         }
-      } finally {
+      }).catch((err) => {
+        if (!isWorkerAbortError(err)) {
+          lastAutopilotLogZoom -= step * 0.65;
+        }
+      }).finally(() => {
         autopilotAcquireBusy = false;
-      }
+      });
     }
 
     function startAutopilot() {
@@ -548,15 +599,7 @@
       autopilotSettling = false;
       autopilotLast = performance.now();
       autopilotDiveStarted = autopilotLast;
-      if (autopilotMod) {
-        maybeAcquireAutopilotTarget(true);
-      } else {
-        loadAutopilot().then(() => {
-          if (autopilotOn && !dead && !deviceLostMarked) {
-            maybeAcquireAutopilotTarget(true);
-          }
-        });
-      }
+      maybeAcquireAutopilotTarget(true);
       if (!autopilotRaf) autopilotRaf = requestAnimationFrame(autopilotTick);
     }
 
@@ -624,8 +667,7 @@
       cachedOrigin = null;
       cachedAimKey = null;
       pendingWinner = null;
-      preparedCache.key = null;
-      preparedCache.entry = null;
+      cpuWorker.clearCache();
       searchProbes = [];
       prevHx = NaN;
     }
@@ -968,6 +1010,7 @@
 
     function runDraw() {
       return draw().catch((err) => {
+        if (isWorkerAbortError(err)) return;
         console.error(err);
         if (isGpuStorageError(err)) {
           markGpuStorageLimit(gpuErrorText(err));
@@ -997,14 +1040,17 @@
         // Cancel storm: reset settle clock so stride 4/1 waits for a quiet window.
         drawGen += 1;
         aimStableSince = performance.now();
+        cpuWorker.cancelPrep();
         return;
       }
       needsDraw = false;
       runDraw();
     };
 
-    function searchFromNewton(viewAim = aim, imax = prevIters, dig = currentDigits()) {
-      const found = searchOriginNewtonRaphson(viewAim, { maxIters: imax, digits: dig });
+    async function searchFromNewton(viewAim = aim, imax = prevIters, dig = currentDigits(), gen = drawGen) {
+      const found = await cpuWorker.searchNewton(viewAim, imax, dig, {
+        isStale: () => dead || gen !== drawGen,
+      });
       return {
         origin: { x: found.x, y: found.y },
         method: found.method || 'newton',
@@ -1036,7 +1082,8 @@
      * Export/fixtures skip this and keep pickOriginCenter() for determinism.
      * @param viewAim aim snapshot for this pass (live `aim` may move during awaits)
      */
-    async function pickOriginViaScout(imax, dig, viewAim = aim) {
+    async function pickOriginViaScout(imax, dig, viewAim = aim, gen = drawGen) {
+      const isStale = () => dead || gen !== drawGen;
       // Match webgpu scout ceiling (16-bit packed iter).
       const scoutImax = Math.min(imax | 0, 65535);
       const hxNow = Math.abs(toNumber(viewAim.hx));
@@ -1072,68 +1119,62 @@
         seedOrigin = centerOrigin;
       }
 
-      // Step 1: Prepare seed orbit (without running Newton yet).
+      // Step 1: Prepare seed orbit inside the CPU worker (without running Newton yet).
       // Fast-path: if the seed is central and already survives to scoutImax,
       // skip the GPU scout pass (no extra scout pipeline compile or GPU readback stall)
       // and avoid building a throwaway 65k BQA/BLA table when imax > scoutImax.
       const t0 = performance.now();
       const seedCentral = seedOrigin === centerOrigin || originInView(seedOrigin, viewAim, 0.5);
-      let seedPrepared = null;
-      if (imax > scoutImax) {
-        const seedKey = preparedCacheKey(seedOrigin, dig);
-        const cached = preparedCache.key === seedKey ? preparedCache.entry : null;
-        if (cached && cached.ref && cached.ref.periodic) {
-          pendingWinner = null;
-          return {
-            origin: cached.origin,
-            method: 'scout-nucleus',
-            probes: [{ x: cached.origin.x, y: cached.origin.y }],
-            scoutMs: performance.now() - t0,
-            peakIters: imax,
-            seedPrepared: cached,
-          };
-        }
-        const probe = cached && cached.ref && cached.ref.M >= scoutImax
-          ? cached.ref
-          : computeReference(seedOrigin.x, seedOrigin.y, scoutImax, {
-              digits: dig,
-              scale: realFrom(viewAim.hx),
-            });
-        if (seedCentral && probe.M >= scoutImax) {
-          if (imax >= 65536 && dig <= 160) {
-            const nuc = findPeriodicNucleus(seedOrigin, viewAim, probe, dig, imax);
-            if (nuc) {
-              pendingWinner = null;
-              return {
-                origin: nuc.origin,
-                method: 'scout-nucleus',
-                probes: [{ x: nuc.origin.x, y: nuc.origin.y }],
-                scoutMs: performance.now() - t0,
-                peakIters: imax,
-                precomputedRef: nuc.ref,
-              };
-            }
-          }
-          return {
-            origin: seedOrigin,
-            method: 'scout-seed-cap',
-            probes: [{ x: seedOrigin.x, y: seedOrigin.y }],
-            scoutMs: performance.now() - t0,
-            peakIters: scoutImax,
-            precomputedRef: probe,
-            precomputedBudget: scoutImax,
-          };
-        }
-        // Seed escaped early or is off-center: reuse probe (no duplicate orbit trace) for GPU scout.
-        seedPrepared = prepareForOrigin(seedOrigin, scoutImax, dig, viewAim, 0, {
-          precomputedRef: probe,
-          precomputedBudget: scoutImax,
-        });
-      } else {
-        seedPrepared = prepareForOrigin(seedOrigin, scoutImax, dig, viewAim, 0);
+      const seedRes = await cpuWorker.scoutSeed({
+        seedOrigin,
+        viewAim,
+        scoutImax,
+        imax,
+        dig,
+        algo: showAlgo,
+        tinyz: useTinyZ,
+        seedCentral,
+      }, { isStale });
+      if (isStale()) throw new WorkerAbortError();
+
+      if (seedRes.outcome === 'nucleus-cached') {
+        pendingWinner = null;
+        return {
+          origin: seedRes.origin,
+          method: 'scout-nucleus',
+          probes: [{ x: seedRes.origin.x, y: seedRes.origin.y }],
+          scoutMs: performance.now() - t0,
+          peakIters: imax,
+          seedPrepared: seedRes.prepared,
+        };
       }
+      if (seedRes.outcome === 'nucleus') {
+        pendingWinner = null;
+        return {
+          origin: seedRes.origin,
+          method: 'scout-nucleus',
+          probes: [{ x: seedRes.origin.x, y: seedRes.origin.y }],
+          scoutMs: performance.now() - t0,
+          peakIters: imax,
+          precomputedRefId: seedRes.precomputedRefId,
+        };
+      }
+      if (seedRes.outcome === 'seed-cap') {
+        return {
+          origin: seedRes.origin,
+          method: 'scout-seed-cap',
+          probes: [{ x: seedRes.origin.x, y: seedRes.origin.y }],
+          scoutMs: performance.now() - t0,
+          peakIters: scoutImax,
+          precomputedRefId: seedRes.precomputedRefId,
+          precomputedBudget: seedRes.precomputedBudget,
+        };
+      }
+
+      const seedPrepared = seedRes.prepared;
+      const seedRefMeta = seedPrepared && seedPrepared.refMeta;
       // If the seed itself is already a cached periodic nucleus, reuse it directly.
-      if (seedPrepared.ref && seedPrepared.ref.periodic) {
+      if (seedRefMeta && seedRefMeta.periodic) {
         pendingWinner = null;
         return {
           origin: seedPrepared.origin,
@@ -1146,7 +1187,7 @@
       }
       // If the seed is central and already survived the entire frame budget (imax <= scoutImax),
       // no viewport pixel can beat it — skip GPU scout pipeline compile & readback completely.
-      if (seedCentral && seedPrepared.ref && seedPrepared.ref.M >= scoutImax) {
+      if (seedCentral && seedRefMeta && seedRefMeta.M >= scoutImax) {
         return {
           origin: seedPrepared.origin,
           method: zoomIn ? 'center' : 'scout-seed',
@@ -1156,6 +1197,7 @@
           seedPrepared,
         };
       }
+
       const rotor = [Math.sin(viewAim.phi || 0), Math.cos(viewAim.phi || 0)];
       const scoutFrame = {
         rotor,
@@ -1168,17 +1210,20 @@
       };
       if (renderer.ensurePipelineForFrame) {
         await renderer.ensurePipelineForFrame(scoutFrame, { scout: true, trackWinner: true });
+        if (isStale()) throw new WorkerAbortError();
       }
       renderer.scout(scoutFrame);
       await renderer.device.queue.onSubmittedWorkDone();
+      if (isStale()) throw new WorkerAbortError();
       if (deviceLostMarked || (renderer && renderer.lost)) {
         markDeviceLost(renderer && renderer.lostReason ? renderer.lostReason : 'GPU device lost');
         throw new Error(renderer && renderer.lostReason ? renderer.lostReason : 'GPU device lost');
       }
       const winner = await renderer.readWinner();
+      if (isStale()) throw new WorkerAbortError();
 
       if (!winner || !(winner.maxIter > 0)) {
-        const fb = searchFromNewton(viewAim, imax, dig);
+        const fb = await searchFromNewton(viewAim, imax, dig, gen);
         const scoutMs = performance.now() - t0;
         return { origin: fb.origin, method: fb.method || 'newton', probes: fb.probes || [], scoutMs };
       }
@@ -1202,7 +1247,7 @@
 
       // Decide whether the winning scout pixel is strictly better than the seed.
       const hitScoutCeil = winner.maxIter >= scoutImax - 1;
-      const seedSurvived = seedPrepared.ref && seedPrepared.ref.M >= scoutImax;
+      const seedSurvived = seedRefMeta && seedRefMeta.M >= scoutImax;
       const preferWinner = shouldUpgradeOrigin(winner, scoutImax) || (!seedSurvived && hitScoutCeil);
 
       // Step 2 & 3: Running-minimum period detection + Newton nucleus lock-in on the
@@ -1210,39 +1255,47 @@
       const wantNucleusSearch = imax >= 65536 && dig <= 160 && (seedSurvived || hitScoutCeil);
       if (wantNucleusSearch) {
         if (!preferWinner && seedSurvived) {
-          const nuc = findPeriodicNucleus(seedPrepared.origin, viewAim, seedPrepared.ref, dig, imax);
-          if (nuc) {
+          const nucRes = await cpuWorker.scoutNucleus({
+            targetOrigin: seedPrepared.origin,
+            viewAim,
+            dig,
+            imax,
+            probeCap: imax,
+            reuseSeedRefId: seedRes.seedRefId,
+          }, { isStale });
+          if (nucRes.found) {
             pendingWinner = null;
             return {
-              origin: nuc.origin,
+              origin: nucRes.origin,
               method: 'scout-nucleus',
-              probes: [{ x: nuc.origin.x, y: nuc.origin.y }],
+              probes: [{ x: nucRes.origin.x, y: nucRes.origin.y }],
               scoutMs: performance.now() - t0,
               peakIters: imax,
-              precomputedRef: nuc.ref,
+              precomputedRefId: nucRes.precomputedRefId,
             };
           }
         } else {
           // Trace probe orbit at the winning scout coordinate (<= 65536 steps) and test
           // running-minimum periods via Newton; on divergence reuse `probe` directly.
           const probeCap = Math.min(imax, 65536);
-          const probe = computeReference(pendingWinner.origin.x, pendingWinner.origin.y, probeCap, {
-            digits: dig,
-            scale: realFrom(viewAim.hx),
-          });
-          if (probe.M >= probeCap) {
-            const nuc = findPeriodicNucleus(pendingWinner.origin, viewAim, probe, dig, imax);
-            if (nuc) {
-              pendingWinner = null;
-              return {
-                origin: nuc.origin,
-                method: 'scout-nucleus',
-                probes: [{ x: nuc.origin.x, y: nuc.origin.y }],
-                scoutMs: performance.now() - t0,
-                peakIters: imax,
-                precomputedRef: nuc.ref,
-              };
-            }
+          const nucRes = await cpuWorker.scoutNucleus({
+            targetOrigin: pendingWinner.origin,
+            viewAim,
+            dig,
+            imax,
+            probeCap,
+            reuseSeedRefId: 0,
+          }, { isStale });
+          if (nucRes.found) {
+            pendingWinner = null;
+            return {
+              origin: nucRes.origin,
+              method: 'scout-nucleus',
+              probes: [{ x: nucRes.origin.x, y: nucRes.origin.y }],
+              scoutMs: performance.now() - t0,
+              peakIters: imax,
+              precomputedRefId: nucRes.precomputedRefId,
+            };
           }
           // Newton diverged (chaos/filament) → fall back to raw winning scout coordinate
           // reusing its already-computed probe orbit via extendReference.
@@ -1252,15 +1305,13 @@
             probes: [{ x: found.x, y: found.y }],
             scoutMs: performance.now() - t0,
             peakIters: winner.maxIter,
-            precomputedRef: probe,
-            precomputedBudget: probeCap,
+            precomputedRefId: nucRes.precomputedRefId,
+            precomputedBudget: nucRes.precomputedBudget,
           };
         }
       }
 
-      // Attach seedPrepared so draw can warm preparedCache → extendReference
-      // when full imax > scoutImax (same C/digits). Always use seedPrepared.origin
-      // so preparedCacheKey matches the scout cache entry.
+      // Attach seedPrepared so draw can extendReference when full imax > scoutImax (worker cache warmed).
       const keepSeed = () => ({
         origin: seedPrepared.origin,
         method: zoomIn ? 'center' : 'scout-seed',
@@ -1426,16 +1477,15 @@
     }
     onRetryGpu = () => { retryAfterGpuLoss(); };
 
-    function prepareForOrigin(origin, imax, dig, viewAim = aim, tryNucleusIters = 0, extraOpts = null) {
-      return prepareView(viewAim, imax, {
+    function prepareForOrigin(origin, imax, dig, viewAim = aim, tryNucleusIters = 0, extraOpts = null, gen = drawGen) {
+      return cpuWorker.prepare(viewAim, imax, {
         digits: dig,
         origin,
-        cache: preparedCache,
         algo: showAlgo,
         tinyz: useTinyZ,
         tryNucleusIters,
         ...(extraOpts || {}),
-      });
+      }, { isStale: () => dead || gen !== drawGen });
     }
 
     /** Coarse pointer / no-hover → compact timing (phones, tablets). */
@@ -1764,15 +1814,14 @@
       // Export (`?export=lognu`): hash iters exactly so fixtures stay reproducible.
       // Interactive: apply user mult; on hash load use exact iters once and set
       // magnifier = hashIters / auto so later +/- stay relative to the heuristic.
-      const budget = computeBudget(snap, { reuseSameView: true });
+      const budget = await computeBudgetAsync(snap, { reuseSameView: true, gen });
+      if (dead || gen !== drawGen) return;
       const { autoBase, imax, hashItersThisDraw, sameView } = budget;
       // Automatic tiered shader routing (PT / BQA / BLA); skipped when hash algo= pins.
       if (!lockAlgo && !algoPinned) {
         const nextAlgo = autoAlgoForView(snap.hx, imax);
         if (nextAlgo !== showAlgo) {
           showAlgo = nextAlgo;
-          preparedCache.key = null;
-          preparedCache.entry = null;
         }
       }
       // Auto tiny-Z past 1e-151 without writing the URL. tinyz=1 / tinyz=0 pin it.
@@ -1780,8 +1829,6 @@
         const nextTiny = resolveTinyZ(snap.hx, snap.hy);
         if (nextTiny !== useTinyZ) {
           useTinyZ = nextTiny;
-          preparedCache.key = null;
-          preparedCache.entry = null;
         }
       }
       refreshShowFloat(snap.hx, snap.hy);
@@ -1799,10 +1846,11 @@
         originInfo = pickOriginCenter(snap);
       } else {
         try {
-          originInfo = await pickOriginViaScout(imax, dig, snap);
+          originInfo = await pickOriginViaScout(imax, dig, snap, gen);
         } catch (scoutErr) {
+          if (isWorkerAbortError(scoutErr) || dead || gen !== drawGen) return;
           console.warn('GPU scout failed, falling back to Newton:', scoutErr);
-          originInfo = searchFromNewton(snap, imax, dig);
+          originInfo = await searchFromNewton(snap, imax, dig, gen);
         }
       }
       if (!sameView) {
@@ -1814,42 +1862,30 @@
       let cpuMs = 0;
       let gpuMs = 0;
       try {
-        // Deep views (BLA/BQA/heavy CPU prep): let the 150ms ease finish smoothly instead of
-        // freezing rAF mid-transition with synchronous Real orbit/table work.
-        // Shallow views (<5ms prep) start immediately so new textures appear live in-transition.
-        if (transitionActive && !exportLognu && (showAlgo !== 'PT' || shouldAutoBla(snap.hx, imax))) {
-          while (transitionActive && !dead && gen === drawGen) {
-            await yieldFrame();
-          }
-          if (dead || gen !== drawGen) return;
-        } else if (transitionActive) {
-          presentOnce();
-          await yieldFrame();
-          if (dead || gen !== drawGen) return;
-        }
-        // Warm cache from scout seed orbit so prepareView can extendReference
-        // instead of computeReference when origin/digits match.
-        if (originInfo.seedPrepared) {
-          const sp = originInfo.seedPrepared;
-          const key = preparedCacheKey(originInfo.origin, dig);
-          if (preparedCacheKey(sp.origin, dig) === key) {
-            preparedCache.key = key;
-            preparedCache.entry = sp;
-          }
-        }
-        const preparedSnap = prepareForOrigin(
+        // Start orbit/BLA worker preparation immediately in parallel with any active
+        // 150ms transition ease (worker runs off the main thread so rAF stays 60fps).
+        const prepPromise = prepareForOrigin(
           originInfo.origin,
           imax,
           dig,
           snap,
           exportLognu ? imax : 0,
-          originInfo.precomputedRef
+          originInfo.precomputedRefId
             ? {
-                precomputedRef: originInfo.precomputedRef,
+                precomputedRefId: originInfo.precomputedRefId,
                 precomputedBudget: originInfo.precomputedBudget,
               }
             : null,
+          gen,
         );
+        if (transitionActive && !exportLognu) {
+          while (transitionActive && !dead && gen === drawGen) {
+            await yieldFrame();
+          }
+          if (dead || gen !== drawGen) return;
+        }
+        const preparedSnap = await prepPromise;
+        if (dead || gen !== drawGen) return;
         cpuMs = sameView ? 0 : (performance.now() - tCpu0);
         // Scout/CPU done — show cpu only until the last progressive lands.
         showTiming = formatTiming(cpuMs, null);
@@ -1934,6 +1970,7 @@
         showTiming = formatTiming(cpuMs, gpuMs);
         persistUrl({ replace: true });
       } catch (err) {
+        if (isWorkerAbortError(err)) return;
         const msg = gpuErrorText(err);
         if (isGpuStorageError(err)) {
           markGpuStorageLimit(msg);
@@ -2134,6 +2171,7 @@
       if (!interactiveWarp) {
         // Abort in-flight progressive — otherwise it stomps screen/prev mid-gesture.
         drawGen += 1;
+        cpuWorker.cancelPrep();
         clearTimeout(wheelTimer);
         clearTimeout(redrawTimer);
         wheelTimer = null;
@@ -2993,6 +3031,7 @@
       const prevLiveAim = displayAim || liveFloatAim();
       cancelActiveInteraction();
       drawGen += 1;
+      cpuWorker.cancelPrep();
       needsDraw = !!renderer;
       lastDrawnKey = '';
 
@@ -3044,6 +3083,7 @@
           const prevLiveAim = displayAim || liveFloatAim();
           cancelActiveInteraction();
           drawGen += 1;
+          cpuWorker.cancelPrep();
           needsDraw = !!renderer;
           lastDrawnKey = '';
           aim = goHomeAim();
@@ -3075,6 +3115,7 @@
       const prevLiveAim = displayAim || liveFloatAim();
       cancelActiveInteraction();
       drawGen += 1;
+      cpuWorker.cancelPrep();
       needsDraw = !!renderer;
       lastDrawnKey = '';
       aim = next;
@@ -3110,8 +3151,7 @@
       prevPhi = null;
       cachedOrigin = null;
       cachedAimKey = null;
-      preparedCache.key = null;
-      preparedCache.entry = null;
+      cpuWorker.clearCache();
       searchProbes = [];
       beginAimTransition(aim, prevLiveAim);
       syncLocLabels(aim, true);
@@ -3232,6 +3272,7 @@
       window.removeEventListener('popstate', onHashChange);
       clearTimeout(redrawTimer);
       clearTimeout(wheelTimer);
+      cpuWorker.dispose();
       try { delete window.__gbufferCapture; } catch { /* ignore */ }
       try { delete window.__gpuDeviceLost; } catch { /* ignore */ }
       if (renderer) renderer.destroy();
