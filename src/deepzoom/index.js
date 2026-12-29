@@ -88,7 +88,7 @@ export function blaMinLevelForScale(_hx, M = 0) {
 }
 
 /**
- * Physical IEEE-754 f32 perturbation constants governing automatic algo selection:
+ * IEEE-754 f32 precision and bandwidth constants governing automatic algo selection:
  *   - F32_MANTISSA_BITS   = 24   (ε = 2^-24: linear BLA truncation precision)
  *   - BQA_RADIUS_GAIN_BITS = 12  (√ε / ε = 2^12: quadratic BQA radius advantage)
  *   - F32_UNDERFLOW_BITS  = 126  (2^-126: f32 normal floor where GPU skips Q·δ²)
@@ -203,9 +203,9 @@ export function wantTinyZPack(hx, hy = hx, forced = null) {
 }
 
 /**
- * Scientific, memory-aware automatic shader selection when URL does not pin `algo=`.
+ * Analytical Three-Regime Cost Model for automatic shader selection when URL does not pin `algo=`.
  *
- * Balances three physical effects derived from IEEE-754 f32 perturbation theory:
+ * Balances three regimes derived from IEEE-754 f32 perturbation arithmetic and bandwidth:
  *   1. PT vs Skip Table: BQA's quadratic validity radius R_BQA ≈ 2^-12 / |A_l| needs
  *      depth b >= 32 bits (and effective depth b + 3.5·log2(N/50k) >= 40) to amortize
  *      probe overhead over native f32 PT; budgets < 4096 always stay on PT.

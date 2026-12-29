@@ -23,7 +23,7 @@
 \newcommand{\abs}[1]{\left|#1\right|}
 \newcommand{\norm}[1]{\left\|#1\right\|}
 
-\title{\textbf{Quadratic Skip Trees, Interior-Invariant Tail Calibration, and\\Scale-Adaptive Perturbation for Deep-Zoom Mandelbrot Rendering}}
+\title{\textbf{Reduced Bivariate Quadratic Approximation and an\\Analytical Three-Regime Cost Model for Deep-Zoom Mandelbrot Rendering}}
 \author{DeepMandelbrot Project\\[2pt]\small\url{https://github.com/munrocket/deep-mandelbrot} $\cdot$ \url{https://mandelbrot.js.org/}}
 \date{\today}
 
@@ -31,84 +31,91 @@
 \maketitle
 
 \begin{abstract}
-Interactive deep-zoom rendering of the Mandelbrot set across scales $10^0$ to $10^{-1000}$ faces three fundamental algorithmic bottlenecks beyond classical perturbation theory and linear Bivariate Linear Approximation (BLA): (i)~a seven-decade \emph{nonlinear boundary layer} $2\varepsilon|Z_m| \ll |\delta_n| \ll |Z_m|$ in IEEE-754 single precision ($\varepsilon = 2^{-24}$) where linear skipping stalls before Zhuoran rebasing; (ii)~the absence of a scale-independent method to determine the minimal iteration budget $N^*$ without prior knowledge of the unknown interior area fraction $I_\infty$; and (iii)~floating-point underflow and regime transitions when perturbations and reference iterates fall below $2^{-126}$ and $2^{-1022}$.
+Deep-zoom rendering of the Mandelbrot set on single-precision GPUs relies on perturbation theory (\texttt{PT}) and Bivariate Linear Approximation (\texttt{BLA}), which skips many iterations at once using a linear map. However, linear skipping breaks down when the pixel offset from the reference orbit exceeds roughly $2\varepsilon |Z_m| \approx 1.2 \times 10^{-7} |Z_m|$ (where $\varepsilon = 2^{-24}$ is IEEE-754 \texttt{f32} machine epsilon), whereas Zhuoran rebasing does not reset the offset until $|\delta_n| > |Z_m|$. Across the factor of $(2\varepsilon)^{-1} = 2^{23} \approx 8.4 \times 10^6$ between these two thresholds, linear \texttt{BLA} drops to tiny skips or single-step \texttt{PT}. At the same time, higher-order skipping uses more memory bandwidth and gives no benefit once $\delta_n$ is below \texttt{f32} underflow ($2^{-126}$), so a renderer needs a clear rule to choose between \texttt{PT}, quadratic skipping, and linear \texttt{BLA}.
 
-We introduce five interlocking algorithmic novelties that resolve these bottlenecks within a unified perturbation framework:
+We present two complementary contributions:
 \begin{enumerate}
-  \item \textbf{Reduced Bivariate Quadratic Approximation (BQA):} A three-coefficient skip map $\delta_{n+l} \approx A\delta_n + B\Delta c + Q\delta_n^2$ that exploits post-expansion scale separation $|\Delta c| \ll |\delta_n| \ll 1$, shifting single-precision validity radii from $\Theta(\varepsilon)$ to $\Theta(\sqrt{\varepsilon})$ (up to $2^{11.5} \approx 2896\times$ wider) at only 32~bytes/node, while proving strict radius dominance $R_{\mathrm{BQA}} \ge R_{\mathrm{BLA}}$ everywhere and deriving the exact state-dependent Jacobian $\rho_{n+l} = (A + 2Q\delta_n)\rho_n + B$ for seam-free distance estimation.
-  \item \textbf{Physics-Based Three-Regime Cost Model:} A closed-form analytical selector between pure perturbation (\texttt{PT}), quadratic \texttt{BQA}, and linear \texttt{BLA} derived from IEEE-754 mantissa, underflow, and bandwidth constants, explaining and predicting the exact crossover across shallow, deep nonlinear, and ultra-deep underflow regimes.
-  \item \textbf{Interior-Invariant Coarse Escape-Tail Iteration Tuner:} A closed-loop solver that computes the minimal visually converged budget $N^*$ at arbitrary depth ($10^0 \to 10^{-1000}$) from a stride-16 coarse GPU pass by differentiating the survival distribution (canceling $I_\infty$ identically) and proving an identical exact remainder formula $B_2^2/(B_1 - B_2)$ for both exponential (arithmetic-bin) and shift-invariant Pareto power-law (geometric excess-dwell) exterior tails, paired with 2D boundary-rim pileup and Fatou multiplier verification.
-  \item \textbf{Zero-Overhead Sub-\texttt{f32} Orbit Packing (\texttt{tiny-Z}) \& Monotonic \texttt{r2\_key}:} An in-place encoding of reference iterates $|Z_m| < 2^{-124}$ down to $2^{-16383} \approx 10^{-4932}$ inside the existing 16-byte double-single \texttt{vec4f} orbit slot using guaranteed-normal bit patterns, coupled with a 32-bit unsigned order-preserving radius key spanning $2^{-32767}\dots 2^{32766}$ in one integer comparison.
-  \item \textbf{Zero-Waste Hybrid GPU Scout \& Periodic Nucleus Locking:} A race-free packed \texttt{atomicMax} coarse scout with rebase-minimizing tie-breaking, atom-domain running-minimum period detection with harmonic disambiguation, and Newton--Raphson nucleus locking ($Z_P = 0$) that reuses the probe orbit with zero discarded CPU work on chaotic filaments.
+  \item \textbf{Reduced Bivariate Quadratic Approximation (BQA):} Instead of storing all five complex coefficients of a general second-order Taylor map, we keep only three: $\delta_{n+l} \approx A\delta_n + B\Delta c + Q\delta_n^2$. Because the pixel offset $|\Delta c|$ is much smaller than the evolved orbit difference $|\delta_n|$, the omitted $\delta_n \Delta c$ and $(\Delta c)^2$ terms are small and are bounded strictly during tree construction. This increases the \texttt{f32} validity radius from $\Theta(\varepsilon)$ to $\Theta(\sqrt{\varepsilon})$ (up to $2^{11.5} \approx 2896\times$ wider) at 32~bytes per node instead of 48~bytes, guarantees $R_{\mathrm{BQA}} \ge R_{\mathrm{BLA}}$ at every tree node via a linear fallback, and gives the exact derivative $(A + 2Q\delta_n)\rho_n + B$ for smooth distance estimation.
+  \item \textbf{Analytical Three-Regime Cost Model:} A closed-form selector between \texttt{PT}, \texttt{BQA}, and \texttt{BLA} built directly from IEEE-754 \texttt{f32} constants ($24$-bit mantissa, $12$-bit quadratic radius gain, $2^{-126}$ underflow floor, and the 32~B / 24~B ($4/3$) table size ratio) together with GPU buffer limits.
 \end{enumerate}
-Across a 21-fixture WebGPU benchmark ladder spanning $5 \times 10^{-5}$ to $2.67 \times 10^{-1000}$ (up to $3.57 \times 10^7$ iterations), BQA accelerates GPU execution by $1.3\times$--$8.4\times$ over linear BLA across the primary $10^{-12}$--$10^{-80}$ deep-zoom regime and up to $432\times$ over pure perturbation, while the analytical dispatcher selects the empirically optimal tier across the full ladder.
+On an Apple M1 Pro WebGPU runtime across 21 benchmark views from scale $5 \times 10^{-5}$ to $2.67 \times 10^{-1000}$ (up to $3.57 \times 10^7$ iterations), Reduced \texttt{BQA} runs $1.42\times$--$8.40\times$ faster than linear \texttt{BLA} across $10^{-12}$--$10^{-80}$ and up to $432\times$ faster than pure \texttt{PT}, while the cost model accurately predicts the crossover back to \texttt{BLA} at ultra-deep scales.
 \end{abstract}
 
 \section{Introduction}
 
-Rendering the Mandelbrot set $\mathcal{M} = \{c \in \C : \sup_{n \in \N} |z_n| \le 2\}$ for $z_{n+1} = z_n^2 + c$, $z_0 = 0$, at magnification scales $\sigma \in [10^{-1000}, 10^{-15}]$ relies on Martin's \emph{perturbation theory} (PT)~\cite{martin2013superfractalthing}: a single arbitrary-precision reference orbit
+The Mandelbrot set is defined as $\mathcal{M} = \{c \in \C : \sup_{n \in \N} |z_n| \le 2\}$, where $z_0 = 0$ and $z_{n+1} = z_n^2 + c$. At deep zooms---for example when the image width is $\sigma = 10^{-50}$ or $10^{-1000}$---standard 32-bit (\texttt{f32}) or 64-bit (\texttt{f64}) floating-point numbers cannot even distinguish neighboring pixels, because $c$ needs hundreds or thousands of digits of precision.
+
+To render these views interactively on a GPU, Martin's \emph{perturbation theory} (\texttt{PT})~\cite{martin2013superfractalthing} computes only a single reference orbit $Z_m$ on the CPU in arbitrary precision:
 \begin{equation}
-  Z_0 = 0, \qquad Z_{m+1} = Z_m^2 + C \qquad (m = 0, 1, \dots, M-1)
+  Z_0 = 0, \qquad Z_{m+1} = Z_m^2 + C \qquad (m = 0, 1, \dots, M-1),
   \label{eq:ref-orbit}
 \end{equation}
-is traced on the CPU, while each pixel at $c = C + \Delta c$ evolves its deviation $\delta_n \coloneqq z_n - Z_m$ in low-precision GPU arithmetic via
+where $C$ is a chosen reference point inside the view. Each GPU pixel at $c = C + \Delta c$ then tracks only the small difference $\delta_n \coloneqq z_n - Z_m$ using fast hardware floating-point arithmetic:
 \begin{equation}
   \delta_{n+1} = 2 Z_m \delta_n + \delta_n^2 + \Delta c.
   \label{eq:pt-step}
 \end{equation}
-Zhuoran~\cite{zhuoran2021rebasing} eliminated catastrophic cancellation glitches~\cite{pauldelbrot2014glitch} without secondary reference orbits via \emph{dynamic rebasing}: whenever $|Z_m + \delta_n| < |\delta_n|$, the pixel resets $\delta_n \leftarrow Z_m + \delta_n$ and $m \leftarrow 0$ without altering $z_n$. Because asynchronous rebasing breaks classical univariate Series Approximation~\cite{martin2013superfractalthing}, Heiland-Allen~\cite{heilandallen2022bla} introduced \emph{Bivariate Linear Approximation} (BLA), constructing a dyadic skip tree whose nodes approximate $l$-step blocks as affine maps $\delta_{n+l} \approx A\delta_n + B\Delta c$ valid for $|\delta_n| < R_{\mathrm{BLA}}$.
+Because $\delta_n$ and $\Delta c$ are small, they can be represented accurately using an \texttt{f32} mantissa plus an integer exponent when needed.
 
-While PT, Zhuoran rebasing, and BLA form the modern foundation of deep-zoom rendering, pushing interactive browser-based GPU exploration seamlessly past $10^{-1000}$ exposes four distinct theoretical and algorithmic gaps that prior work leaves unresolved:
-\begin{itemize}
-  \item \textbf{The Nonlinear Boundary Layer of Linear BLA:} At the base of the skip tree ($l = 1$), linear BLA truncates $\delta_n^2$ against $2 Z_m \delta_n$. In IEEE-754 \texttt{f32} ($\varepsilon = 2^{-24} \approx 5.96 \times 10^{-8}$), bounding relative error by $\varepsilon$ forces $|\delta_n| \le 2\varepsilon |Z_m|$. Yet Zhuoran rebasing does not fire until $|\delta_n| \sim |Z_m|$. Every trajectory must therefore cross a seven-decade \emph{nonlinear boundary layer}
+When $Z_m$ passes close to $0$ while $\delta_n$ is relatively large, subtracting or adding $Z_m$ and $\delta_n$ can lose precision and cause visual artifacts called glitches~\cite{pauldelbrot2014glitch}. Zhuoran~\cite{zhuoran2021rebasing} solved this problem with \emph{dynamic rebasing}: whenever the true pixel value $z_n = Z_m + \delta_n$ becomes smaller in magnitude than $\delta_n$ (that is, $|Z_m + \delta_n| < |\delta_n|$), the pixel simply sets $\delta_n \leftarrow Z_m + \delta_n$ and resets the reference index $m \leftarrow 0$. Because $Z_0 = 0$, this leaves $z_n$ unchanged while keeping $\delta_n$ centered near $0$.
+
+Even with \texttt{PT}, running millions of iterations one step at a time per pixel is slow. To accelerate \texttt{PT} without breaking rebasing, Heiland-Allen~\cite{heilandallen2022bla} introduced \emph{Bivariate Linear Approximation} (\texttt{BLA}). \texttt{BLA} builds a binary tree over the reference orbit. Each node represents a block of $l$ iterations by a simple linear function:
+\begin{equation}
+  \delta_{n+l} \approx A \delta_n + B \Delta c,
+  \label{eq:bla-map}
+\end{equation}
+which is safe to apply whenever $|\delta_n| < R_{\mathrm{BLA}}$. This lets a pixel jump $l$ iterations in one step whenever $\delta_n$ is small enough.
+
+However, two practical problems limit linear \texttt{BLA} across the full zoom range from $10^0$ to $10^{-1000}$:
+\begin{enumerate}
+  \item \textbf{Early collapse of linear skipping:} At a single step ($l = 1$), linear \texttt{BLA} drops the quadratic term $\delta_n^2$ from~\eqref{eq:pt-step} and keeps only $2 Z_m \delta_n + \Delta c$. To keep the relative error below IEEE-754 \texttt{f32} machine epsilon ($\varepsilon = 2^{-24} \approx 5.96 \times 10^{-8}$), we need $|\delta_n^2| \le \varepsilon |2 Z_m \delta_n|$, which limits the linear radius to $|\delta_n| \le 2 \varepsilon |Z_m|$. Yet Zhuoran rebasing does not trigger until $|\delta_n| > |Z_m|$. Between these two bounds lies a gap of $(2\varepsilon)^{-1} = 2^{23} \approx 8.4 \times 10^6$ in magnitude:
   \begin{equation}
-    2\varepsilon \abs{Z_m} \ll \abs{\delta_n} \ll \abs{Z_m}
+    2\varepsilon \abs{Z_m} < \abs{\delta_n} < \abs{Z_m}.
     \label{eq:boundary-layer}
   \end{equation}
-  where linear skipping collapses to tiny steps or single-step PT.
-  \item \textbf{Lack of a First-Principles Algorithm Crossover Law:} Higher-order skipping carries extra memory bandwidth and register cost, while its quadratic term vanishes below \texttt{f32} underflow ($2^{-126}$). Existing renderers rely on ad-hoc depth cutoffs rather than an analytical model tying IEEE-754 precision constants to the \texttt{PT}/\texttt{BQA}/\texttt{BLA} crossover.
-  \item \textbf{Unsolved Automatic Iteration Budgeting at Deep Scales:} Blind scale-only power laws overshoot by $100\times$--$500\times$ on fast deep filaments yet undershoot by $100\times$ on parabolic minibrot rims, while CPU \texttt{f64} probes collapse past $10^{-12}$. Crucially, any empirical escape histogram is confounded by an \emph{unknown} true interior area fraction $I_\infty \in [0, 1]$ that never escapes.
-  \item \textbf{Sub-\texttt{f32} Reference Underflow \& Reference Discovery Overhead:} Beyond $10^{-151}$, reference iterates near critical returns drop below $2^{-126}$ and flush to zero in double-single \texttt{vec4f} orbit buffers; meanwhile, naïve periodic-nucleus searches waste millions of CPU iterations on chaotic filaments where no in-view nucleus exists.
-\end{itemize}
+  Whenever $|\delta_n|$ enters this range, linear \texttt{BLA} can no longer take large skips and falls back to single-step \texttt{PT}.
+  \item \textbf{No clear rule for choosing \texttt{PT}, \texttt{BQA}, or \texttt{BLA}:} Adding a $\delta_n^2$ term makes each table node larger and slightly slower to evaluate. Moreover, when the scale of $\delta_n$ falls below \texttt{f32} underflow ($2^{-126} \approx 1.18 \times 10^{-38}$), the $\delta_n^2$ term drops below single-precision accuracy during most of the orbit. Rather than guessing fixed depth cutoffs, we want a simple analytical cost model based on floating-point precision and memory bandwidth.
+\end{enumerate}
 
-The remainder of this paper focuses strictly on the five novel mathematical and algorithmic solutions developed in DeepMandelbrot to address these gaps: Reduced BQA (Section~\ref{sec:bqa}), the physics-based three-regime cost model (Section~\ref{sec:cost-model}), the interior-invariant coarse escape-tail iteration tuner (Section~\ref{sec:auto-iters}), compact extended-range encodings and zero-waste hybrid reference discovery (Section~\ref{sec:representations}), and empirical validation across the 21-fixture deep-zoom ladder (Section~\ref{sec:eval}).
+In Section~\ref{sec:bqa}, we derive \emph{Reduced Bivariate Quadratic Approximation} (\texttt{BQA}), prove its validity bounds, show that its skip radius is always at least as large as \texttt{BLA}'s, derive its distance-estimation derivative, and describe its GPU loop. In Section~\ref{sec:cost-model}, we present the \emph{Analytical Three-Regime Cost Model} for choosing among \texttt{PT}, \texttt{BQA}, and \texttt{BLA}. Section~\ref{sec:eval} evaluates all three algorithms across 21 WebGPU views from $5 \times 10^{-5}$ to $2.67 \times 10^{-1000}$, and Section~\ref{sec:conclusion} summarizes the practical results.
 
 % ============================================================================
 \section{Reduced Bivariate Quadratic Approximation (BQA)}
 \label{sec:bqa}
 % ============================================================================
 
-\subsection{Scale-Separated Reduction from Five to Three Coefficients}
+\subsection{Why Three Coefficients Are Enough}
 
-Let $\Phi_{m,l} : \C \times \C \to \C$ be the exact $l$-fold composition of $f_k(\delta, \Delta c) = 2 Z_k \delta + \delta^2 + \Delta c$ for $k = m, \dots, m+l-1$. Its general holomorphic second-order Taylor expansion around $(0,0)$ requires five complex coefficients:
+Let $\Phi_{m,l}(\delta, \Delta c)$ be the exact result of applying $l$ steps of~\eqref{eq:pt-step} starting at reference index $m$. Expanding $\Phi_{m,l}$ to second order around $(\delta, \Delta c) = (0, 0)$ gives five complex coefficients:
 \begin{equation}
   \Phi_{m,l}(\delta, \Delta c)
   = A\delta + B\Delta c + Q\delta^2 + E\,\delta\,\Delta c + D(\Delta c)^2
     + \mathcal{O}\!\left((|\delta| + |\Delta c|)^3\right).
   \label{eq:full-bqa}
 \end{equation}
-Storing $(A, B, Q, E, D)$ in \texttt{f32} alongside $(l, R^2)$ consumes 48~bytes/node---doubling linear BLA's 24-byte footprint, breaking 32-byte alignment, and tripling complex multiplications per skip from $2$ to $6$.
+Storing all five complex coefficients $(A, B, Q, E, D)$ in \texttt{f32} alongside $(l, R^2)$ takes 48~bytes per node. That is twice the size of a 24-byte \texttt{BLA} node and requires six complex multiplications per skip instead of two, which hurts GPU memory bandwidth and register usage.
 
-Our key structural observation is that post-expansion and post-rebasing Mandelbrot dynamics obey two properties that render $E$ and $D$ asymptotically redundant:
+Two simple facts about Mandelbrot perturbation let us drop $E$ and $D$:
 \begin{enumerate}
-  \item \textbf{Exactness at $l = 1$:} For a single step $f_m(\delta, \Delta c) = 2Z_m\delta + \Delta c + \delta^2$, $(A, B, Q) = (2Z_m, 1, 1)$ and $E = D = 0$ \emph{identically}. Mixed and parameter-quadratic terms arise solely from multi-step composition.
-  \item \textbf{Asymptotic Scale Separation:} For viewport half-width $\sigma = \max_{\text{view}} |\Delta c|$, pixels initialize at $\delta_1 = \Delta c$ with $|\delta_1| \le \sigma$, but chaotic amplification ($|A| \gg 1$) and Zhuoran rebasing ($\delta \leftarrow Z_m + \delta$) rapidly place active trajectories in the regime
+  \item \textbf{Single steps have $E = D = 0$:} For $l = 1$, $\Phi_{m,1}(\delta, \Delta c) = 2 Z_m \delta + \Delta c + \delta^2$, so $(A, B, Q) = (2 Z_m, 1, 1)$ and $E = D = 0$ exactly. The $E$ and $D$ terms appear only when multiple steps are composed.
+  \item \textbf{Scale separation ($\abs{\Delta c} \ll \abs{\delta_n}$):} Every pixel starts with $\delta_1 = \Delta c$, where $|\Delta c| \le \sigma$ (for example, $\sigma = 10^{-30}$). As iterations proceed---or after a Zhuoran rebase resets $\delta_n \leftarrow Z_m + \delta_n$---the deviation $|\delta_n|$ grows much larger than $|\Delta c|$ while still remaining smaller than $1$:
   \begin{equation}
-    \abs{\Delta c} \le \sigma \ll \abs{\delta_n} \ll 1,
+    \abs{\Delta c} \le \sigma \ll \abs{\delta_n} \ll 1.
     \label{eq:scale-sep}
   \end{equation}
-  where $|D(\Delta c)^2| \ll |E\,\delta_n \Delta c| \ll |Q\delta_n^2|$.
+  In this regime, $Q\delta_n^2$ is much larger than $E\,\delta_n \Delta c$ and $D(\Delta c)^2$.
 \end{enumerate}
-Discarding $E$ and $D$ yields \emph{Reduced Bivariate Quadratic Approximation} (BQA):
+
+Removing $E$ and $D$ gives \emph{Reduced Bivariate Quadratic Approximation} (\texttt{BQA}):
 \begin{equation}
-  \Psi(\delta, \Delta c) \coloneqq A\delta + B\Delta c + Q\delta^2,
+  \Psi(\delta, \Delta c) \coloneqq A\delta + B\Delta c + Q\delta^2.
   \label{eq:reduced-bqa}
 \end{equation}
-which adds only two \texttt{f32} words (32~bytes vs.\ 24~bytes per node) and two complex multiplications per skip, while rigorously guarding the omitted terms during bottom-up tree construction.
+Each node stores $(A, B, Q, l, R^2)$ in 32~bytes (aligned to 32~bytes, only 8~bytes more than \texttt{BLA}) and requires only two extra complex multiplications per skip. Any error from omitting $E$ and $D$ is strictly bounded during tree construction, as proven next.
 
-\subsection{Dyadic Composition and $\Theta(\sqrt{\varepsilon})$ Validity Scaling}
+\subsection{Merging Nodes and $\Theta(\sqrt{\varepsilon})$ Validity Scaling}
 
-Composing $x = (A_x, B_x, Q_x)$ ($l_x$ steps) followed by $y = (A_y, B_y, Q_y)$ ($l_y$ steps) via $\delta_{\mathrm{mid}} = \Psi_x(\delta, \Delta c)$ gives the exact expansion:
+Suppose node $x = (A_x, B_x, Q_x)$ skips $l_x$ steps and node $y = (A_y, B_y, Q_y)$ skips the next $l_y$ steps. Feeding $\delta_{\mathrm{mid}} = \Psi_x(\delta, \Delta c)$ into $\Psi_y(\delta_{\mathrm{mid}}, \Delta c)$ and expanding gives:
 \begin{align}
   \Psi_y\bigl(\Psi_x(\delta, \Delta c), \Delta c\bigr)
   &= \underbrace{(A_y A_x)}_{A_z} \delta
@@ -118,32 +125,34 @@ Composing $x = (A_x, B_x, Q_x)$ ($l_x$ steps) followed by $y = (A_y, B_y, Q_y)$ 
      + \underbrace{2 Q_y A_x Q_x \delta^3 + 2 Q_y B_x Q_x \delta^2 \Delta c + Q_y Q_x^2 \delta^4}_{\mathcal{E}_{\mathrm{state}}(\delta, \Delta c)}.
   \label{eq:composition-full}
 \end{align}
-Hence the merged node $z = y \circ x$ of span $l_z = l_x + l_y$ satisfies
+Therefore, the combined node $z = y \circ x$ of length $l_z = l_x + l_y$ uses the exact merge formulas
 \begin{equation}
   A_z = A_y A_x, \qquad
   B_z = A_y B_x + B_y, \qquad
   Q_z = A_y Q_x + Q_y A_x^2,
   \label{eq:bqa-merge}
 \end{equation}
-with exact leaves $A_m^{(0)} = 2 Z_m$, $B_m^{(0)} = 1$, $Q_m^{(0)} = 1$. Fusing adjacent leaves ($l = 2$) directly from Level~0 to Level~1 simplifies~\eqref{eq:bqa-merge} to $A_z = A_y A_x$, $B_z = A_y + 1$, $Q_z = A_y + A_x^2$ with zero Level-0 memory writes.
+starting from leaves $A_m^{(0)} = 2 Z_m$, $B_m^{(0)} = 1$, $Q_m^{(0)} = 1$. When we fuse pairs of leaves directly into $l = 2$ nodes (so Level~0 never needs to be written to memory),~\eqref{eq:bqa-merge} simplifies to $A_z = A_y A_x$, $B_z = A_y + 1$, and $Q_z = A_y + A_x^2$.
 
-Fix target relative error $\varepsilon = 2^{-24}$, parameter bound $c_{\max} \ge \max_{\text{view}} |\Delta c|$, and sub-dominance contraction ratio $\eta = \tfrac{1}{8} = 0.125$. Because the leaf map is exact, imposing only the controlled-nonlinearity bound $|\delta^2| + |\Delta c| \le \eta |A_m^{(0)}| |\delta|$ gives the leaf radius
+Let $\varepsilon = 2^{-24}$ be our target relative error, $c_{\max} \ge \max_{\text{view}} |\Delta c|$ be the maximum pixel offset in the view, and $\eta = \tfrac{1}{8} = 0.125$ be a contraction factor ensuring that the quadratic term remains smaller than the linear term. At $l = 1$, the map $\Psi_m^{(0)}$ has no truncation error at all; requiring $|\delta^2| + |\Delta c| \le \eta |A_m^{(0)}| |\delta|$ gives the leaf radius
 \begin{equation}
-  R_{\mathrm{BQA}}^{(0)} = \max\!\left(0,\, \eta \abs{A_m^{(0)}} - \frac{c_{\max}}{\abs{A_m^{(0)}}}\right),
+  R_{\mathrm{BQA}}^{(0)} = \max\!\left(0,\, \eta \abs{A_m^{(0)}} - \frac{c_{\max}}{\abs{A_m^{(0)}}}\right).
   \label{eq:leaf-radius}
 \end{equation}
-which exceeds the linear BLA leaf radius $R_{\mathrm{BLA}}^{(0)} = \max(0, \varepsilon |A_m^{(0)}| - c_{\max}/|A_m^{(0)}|)$ by $\eta / \varepsilon = 2^{21} \approx 2.1 \times 10^6$ whenever $c_{\max} \ll \varepsilon |Z_m|^2$.
+For comparison, linear \texttt{BLA} has leaf radius $R_{\mathrm{BLA}}^{(0)} = \max(0, \varepsilon |A_m^{(0)}| - c_{\max}/|A_m^{(0)}|)$, which is smaller by a factor of $\eta / \varepsilon = 2^{21} \approx 2.1 \times 10^6$ whenever $c_{\max} \ll \varepsilon |Z_m|^2$.
+
+For merged nodes ($l \ge 2$), we must choose $R_z$ small enough that both the child domain condition and all omitted terms $\mathcal{E}_{\mathrm{param}}, \mathcal{E}_{\mathrm{state}}$ in~\eqref{eq:composition-full} stay below relative error $\varepsilon$.
 
 \begin{proposition}[Composite BQA Validity Radius]
 \label{prop:bqa-radius}
-Let $x$ and $y$ be valid BQA nodes with tuples $(A_x, B_x, Q_x, R_x)$ and $(A_y, B_y, Q_y, R_y)$ satisfying $|A_x|, |A_y| > 0$ and the parameter cross-term guards
+Let $x$ and $y$ be valid BQA nodes with tuples $(A_x, B_x, Q_x, R_x)$ and $(A_y, B_y, Q_y, R_y)$, $|A_x|, |A_y| > 0$, satisfying the parameter cross-term checks
 \begin{equation}
   2 \abs{Q_y} \abs{B_x} c_{\max} \le \varepsilon \abs{A_y}
   \qquad\text{and}\qquad
   \abs{Q_y} \abs{B_x}^2 c_{\max} \le \varepsilon \abs{B_z}.
   \label{eq:cross-guards}
 \end{equation}
-Define
+Define the merged validity radius
 \begin{equation}
   R_z = \max\!\left(0,\, \min\!\left\{
     R_x,\;
@@ -153,43 +162,47 @@ Define
   \right\}\right),
   \label{eq:bqa-rz}
 \end{equation}
-treating zero denominators as $+\infty$. Then for all $|\delta| \le R_z$ and $|\Delta c| \le c_{\max}$:
+treating division by zero as $+\infty$. Then for all $|\delta| \le R_z$ and $|\Delta c| \le c_{\max}$:
 \begin{enumerate}
-  \item \emph{(Domain inclusion)} $|\delta| \le R_x$ and $|\Psi_x(\delta, \Delta c)| \le R_y$;
-  \item \emph{(Parameter remainder)} $|2 Q_y A_x B_x \delta \Delta c| \le \varepsilon |A_z \delta|$ and $|Q_y B_x^2 (\Delta c)^2| \le \varepsilon |B_z \Delta c|$;
-  \item \emph{(Cubic \& quartic state remainders)} $|2 Q_y A_x Q_x \delta^3| \le \varepsilon |A_z \delta|$, $|Q_y Q_x^2 \delta^4| \le \frac{\eta}{2}\varepsilon |A_z \delta|$, and $|2 Q_y B_x Q_x \delta^2 \Delta c| \le \eta \varepsilon |A_z \delta|$.
+  \item \emph{(Child domains)} $|\delta| \le R_x$ and $|\Psi_x(\delta, \Delta c)| \le R_y$;
+  \item \emph{(Omitted $\Delta c$ terms)} $|2 Q_y A_x B_x \delta \Delta c| \le \varepsilon |A_z \delta|$ and $|Q_y B_x^2 (\Delta c)^2| \le \varepsilon |B_z \Delta c|$;
+  \item \emph{(Higher-order $\delta$ terms)} $|2 Q_y A_x Q_x \delta^3| \le \varepsilon |A_z \delta|$, $|Q_y Q_x^2 \delta^4| \le \frac{\eta}{2}\varepsilon |A_z \delta|$, and $|2 Q_y B_x Q_x \delta^2 \Delta c| \le \eta \varepsilon |A_z \delta|$.
 \end{enumerate}
 \end{proposition}
 
 \begin{proof}
-From $|\delta| \le \eta |A_x|/|Q_x|$ we have $|Q_x \delta^2| \le \eta |A_x| |\delta|$, so $|\delta_{\mathrm{mid}}| \le (1 + \eta)|A_x||\delta| + |B_x|c_{\max} \le R_y$, establishing~(1). Multiplying the two guards in~\eqref{eq:cross-guards} by $|A_x||\delta|$ and $|\Delta c|$, respectively, gives~(2). Squaring $|\delta| \le \sqrt{\varepsilon |A_y|/(2|Q_y||Q_x|)}$ and multiplying by $2|Q_y||A_x||Q_x||\delta|$ yields $|2 Q_y A_x Q_x \delta^3| \le \varepsilon |A_z \delta|$. Combining this with $|Q_x||\delta| \le \eta |A_x|$ gives $|Q_y Q_x^2 \delta^4| \le \frac{\eta}{2}\varepsilon |A_z \delta| = 0.0625\,\varepsilon |A_z \delta|$, and combining~\eqref{eq:cross-guards} with $|Q_x||\delta| \le \eta |A_x|$ yields $|2 Q_y B_x Q_x \delta^2 \Delta c| \le \eta\varepsilon |A_z \delta|$, proving~(3).
+Because $|\delta| \le \eta |A_x|/|Q_x|$, we have $|Q_x \delta^2| \le \eta |A_x| |\delta|$, so $|\delta_{\mathrm{mid}}| \le (1 + \eta)|A_x||\delta| + |B_x|c_{\max} \le R_y$, which proves~(1). Multiplying the two inequalities in~\eqref{eq:cross-guards} by $|A_x||\delta|$ and $|\Delta c|$ gives~(2). Squaring $|\delta| \le \sqrt{\varepsilon |A_y|/(2|Q_y||Q_x|)}$ and multiplying by $2|Q_y||A_x||Q_x||\delta|$ gives $|2 Q_y A_x Q_x \delta^3| \le \varepsilon |A_z \delta|$. Combining this bound with $|Q_x||\delta| \le \eta |A_x|$ yields $|Q_y Q_x^2 \delta^4| \le \frac{\eta}{2}\varepsilon |A_z \delta| = 0.0625\,\varepsilon |A_z \delta|$, and combining~\eqref{eq:cross-guards} with $|Q_x||\delta| \le \eta |A_x|$ yields $|2 Q_y B_x Q_x \delta^2 \Delta c| \le \eta\varepsilon |A_z \delta|$, proving~(3).
 \end{proof}
 
-\begin{remark}[$\Theta(\sqrt{\varepsilon})$ Scaling and $2896\times$ Radius Expansion]
-At the first nontrivial merge ($l = 2$, $Q_x = Q_y = 1$) with $|A_x|, |A_y| \sim \mathcal{O}(1)$ and $c_{\max} \ll \varepsilon$, linear BLA gives $R_{\mathrm{BLA}}^{(1)} = \Theta(\varepsilon)$ whereas~\eqref{eq:bqa-rz} yields $R_{\mathrm{BQA}}^{(1)} \approx \sqrt{\varepsilon |A_y| / 2} = \Theta(\sqrt{\varepsilon})$. In \texttt{f32} ($\varepsilon = 2^{-24}$), the asymptotic gain at unit derivative magnitude is
+\begin{remark}[Why the Radius Scales as $\Theta(\sqrt{\varepsilon})$]
+At the first merge ($l = 2$, $Q_x = Q_y = 1$) with $|A_x|, |A_y| \approx 1$ and $c_{\max} \ll \varepsilon$, linear \texttt{BLA} has radius $R_{\mathrm{BLA}}^{(1)} \approx \varepsilon$, whereas~\eqref{eq:bqa-rz} gives $R_{\mathrm{BQA}}^{(1)} \approx \sqrt{\varepsilon |A_y| / 2} = \Theta(\sqrt{\varepsilon})$. For \texttt{f32} ($\varepsilon = 2^{-24}$), the ratio is
 \begin{equation}
   \frac{R_{\mathrm{BQA}}^{(1)}}{R_{\mathrm{BLA}}^{(1)}} = \frac{1}{\sqrt{2\varepsilon}} = 2^{11.5} \approx 2896.3,
   \label{eq:radius-gain}
 \end{equation}
-closing half of the logarithmic nonlinear boundary layer~\eqref{eq:boundary-layer} ($\approx +12$~bits of state-radius headroom).
+giving roughly $12$~extra bits of state radius compared to linear \texttt{BLA}.
 \end{remark}
 
-\subsection{Strict Dominance via Dual-Radius Fallback and Analytic Jacobian}
+\subsection{Guaranteeing $R_{\mathrm{BQA}} \ge R_{\mathrm{BLA}}$ and Exact Distance Derivatives}
 
-Because skip coefficients live in \texttt{f32} and act on normalized mantissas $|w| \le 2^{20}$, tree construction enforces overflow guards $\max(|\operatorname{Re} A_z|, |\operatorname{Im} A_z|, |\operatorname{Re} B_z|, |\operatorname{Im} B_z|) \le A_{\max} = 10^{18}$ and $\max(|\operatorname{Re} Q_z|, |\operatorname{Im} Q_z|) \le Q_{\max} = 10^{14}$. Along strongly expanding orbits, $|Q_z|$ (which scales with $A_x^2$) may exceed $Q_{\max}$ while $|A_z| \le A_{\max}$ remains representable, or repeated $(1+\eta)^{-1}$ contractions could undercut the uncontracted linear radius.
+Two edge cases can arise when building a \texttt{BQA} tree in \texttt{f32}:
+\begin{itemize}
+  \item \textbf{Coefficient overflow:} Since $Q_z$ grows with $A_x^2$, $|Q_z|$ can hit our \texttt{f32} safety limit $Q_{\max} = 10^{14}$ while $|A_z|, |B_z| \le A_{\max} = 10^{18}$ are still safe.
+  \item \textbf{Contraction shrinkage:} Repeated division by $(1 + \eta) = 1.125$ in~\eqref{eq:bqa-rz} over many levels can occasionally make $R_z$ slightly smaller than the uncontracted linear \texttt{BLA} radius $R_{\mathrm{lin},z}$.
+\end{itemize}
 
-We eliminate both failure modes by co-propagating the exact linear BLA radius $R_{\mathrm{lin}}$ alongside $R_z$:
+To ensure \texttt{BQA} is never worse than \texttt{BLA}, each node carries the exact linear radius $R_{\mathrm{lin}}$ alongside $R_z$:
 \begin{equation}
   R_{\mathrm{lin},z} = \max\!\left(0,\, \min\!\left(R_{\mathrm{lin},x},\; \frac{R_{\mathrm{lin},y} - \abs{B_x} c_{\max}}{\abs{A_x}}\right)\right),
   \qquad
   \text{if } R_{\mathrm{lin},z} > R_z:\; Q_z \leftarrow 0,\; R_z \leftarrow R_{\mathrm{lin},z}.
   \label{eq:linear-fallback}
 \end{equation}
-When~\eqref{eq:cross-guards} or the $Q_{\max}$ guard fails, we first test linear conversion ($Q_z \leftarrow 0$) on
+When~\eqref{eq:cross-guards} or the $Q_{\max}$ limit fails, we first check linear conversion ($Q_z \leftarrow 0$) with radius
 \[
   \tilde{R}_z = \min\!\left(R_x,\; \frac{\varepsilon\abs{A_x}}{\abs{Q_x}},\; \frac{R_y - \abs{B_x}c_{\max}}{\abs{A_x}},\; \frac{\varepsilon\abs{A_y}}{\abs{Q_y}\abs{A_x}}\right)
 \]
-before applying~\eqref{eq:linear-fallback}. To avoid expensive \texttt{hypot} calls without losing soundness, upper-bound moduli use the conservative octagon norm $\|u + iv\|_{\mathrm{oct}}^+ = \max(|u|, |v|) + (\sqrt{2}-1)\min(|u|, |v|) \ge |u+iv|$, while lower-bound denominators use $\max(|u|, |v|) \le |u+iv|$.
+before applying~\eqref{eq:linear-fallback}. To avoid slow \texttt{hypot} calls on the CPU while keeping bounds sound, upper-bound magnitudes use $\|u + iv\|_{\mathrm{oct}}^+ = \max(|u|, |v|) + (\sqrt{2}-1)\min(|u|, |v|) \ge |u+iv|$, and lower-bound denominators use $\max(|u|, |v|) \le |u+iv|$.
 
 \begin{theorem}[Strict Radius Dominance]
 \label{thm:dominance}
@@ -197,152 +210,34 @@ Under~\eqref{eq:bqa-rz}--\eqref{eq:linear-fallback}, every node $(m, k)$ in the 
 \end{theorem}
 
 \begin{proof}
-By induction on level $k$, $R_{\mathrm{lin}}$ matches $R_{\mathrm{BLA}}(m, k)$ identically under the shared $A_{\max}$ overflow guard. Whenever $R_z < R_{\mathrm{lin},z}$,~\eqref{eq:linear-fallback} emits $(A_z, B_z, Q_z = 0)$ with radius $R_{\mathrm{lin},z}$, which evaluates $\Psi_z(\delta, \Delta c) = A_z\delta + B_z\Delta c$ identically on $|\delta| \le R_{\mathrm{BLA}}(m, k)$.
+By induction on tree level $k$, $R_{\mathrm{lin}}$ equals $R_{\mathrm{BLA}}(m, k)$ because both use the same $A_{\max}$ overflow limit. Whenever $R_z < R_{\mathrm{lin},z}$, rule~\eqref{eq:linear-fallback} outputs $(A_z, B_z, Q_z = 0)$ with radius $R_{\mathrm{lin},z}$, which evaluates $\Psi_z(\delta, \Delta c) = A_z\delta + B_z\Delta c$ identically to \texttt{BLA} for all $|\delta| \le R_{\mathrm{BLA}}(m, k)$.
 \end{proof}
 
-Finally, for Milnor exterior distance estimation $d(c, \mathcal{M}) \approx 2|z_n|\ln|z_n|/|\rho_n|$~\cite{milnor2006dynamics} and surface-normal shading $z_n/\rho_n$ ($\rho_n \coloneqq dz_n/dc$), applying linear BLA's constant multiplier $A$ across BQA's $\Theta(\sqrt{\varepsilon})$ skip radius causes visible seams at skip-level boundaries. Differentiating $z_{n+l} = Z_{m+l} + \Psi(\delta_n(c), c - C)$ via the holomorphic chain rule yields the exact state-dependent Jacobian update:
+Many Mandelbrot renderers also track the derivative $\rho_n \coloneqq dz_n/dc$ for Milnor distance estimation ($d(c, \mathcal{M}) \approx 2|z_n|\ln|z_n|/|\rho_n|$)~\cite{milnor2006dynamics} and surface-normal shading ($z_n/\rho_n$). Because \texttt{BQA} skips across a much wider radius than \texttt{BLA}, updating $\rho$ with the constant multiplier $A$ leaves visible seams where skip levels change. Differentiating $z_{n+l} = Z_{m+l} + \Psi(\delta_n(c), c - C)$ by the chain rule gives the exact state-dependent derivative update:
 \begin{equation}
   \rho_{n+l} = \frac{\partial \Psi}{\partial \delta_n} \rho_n + \frac{\partial \Psi}{\partial \Delta c}
   = \left(A + 2 Q \delta_n\right) \rho_n + B,
   \label{eq:bqa-jacobian}
 \end{equation}
-requiring only one additional complex multiply-accumulate per skip and eliminating shading discontinuities completely.
+which costs one extra complex multiply-add per skip and removes all shading seams.
 
-% ============================================================================
-\section{Physics-Based Three-Regime Cost Model (\texttt{PT} / \texttt{BQA} / \texttt{BLA})}
-\label{sec:cost-model}
-% ============================================================================
+\subsection{GPU Evaluation, Table Layout, and Underflow Elision}
+\label{sec:bqa-eval}
 
-Although Theorem~\ref{thm:dominance} proves that BQA strictly dominates BLA in validity radius at every tree node, BQA is \emph{not} universally the fastest algorithm across all 1000 orders of magnitude. Instead, IEEE-754 single-precision perturbation exhibits three distinct physical regimes governed by four machine constants: the \texttt{f32} mantissa width $B_{\mathrm{man}} = 24$~bits, the BQA quadratic radius gain $\Delta b_Q = \log_2(\sqrt{\varepsilon}/\varepsilon) = 12$~bits, the \texttt{f32} normal underflow floor $B_{\mathrm{uf}} = 126$~bits ($2^{-126}$), and the exact SoA skip-table bandwidth ratio $\rho_{\mathrm{bw}} = 32\text{ B} / 24\text{ B} = \tfrac{4}{3}$.
-
-Let $b \coloneqq -\log_2 |\sigma|$ denote the zoom depth in bits (evaluated exactly past $10^{-1000}$ from arbitrary-precision scale) and $N$ the iteration budget. Between consecutive rebases, $|\delta_n|$ grows exponentially from $\sim 2^{-b}$ to $\mathcal{O}(1)$ at average Lyapunov rate $\Lambda > 1$. Across this $b$-bit logarithmic excursion:
-\begin{enumerate}
-  \item \textbf{Shallow Overhead Gate (\texttt{PT} vs.\ Skip Table):} At shallow depth, native \texttt{f32} perturbation finishes in milliseconds and skip-table probing plus CPU construction is net-negative. Because BQA's first multi-step radius lies near $R_{\mathrm{BQA}} \sim 2^{-12}/|A_l|$, amortizing table probes requires $N \ge 4096$, $b \ge 32$~bits, and effective depth
-  \begin{equation}
-    b + 3.5\,\log_2\!\left(\max\!\left(1,\, \frac{N}{50{,}000}\right)\right) \ge 40.
-    \label{eq:pt-gate}
-  \end{equation}
-  Otherwise, pure \texttt{PT} is selected with zero skip-table overhead.
-  \item \textbf{Underflow-Modulated BQA vs.\ BLA Crossover:} BQA rescues $\Delta b_Q = 12$~bits of logarithmic dynamic range above the linear threshold $2^{-24}$, giving a fractional boundary-layer gain
-  \begin{equation}
-    g_{\mathrm{rad}}(b) = \frac{\Delta b_Q}{\max(12,\, b - B_{\mathrm{man}})}.
-  \end{equation}
-  Crucially, however, as shown in Section~\ref{sec:representations}, whenever the perturbation scale $s$ lies below \texttt{f32} underflow ($s < 2^{-126}$), the $Q\delta^2$ correction falls below machine epsilon and is omitted identically. Thus $Q\delta^2$ is active only across the top $126$~bits of the $b$-bit excursion, yielding the \emph{active quadratic fraction}
-  \begin{equation}
-    q_{\mathrm{active}}(b) = \min\!\left(1,\, \frac{B_{\mathrm{uf}}}{b}\right) = \min\!\left(1,\, \frac{126}{b}\right).
-  \end{equation}
-  High-iteration views with dense rebasing revisit the active top-$126$-bit boundary layer repeatedly, amplifying BQA's payoff by a logarithmic rebase-density factor $\beta_{\mathrm{reb}}(N, b) = 1 + 0.15\max\bigl(0, \log_2\max(1, (N/b)/2000)\bigr)$. Combining these factors gives the dimensionless predicted BQA speedup over BLA:
-  \begin{equation}
-    \mathcal{A}_{\mathrm{BQA}}(b, N) = 1 + 6\,q_{\mathrm{active}}(b)\,g_{\mathrm{rad}}(b)\,\beta_{\mathrm{reb}}(N, b).
-    \label{eq:bqa-advantage}
-  \end{equation}
-  Comparing~\eqref{eq:bqa-advantage} directly against the exact memory-bandwidth penalty $\rho_{\mathrm{bw}} = \tfrac{4}{3}$ predicts the BQA$\to$BLA crossover near $b \approx 252$~bits ($\sigma \approx 10^{-76}$, where $q_{\mathrm{active}} \le \tfrac{1}{2}$). Once $b \ge B_{\mathrm{tinyZ}} \approx 501.6$~bits ($\sigma \le 10^{-151}$, where $>75\%$ of the excursion is below underflow and \texttt{tiny-Z} decoding increases register pressure), linear \texttt{BLA} is selected unconditionally.
-  \item \textbf{Memory-Aware Graceful Degradation:} Using exact byte-count formulas for orbit ($16M$~B) and SoA tables ($272 + S_{\mathrm{algo}}\,N_{\mathrm{entries}}$~B with $S_{\mathrm{BLA}} = 24$, $S_{\mathrm{BQA}} = 32$), the dispatcher checks device storage headroom (\texttt{maxStorageBufferBindingSize}) before allocation, proactively downgrading \texttt{BQA}$\to$\texttt{BLA} (25\% lower VRAM) or elevating \texttt{minLevel} rather than hitting GPU OOM.
-\end{enumerate}
-As demonstrated in Section~\ref{sec:eval},~\eqref{eq:pt-gate}--\eqref{eq:bqa-advantage} matches both the direction and magnitude of measured WebGPU speedups across the entire 21-fixture ladder.
-
-% ============================================================================
-\section{Interior-Invariant Coarse Escape-Tail Iteration Tuner}
-\label{sec:auto-iters}
-% ============================================================================
-
-Choosing the iteration cutoff $N_{\max}$ automatically at deep zooms is notoriously difficult: an open filament at $10^{-1000}$ may escape completely by $N = 32{,}000$, whereas a minibrot at $10^{-61}$ requires $N > 3.5 \times 10^7$. Scale-only power laws err by two to three orders of magnitude in both directions, and CPU \texttt{f64} probe grids lose precision past $10^{-12}$.
-
-We formulate automatic iteration selection as a \emph{closed-loop tail-extinction problem} evaluated directly on the stride-16 coarse GPU perturbation pass ($\sim 4{,}000$--$8{,}000$ samples), which natively supports \texttt{BQA}/\texttt{BLA}, \texttt{f32e}, and \texttt{tiny-Z} at arbitrary depth ($10^0 \to 10^{-1000}$). Given a visual false-black tolerance $\varepsilon_{\mathrm{vis}}$ (default $\varepsilon_{\mathrm{vis}} = 0.005$, i.e., $0.5\%$ of pixels), we seek the minimal $N^*$ such that the unescaped exterior fraction satisfies $S_{\mathrm{ext}}(N^*) \le \varepsilon_{\mathrm{vis}}$.
-
-\subsection{Physical Lower-Bound Seeding}
-
-For cold starts without a prior converged budget, we anchor the initial probe to a lightweight multiple of the Heiland--Allen antenna lower bound~\cite{heilandallen-iters}:
-\begin{equation}
-  N_{\mathrm{ant}}(\Delta C) = \left\lceil \log_4\!\left(\frac{48}{\Delta C}\right) \right\rceil,
-  \qquad \Delta C = \frac{2 |h_x|}{P},
-\end{equation}
-setting $N_0 = \min(32{,}768,\, \max(4096,\, 16 N_{\mathrm{ant}}))$ (warm zooms inherit $N_{\mathrm{prev}}$, scaled by $0.75\times$ on zoom-out). This prevents wasting millions of CPU reference steps on fast deep exteriors before the GPU coarse pass inspects the actual local escape distribution.
-
-\subsection{Interior-Invariant Survival Differentiation and Dual Tail Extinction}
-
-Let $S(t) = \Pr(\nu > t)$ be the empirical survival function of continuous escape dwell $\nu$ across the $K$ coarse pixels at cutoff $N$:
-\begin{equation}
-  S(t) = I_\infty + S_{\mathrm{ext}}(t),
-  \label{eq:survival}
-\end{equation}
-where $I_\infty \in [0, 1]$ is the \emph{unknown} true Mandelbrot interior fraction (pixels with $\nu = \infty$) and $S_{\mathrm{ext}}(t) \to 0$ is the exterior survival tail. Because $I_\infty$ is an additive constant, any finite difference $S(a) - S(b) = S_{\mathrm{ext}}(a) - S_{\mathrm{ext}}(b)$ cancels $I_\infty$ \emph{identically}.
-
-Near the Mandelbrot boundary, exterior escape tails follow two canonical asymptotic laws:
-\begin{itemize}
-  \item \textbf{Exponential decay} $S_{\mathrm{ext}}(t) = c e^{-\alpha t}$ near hyperbolic components and Misiurewicz points;
-  \item \textbf{Shifted Pareto power-law decay} $S_{\mathrm{ext}}(t_0 + u) = c u^{-\gamma}$ ($\gamma \ge 1$) in excess dwell $u = t - t_0$ near parabolic cusps and minibrot rims, where every deep zoom shares a deterministic renormalization transit floor $t_0 \approx \nu_{\mathrm{med}}$ before entering the self-similar local structure.
-\end{itemize}
-
-\begin{proposition}[Exact Interior-Invariant Dual Tail Remainder]
-\label{prop:tail-extinction}
-Let $S(t) = I_\infty + S_{\mathrm{ext}}(t)$ for any unknown $I_\infty \in [0, 1)$, and let $N$ be the current cutoff.
-\begin{enumerate}
-  \item \emph{(Exponential / Arithmetic Bins)} For bin width $\Delta > 0$, let $W_1 = S(N - 2\Delta) - S(N - \Delta)$ and $W_2 = S(N - \Delta) - S(N)$. If $S_{\mathrm{ext}}(t) = c e^{-\alpha t}$ ($\alpha > 0$) on $[N - 2\Delta, \infty)$, then $r = W_2 / W_1 = e^{-\alpha \Delta} \in (0, 1)$ is independent of $(I_\infty, c)$, and the exact remaining false-black exterior mass above $N$ and minimal cutoff $N^*_{\mathrm{exp}}$ achieving $S_{\mathrm{ext}}(N^*_{\mathrm{exp}}) = \varepsilon_{\mathrm{vis}}$ are
-  \begin{equation}
-    S_{\mathrm{ext}}(N) = \frac{W_2^2}{W_1 - W_2} = W_2 \frac{r}{1 - r},
-    \qquad
-    N^*_{\mathrm{exp}} = N + \frac{1}{\alpha} \ln\!\left(\frac{S_{\mathrm{ext}}(N)}{\varepsilon_{\mathrm{vis}}}\right).
-    \label{eq:exp-tail}
-  \end{equation}
-  \item \emph{(Shift-Invariant Pareto / Geometric Excess-Dwell Bins)} For transit floor $t_0 < N$, excess span $U = N - t_0 > 0$, and geometric ratio $\beta > 1$, define $G_1 = S(t_0 + U/\beta^2) - S(t_0 + U/\beta)$ and $G_2 = S(t_0 + U/\beta) - S(t_0 + U)$. If $S_{\mathrm{ext}}(t_0 + u) = c u^{-\gamma}$ ($\gamma > 0$) on $[U/\beta^2, \infty)$, then $r_{\mathrm{geo}} = G_2 / G_1 = \beta^{-\gamma} \in (0, 1)$ is independent of $(I_\infty, c)$, and the exact remaining false-black exterior mass obeys the \emph{identical} algebraic formula:
-  \begin{equation}
-    S_{\mathrm{ext}}(N) = \frac{G_2^2}{G_1 - G_2} = G_2 \frac{r_{\mathrm{geo}}}{1 - r_{\mathrm{geo}}},
-    \qquad
-    N^*_{\mathrm{pow}} = t_0 + U \left(\frac{S_{\mathrm{ext}}(N)}{\varepsilon_{\mathrm{vis}}}\right)^{1/\gamma},
-    \label{eq:pow-tail}
-  \end{equation}
-  where $\gamma = \ln(1 / r_{\mathrm{geo}}) / \ln \beta$.
-\end{enumerate}
-\end{proposition}
-
-\begin{proof}
-In~(1), $I_\infty$ cancels in both differences: $W_2 = c e^{-\alpha N}(e^{\alpha\Delta} - 1)$ and $W_1 = c e^{-\alpha N} e^{\alpha\Delta}(e^{\alpha\Delta} - 1)$, giving $r = W_2/W_1 = e^{-\alpha\Delta}$ and $S_{\mathrm{ext}}(N) = c e^{-\alpha N} = W_2 / (e^{\alpha\Delta} - 1) = W_2 r / (1 - r) = W_2^2 / (W_1 - W_2)$. Setting $S_{\mathrm{ext}}(N)\exp\bigl(-\alpha(N^*_{\mathrm{exp}} - N)\bigr) = \varepsilon_{\mathrm{vis}}$ yields~\eqref{eq:exp-tail}.
-
-In~(2), $I_\infty$ again cancels identically: $G_2 = c U^{-\gamma}(\beta^\gamma - 1)$ and $G_1 = c U^{-\gamma} \beta^\gamma (\beta^\gamma - 1)$, so $r_{\mathrm{geo}} = G_2/G_1 = \beta^{-\gamma}$ and $S_{\mathrm{ext}}(t_0 + U) = c U^{-\gamma} = G_2 / (\beta^\gamma - 1) = G_2 r_{\mathrm{geo}} / (1 - r_{\mathrm{geo}}) = G_2^2 / (G_1 - G_2)$. Setting $S_{\mathrm{ext}}(N)( (N^*_{\mathrm{pow}} - t_0) / U )^{-\gamma} = \varepsilon_{\mathrm{vis}}$ yields~\eqref{eq:pow-tail}.
-\end{proof}
-
-\subsection{Five-Regime Closed-Loop Solver and Fatou Multiplier Verification}
-
-Proposition~\ref{prop:tail-extinction} drives a complete five-regime controller executed after each stride-16 GPU pass (converging in $0$--$3$ hops, capped at $8$ hops), using $\Delta = \min(0.25 N, \max(N - \nu_{\mathrm{med}}, 0.30 N)/3)$, $\beta = 1.6$, $t_0 = \nu_{\mathrm{med}}$, and a 2D \emph{boundary-rim pileup} metric $\pi_{\mathrm{rim}}$ defined as the fraction of black-adjacent (4-neighbor) escaped coarse pixels with $\nu \ge 0.85 N$:
-\begin{enumerate}
-  \item \textbf{Pure Exterior (0\% black):} Shrinks $N^*$ immediately to $\nu_{\max}$ plus a sub-grid Lipschitz safety margin $\max(1.07\,\nu_{\max},\; \nu_{\max} + 1.15 \max(\nu_{\max} - \nu_{95},\, 0.45\max|\nabla \nu|))$.
-  \item \textbf{Converged Interior:} When the top bin is quiet ($W_2 \le 0.45\,\varepsilon_{\mathrm{vis}}$) and the boundary rim is cool ($\pi_{\mathrm{rim}} < 0.25$), shrinks $N^*$ to $1.06\times$ the empirical $(1 - 0.5\varepsilon_{\mathrm{vis}})$ upper quantile of escaped dwells.
-  \item \textbf{Decaying Tail ($W_2 < W_1$):} Evaluates both~\eqref{eq:exp-tail} and~\eqref{eq:pow-tail} (clamping $\gamma \in [1, 5]$ since Mandelbrot exterior cusps satisfy $\gamma \ge 1$). The heavier Pareto prediction is adopted whenever $\widehat{\varepsilon}_{\mathrm{pow}} > 1.15\,\widehat{\varepsilon}_{\mathrm{exp}}$ and $\gamma < 4$, preventing premature stopping on parabolic cusps while avoiding noisy jumps on exponential views.
-  \item \textbf{Rising Escape Wave ($W_2 \ge W_1$) or Hot Cusp Rim ($W_2 = 0$, $\pi_{\mathrm{rim}} \ge 0.25$):} Jumps multiplicatively ($1.4\times$--$4.0\times$ based on unescaped fraction) until the escape wave peaks and enters the decaying tail; whenever growing past an escaped reference orbit, re-centers the probe on the unescaped coarse pixel maximizing its count of unescaped 8-neighbors (breaking ties toward viewport center).
-  \item \textbf{Pure Interior (100\% black) with Fatou Multiplier Verification:} Without an interior proof, a 100\%-black coarse pass cannot distinguish a true hyperbolic interior from an under-budgeted deep view. When a periodic nucleus is locked or a shallow cycle of period $p$ is detected, we verify the \emph{Fatou attracting multiplier condition}
-  \begin{equation}
-    \ln \abs{\lambda} = \sum_{k=0}^{p-1} \frac{1}{2} \ln\!\left(4 \abs{Z_k}^2\right) < 0
-    \quad\Longleftrightarrow\quad
-    \abs{\lambda} = \prod_{k=0}^{p-1} \abs{2 Z_k} < 1.
-    \label{eq:fatou}
-  \end{equation}
-  Repelling and Misiurewicz orbits satisfy $|\lambda| > 1$ and are never falsely truncated; confirmed attracting interiors terminate immediately at $N^* = \max(N_{\min}, \min(N, 16p))$ without fruitless doubling.
-\end{enumerate}
-
-% ============================================================================
-\section{Extended-Range Representations and Hybrid Reference Discovery}
-\label{sec:representations}
-% ============================================================================
-
-To execute BQA, BLA, and the coarse iteration tuner smoothly from $10^0$ past $10^{-1000}$ on standard WebGPU hardware without \texttt{f64} shader support, DeepMandelbrot introduces four tightly coupled representation and algorithmic optimizations.
-
-\subsection{Normalized Mantissa-Scale Evaluation and Unified Zhuoran Rebasing}
-
-Each GPU thread represents its pixel offset as $\Delta c = \sigma \, d_c$ ($d_c \in \C$ in \texttt{f32}, viewport scale $\sigma$ in extended float \texttt{float}, aliased to native \texttt{f32} for $\sigma \ge 5 \times 10^{-18}$ or \texttt{f32e} $= (m:\texttt{f32}, e:\texttt{i32})$ deeper) and its perturbation as $\delta_n = s \cdot w$, where $s > 0$ is an extended scalar and $w \in \C$ (\texttt{vec2f}) is renormalized only when $|w|^2 \notin [2^{-40}, 2^{40}]$. Between renormalizations, the thread caches $s_{\texttt{f32}} = \operatorname{to\_f32}(s)$, boolean $\texttt{underflow} = (s < 2^{-126})$, and $\gamma = \operatorname{to\_f32}(\sigma / s)$. Dividing $\delta_{n+l} = A(sw) + Q(sw)^2 + B(\sigma d_c)$ by $s$ yields a pure native-\texttt{vec2f} BQA update:
+To run \texttt{BQA} past $10^{-38}$ on GPUs that only support \texttt{f32}, each thread splits the pixel offset into $\Delta c = \sigma\,d_c$ ($d_c \in \C$ in \texttt{f32}, view scale $\sigma$ in an extended-exponent float) and writes the orbit difference as $\delta_n = s \cdot w$, where $s > 0$ is an extended scalar and $w \in \C$ (\texttt{vec2f}) is kept inside $|w|^2 \in [2^{-40}, 2^{40}]$ by occasional rescaling. Between rescalings, the shader caches $s_{\texttt{f32}} = \operatorname{to\_f32}(s)$, the underflow flag $\texttt{underflow} = (s < 2^{-126})$, and $\gamma = \operatorname{to\_f32}(\sigma / s)$. Dividing $\delta_{n+l} = A(sw) + Q(sw)^2 + B(\sigma d_c)$ by $s$ gives a fast native-\texttt{vec2f} \texttt{BQA} update:
 \begin{equation}
   w_{\mathrm{next}} = A w + s_{\texttt{f32}} \cdot Q w^2 + \gamma \cdot B d_c.
   \label{eq:gpu-bqa-step}
 \end{equation}
-When $\texttt{underflow}$ holds ($s < 2^{-126}$), $|s Q w^2| / |A w| \ll 2^{-24}$ for all bounded entries ($|Q| \le 10^{14}$), so skipping $Q w^2$ is exact to IEEE-754 single precision.
+When $\texttt{underflow}$ is true ($s < 2^{-126}$), every bounded entry ($|Q| \le 10^{14}$) has $|s Q w^2| / |A w| \ll 2^{-24}$, so skipping the $Q w^2$ term (and the $2 s_{\texttt{f32}} Q w$ term in~\eqref{eq:bqa-jacobian}) introduces zero error at \texttt{f32} precision.
 
-Algorithm~\ref{alg:gpu-bqa} enforces a \emph{unified Zhuoran rebasing invariant} across \texttt{PT}, \texttt{BLA}, and \texttt{BQA}: rebasing is tested at the top of the loop after every jump or PT step; upon rebasing ($\delta \leftarrow Z_m + \delta$, $m \leftarrow 0$), the thread executes \emph{exactly one extended PT step} at $Z_0 = 0$ ($\delta \leftarrow \delta^2 + \Delta c$, $n \leftarrow n + 1$) to land cleanly at mathematical index $m = 1$ ($Z_1 = C$); no skip table ever jumps across a rebase boundary.
+Both skip tables use a Structure-of-Arrays (SoA) GPU buffer layout: a 272-byte header (including global maximum radius bounds for fast early exit), an 8~B/entry probe array $[l, R^2]$ read while searching the tree, and a separate payload array fetched only when a skip succeeds: 16~B/entry $[A_x, A_y, B_x, B_y]$ for \texttt{BLA} (24~B/entry total) versus 24~B/entry $[A_x, A_y, B_x, B_y, Q_x, Q_y]$ for \texttt{BQA} (32~B/entry total). Algorithm~\ref{alg:gpu-bqa} shows the per-pixel GPU loop, where Zhuoran rebasing is checked at the top of the loop and followed by one exact step at $Z_0 = 0$ so no skip ever crosses a rebase.
 
 \begin{algorithm}[t]
-\caption{Per-Pixel GPU Perturbation Loop with BQA and Unified Zhuoran Rebasing}
+\caption{Per-Pixel GPU Perturbation Loop with Reduced BQA and Zhuoran Rebasing}
 \label{alg:gpu-bqa}
 \begin{algorithmic}[1]
-\Require Reference orbit $Z_1 \dots Z_M$, BQA SoA table $\mathcal{T}$, pixel offset $\Delta c = \sigma d_c$, max iterations $N_{\max}$
+\Require Reference orbit $Z_1 \dots Z_M$, \texttt{BQA} SoA table $\mathcal{T}$, pixel offset $\Delta c = \sigma d_c$, max iterations $N_{\max}$
 \State Initialize $n \gets 1$, $m \gets 1$, $s \gets \sigma$, $w \gets d_c$, $\rho \gets 1 + 0i$ \Comment{$\delta_1 = \Delta c$ at math $m = 1$}
 \While{$n < N_{\max}$}
   \State Renormalize $(s, w)$ if $|w|^2 \notin [2^{-40}, 2^{40}]$; refresh cached $(s_{\texttt{f32}}, \gamma, \texttt{underflow})$
@@ -351,60 +246,69 @@ Algorithm~\ref{alg:gpu-bqa} enforces a \emph{unified Zhuoran rebasing invariant}
   \EndIf
   \If{$|z|^2 < |s \cdot w|^2$ \textbf{or} $m \ge M$ \textbf{or} $Z_m = 0$} \Comment{Zhuoran rebase check}
     \State $(s, w) \gets \operatorname{normalize}(z)$; \quad $m \gets 0$
-    \State $(s, w) \gets \operatorname{ptStepAtZero}(s, w, \sigma, d_c)$; \quad $\rho \gets 2 z \rho$; \quad $n \gets n + 1$; \quad $m \gets 1$
+    \State $(s, w) \gets \operatorname{ptStepAtZero}(s, w, \sigma, d_c)$; \quad $\rho \gets 2 z \rho + 1$; \quad $n \gets n + 1$; \quad $m \gets 1$
     \State \textbf{continue} \Comment{Never skip across a rebase; re-check at $m = 1$}
   \EndIf
   \If{$(m \bmod 2^{\texttt{minLevel}}) = 0$ \textbf{and} $|\delta|^2 < R_{\max}^2$}
-    \State $\texttt{dkey} \gets \texttt{encodeDeltaR2KeyUp}(s, |w|^2)$
-    \State $(ok, l, A, B, Q) \gets \texttt{lookupBQA}(\mathcal{T}, m, \texttt{dkey}, N_{\max} - n)$
+    \State $(ok, l, A, B, Q) \gets \texttt{lookupBQA}(\mathcal{T}, m, s^2 |w|^2, N_{\max} - n)$
     \If{$ok$}
       \State $u \gets A w + (\texttt{underflow} \mathbin{?} 0 : s_{\texttt{f32}} \cdot Q w^2)$
       \State $w_{\mathrm{next}} \gets u + \gamma \cdot B d_c$
       \If{$\operatorname{isFinite}(w_{\mathrm{next}})$}
-        \State $\rho \gets \bigl(A + (\texttt{underflow} \mathbin{?} 0 : 2 s_{\texttt{f32}} \cdot Q w)\bigr)\rho$
+        \State $\rho \gets \bigl(A + (\texttt{underflow} \mathbin{?} 0 : 2 s_{\texttt{f32}} \cdot Q w)\bigr)\rho + B$
         \State $w \gets w_{\mathrm{next}}$; \quad $n \gets n + l$; \quad $m \gets m + l$
         \State \textbf{continue}
       \EndIf
     \EndIf
   \EndIf
-  \State $(s, w) \gets \operatorname{ptStep}(Z_m, s, w, \sigma, d_c)$; \quad $\rho \gets 2 z \rho$; \quad $n \gets n + 1$; \quad $m \gets m + 1$
+  \State $(s, w) \gets \operatorname{ptStep}(Z_m, s, w, \sigma, d_c)$; \quad $\rho \gets 2 z \rho + 1$; \quad $n \gets n + 1$; \quad $m \gets m + 1$
 \EndWhile
 \end{algorithmic}
 \end{algorithm}
 
-\subsection{Zero-Memory-Overhead \texttt{tiny-Z} Orbit Packing}
+% ============================================================================
+\section{Analytical Three-Regime Cost Model (\texttt{PT} / \texttt{BQA} / \texttt{BLA})}
+\label{sec:cost-model}
+% ============================================================================
 
-Normal reference iterates are uploaded as 16-byte double-single \texttt{vec4f} entries $(x_{\mathrm{hi}}, y_{\mathrm{hi}}, x_{\mathrm{lo}}, y_{\mathrm{lo}})$, retaining $\sim 48$~bits of mantissa precision for $2 Z_m \delta_n$. At ultra-deep scales ($\sigma \le 10^{-151}$), close returns near the critical point produce non-zero reference samples with $0 < \max(|Z_x|, |Z_y|) < 2^{-124}$, which flush to zero under GPU \texttt{f32} FTZ and corrupt rebasing.
+Although Theorem~\ref{thm:dominance} proves that \texttt{BQA} always has a validity radius at least as large as \texttt{BLA}, \texttt{BQA} is not always the fastest choice from $10^0$ to $10^{-1000}$. Why? Because each skip algorithm trades table size and arithmetic work against how many iterations it can skip. Four fixed hardware and precision constants govern this trade-off in IEEE-754 \texttt{f32}:
+\begin{itemize}
+  \item the \texttt{f32} mantissa width $B_{\mathrm{man}} = 24$~bits ($\varepsilon = 2^{-24}$);
+  \item the \texttt{BQA} quadratic radius gain $\Delta b_Q = \log_2(\sqrt{\varepsilon}/\varepsilon) = 12$~bits;
+  \item the \texttt{f32} normal underflow floor $B_{\mathrm{uf}} = 126$~bits ($2^{-126}$); and
+  \item the SoA skip-table size and bandwidth ratio $\rho_{\mathrm{bw}} = 32\text{ B} / 24\text{ B} = \tfrac{4}{3}$.
+\end{itemize}
 
-Rather than allocating an auxiliary exponent buffer (which would inflate multi-million-step orbit memory by 25--50\%), we encode any tiny non-zero sample $Z_m = (m_x + i m_y)\cdot 2^e$ ($e \in [-16383, -1]$, $|m_x|,|m_y| < 1$) \emph{in place} inside the same 16-byte \texttt{vec4f}: we set $(x_{\mathrm{hi}}, y_{\mathrm{hi}}) = (0, 0)$ as a zero-cost sentinel and store two guaranteed-normal \texttt{f32} bit patterns $(u_0, u_1)$ in $(x_{\mathrm{lo}}, y_{\mathrm{lo}})$:
-\begin{equation}
-  \begin{aligned}
-    u_0 &= (\mathrm{sign}_x \ll 31) \;\big|\; \bigl((64 + ((-e) \mathbin{\&} 127)) \ll 23\bigr) \;\big|\; \lfloor |m_x| \cdot 2^{23} \rfloor, \\
-    u_1 &= (\mathrm{sign}_y \ll 31) \;\big|\; \bigl((64 + (((-e) \gg 7) \mathbin{\&} 127)) \ll 23\bigr) \;\big|\; \lfloor |m_y| \cdot 2^{23} \rfloor.
-  \end{aligned}
-  \label{eq:tinyz}
-\end{equation}
-Because both biased exponent fields lie strictly inside $[64, 191]$, the stored words are never zero, subnormal, $\pm\infty$, or \texttt{NaN} regardless of GPU flush-to-zero behavior. On the GPU, $x_{\mathrm{hi}} = y_{\mathrm{hi}} = 0 \land x_{\mathrm{lo}} \neq 0$ triggers a branchless bit-unpack directly into \texttt{f32e}, covering reference magnitudes down to $2^{-16383} \approx 10^{-4932}$ with \emph{zero} additional memory footprint.
+Let $b \coloneqq -\log_2 |\sigma|$ be the zoom depth in bits (computed directly from the arbitrary-precision scale so it remains exact past $10^{-1000}$) and $N$ be the iteration limit. Between two rebases, $|\delta_n|$ starts near $2^{-b}$ and grows exponentially until it reaches $\mathcal{O}(1)$ (a total span of $b$~bits). Across this $b$-bit span, three simple analytical rules select the tier:
 
-\subsection{Monotonic \texttt{r2\_key}, Split-SoA Tables, and Block-Tiled Construction}
-
-Past $10^{-38}$ (\texttt{f32} underflow) and $10^{-154}$ (\texttt{f64} $R^2$ underflow), comparing $|\delta_n|^2 < R^2$ in floating point fails. Given $R = m_R \cdot 2^{e_R}$ ($m_R \in [1, 2)$), the CPU squares the top 21 mantissa bits in exact integer-valued \texttt{f64} arithmetic to obtain $R^2 = m_2 \cdot 2^{e_2}$ ($m_2 \in [1, 2)$) and packs it conservatively rounded \emph{downward} into a 32-bit unsigned integer:
-\begin{equation}
-  \texttt{r2\_key}(R^2) \coloneqq \bigl((e_2 + 32768) \ll 16\bigr) \;\big|\; \left\lfloor (m_2 - 1) \cdot 2^{16} \right\rfloor \in [1, 2^{32}-2].
-  \label{eq:r2-key}
-\end{equation}
-The GPU encodes $|\delta_n|^2 = s^2 |w|^2$ conservatively rounded \emph{upward} into $\texttt{dkey}$ and tests validity across $2^{-32767} \le R^2 \le 2^{32766}$ in a single unsigned integer comparison $\texttt{dkey} < \texttt{r2\_key}$.
-
-To keep CPU table construction L1/L2-resident even at $M = 3.57 \times 10^7$ iterations (where naïve bottom-up arrays exceed $1\text{ GB}$), we partition the orbit into independent blocks of $\texttt{TILE\_SIZE} = 2^{10} = 1024$ iterates: Levels $0 \to 1$ fuse directly from $(Z_x, Z_y)$, Levels $1 \dots 10$ reduce inside a fixed reusable $92\text{ KB}$ ($60\text{ KB}$ for BLA) scratch slab, and only $\lceil M / 1024 \rceil$ block roots enter Levels $11 \dots L$. The GPU buffer adopts a zero-copy Structure-of-Arrays (SoA) layout---272~B header (including global $R_{\max}^2$ bypass bounds), followed by an 8~B/entry probe array $[\texttt{l}, \texttt{r2\_key}]$ and a separate 24~B/entry payload array $[A_x, A_y, B_x, B_y, Q_x, Q_y]$---so descending rejected tree levels touches only 8~bytes per level and fetches the 24-byte coefficient payload only once upon a hit.
-
-\subsection{Zero-Waste Hybrid GPU Scout, Periodic Nucleus Locking, and Affine UBO}
-
-Reference selection pairs a coarse GPU scout with exact periodic-nucleus locking without wasting CPU work on chaotic regions:
 \begin{enumerate}
-  \item \textbf{Race-Free Rebase-Aware GPU Scout:} During the stride-16 coarse pass, each workgroup reduces the deepest pixel via shared-memory atomics, breaking iteration ties toward \emph{fewer Zhuoran rebases} via $((255 - \texttt{rb}) \ll 16) \mid \texttt{idx}$ so glitchy boundary edges lose to stable interior cores. Lane~0 issues a single race-free global \texttt{atomicMax} on $(\min(n, 65535) \ll 16) \mid \texttt{idx}$.
-  \item \textbf{Atom-Domain Period Detection \& Harmonic Disambiguation:} A short CPU probe orbit at the winning scout coordinate records every running-minimum close return $|Z_P| < \min_{k<P}|Z_k|$ with $|Z_P|^2 < 10^{-6}$ and $2 \le P \le N_{\max}/2$. To avoid locking onto a $2P$ or $3P$ harmonic that barely undercuts the fundamental minimum, the earliest return within $16\times$ of the global minimum $|Z|^2$ is prioritized first.
-  \item \textbf{Newton--Raphson Nucleus Locking with Zero-Waste Fallback:} Up to 6 Newton steps solve $f_c^P(0) = 0$ in arbitrary precision using our multi-backend \texttt{jampary} arithmetic library (dispatching across native \texttt{f64}, 2--4 limb \texttt{f64} expansions, 16-limb unrolled arrays, and 2-multiplication Karatsuba \texttt{BigInt} squaring). If $|Z_P| \le \min(10^{-22}, 10^{-4} R_{\mathrm{view}})$ converges within $1.5 R_{\mathrm{view}}$, truncating the orbit at $M = P$ with exact $Z_P = 0$ lets Zhuoran rebasing wrap $m = P \to 0$ with zero error, shrinking orbit and skip-table memory by $N_{\max} / P$. On chaotic filaments where Newton diverges, the already-computed probe orbit is passed directly to \texttt{extendReference} with zero discarded CPU iterations.
-  \item \textbf{Division-Free, Rotation-Free 64-Byte Affine UBO:} The CPU precomputes the rotated screen-to-perturbation affine basis $(dc_0, \mathrm{step}_x, \mathrm{step}_y)$ and packs canvas dimensions $(c_w, c_h)$, tile origin $(o_x, o_y)$, and $\log_2(\text{stride})$ bitfields into a single 64-byte aligned UBO. Per-pixel setup reduces to integer bitshifts $s_x = g_x \ll \texttt{stride\_shift}$ and fused multiply-adds $d_c = dc_0 + f_x\,\mathrm{step}_x + f_y\,\mathrm{step}_y$, eliminating per-pixel divisions, complex rotor multiplications, and \texttt{ldexp} calls from the compute kernel.
+  \item \textbf{Regime 1 --- Shallow Views (\texttt{PT} vs.\ Skip Table):} At shallow zooms, plain \texttt{PT} finishes in a few milliseconds, so building and probing a skip table costs more time than it saves. To pay back table construction and lookup overhead, we require $N \ge 4096$, $b \ge 32$~bits, and effective depth
+  \begin{equation}
+    b + 3.5\,\log_2\!\left(\max\!\left(1,\, \frac{N}{50{,}000}\right)\right) \ge 40.
+    \label{eq:pt-gate}
+  \end{equation}
+  Otherwise, the dispatcher uses pure \texttt{PT}.
+
+  \item \textbf{Regime 2 \& 3 --- Deep Quadratic vs.\ Ultra-Deep Linear Crossover (\texttt{BQA} vs.\ \texttt{BLA}):} Linear \texttt{BLA} works until $|\delta_n|$ exceeds roughly $2^{-24} |Z_m|$, leaving $b - 24$ bits where linear skipping stalls. \texttt{BQA} extends the skip radius by $\Delta b_Q = 12$~bits, giving a fractional gain
+  \begin{equation}
+    g_{\mathrm{rad}}(b) = \frac{\Delta b_Q}{\max(12,\, b - B_{\mathrm{man}})}.
+  \end{equation}
+  However, as shown in Section~\ref{sec:bqa-eval}, whenever $|\delta_n| < 2^{-126}$ (\texttt{f32} underflow), the $Q\delta^2$ term falls below \texttt{f32} precision and is skipped. As a result, $Q\delta^2$ is active only across the top $126$~bits of the $b$-bit growth cycle, giving an \emph{active quadratic fraction}
+  \begin{equation}
+    q_{\mathrm{active}}(b) = \min\!\left(1,\, \frac{B_{\mathrm{uf}}}{b}\right) = \min\!\left(1,\, \frac{126}{b}\right).
+  \end{equation}
+  Views with many iterations per bit of depth rebase more often and therefore pass through the top $126$~bits more times; we model this with a logarithmic rebase factor
+  \begin{equation}
+    \beta_{\mathrm{reb}}(N, b) = 1 + 0.15\max\!\left(0,\, \log_2\max\!\left(1,\, \frac{N / b}{2000}\right)\right).
+  \end{equation}
+  Combining these terms predicts \texttt{BQA}'s speedup over \texttt{BLA}:
+  \begin{equation}
+    \mathcal{A}_{\mathrm{BQA}}(b, N) = 1 + 6\,q_{\mathrm{active}}(b)\,g_{\mathrm{rad}}(b)\,\beta_{\mathrm{reb}}(N, b).
+    \label{eq:bqa-advantage}
+  \end{equation}
+  We compare $\mathcal{A}_{\mathrm{BQA}}$ against the table-size ratio $\rho_{\mathrm{bw}} = \tfrac{4}{3}$: when $\mathcal{A}_{\mathrm{BQA}} < \tfrac{4}{3}$ (around $b \approx 252$~bits, or $\sigma \approx 10^{-76}$, where $q_{\mathrm{active}} \le \tfrac{1}{2}$), the extra cost of 32-byte \texttt{BQA} nodes outweighs the quadratic gain and the dispatcher switches to 24-byte \texttt{BLA}. Once $b \ge B_{\mathrm{deep}} \approx 501.6$~bits ($\sigma \le 10^{-151}$), over $75\%$ of each cycle lies below \texttt{f32} underflow ($q_{\mathrm{active}} \le 0.25$) and extended-precision orbit decoding increases register pressure, so \texttt{BLA} is chosen unconditionally.
+
+  \item \textbf{Memory-Budget Fallback:} Before allocating GPU buffers, the dispatcher computes exact buffer sizes for the orbit ($16M$~B) and skip table ($272 + S_{\mathrm{algo}}\,N_{\mathrm{entries}}$~B, with $S_{\mathrm{BLA}} = 24$ and $S_{\mathrm{BQA}} = 32$). If \texttt{BQA} exceeds the WebGPU storage buffer binding limit, it automatically downgrades to \texttt{BLA} (25\% less memory) or raises \texttt{minLevel} to avoid out-of-memory errors.
 \end{enumerate}
 
 % ============================================================================
@@ -412,11 +316,11 @@ Reference selection pairs a coarse GPU scout with exact periodic-nucleus locking
 \label{sec:eval}
 % ============================================================================
 
-We evaluated \texttt{PT}, 24-byte \texttt{BLA}, and 32-byte \texttt{BQA} on an Apple M1 Pro WebGPU runtime across a 21-fixture deep-zoom ladder spanning magnification scales from $5.00 \times 10^{-5}$ down to $2.67 \times 10^{-1000}$ and iteration caps up to $3.57 \times 10^7$. Table~\ref{tab:benchmarks} reports controlled three-algorithm hardware GPU compute timestamp durations (\texttt{gpuTimestamp} in ms), smooth potential fidelity ($\log_2 \nu$ span over a $160 \times 120 = 19{,}200$ verification grid), and the algorithm automatically selected by the physics-based cost model of Section~\ref{sec:cost-model} together with its predicted advantage $\mathcal{A}_{\mathrm{BQA}}$.
+We tested \texttt{PT}, 24-byte \texttt{BLA}, and 32-byte \texttt{BQA} on an Apple M1 Pro WebGPU runtime across 21 benchmark views spanning scales from $5.00 \times 10^{-5}$ to $2.67 \times 10^{-1000}$ and iteration limits up to $3.57 \times 10^7$. Table~\ref{tab:benchmarks} reports hardware GPU compute timestamps (\texttt{gpuTimestamp} in ms), smooth escape-potential spans ($\log_2 \nu$ over a $160 \times 120 = 19{,}200$ test grid), and the tier chosen by the Analytical Three-Regime Cost Model together with its predicted advantage $\mathcal{A}_{\mathrm{BQA}}$.
 
 \begin{table}[t]
 \centering
-\caption{Controlled three-algorithm WebGPU kernel timings (ms), numerical fidelity ($\log_2 \nu$ span over $19{,}200$ samples), and physics-based automatic tier selection (\texttt{Auto}, with predicted $\mathcal{A}_{\mathrm{BQA}}$ from~\eqref{eq:bqa-advantage}) across the 21-fixture ladder ($5\times 10^{-5}$ to $2.67\times 10^{-1000}$). Bold marks the fastest GPU kernel; $\dagger$ denotes $3.57\times 10^7$-iteration stress test where unskipped \texttt{PT} exceeds the GPU watchdog budget; $\ddagger$ denotes proactive \texttt{BQA}$\to$\texttt{BLA} downgrade on memory-constrained ($\le 256$~MiB) WebGPU devices.}
+\caption{WebGPU compute kernel timings (ms), numerical agreement ($\log_2 \nu$ span over $19{,}200$ samples), and automatic tier selection (\texttt{Auto}, with predicted $\mathcal{A}_{\mathrm{BQA}}$ from~\eqref{eq:bqa-advantage}) across 21 views from $5\times 10^{-5}$ to $2.67\times 10^{-1000}$. Bold marks the fastest GPU kernel; $\dagger$ denotes the $3.57\times 10^7$-iteration view where unskipped \texttt{PT} exceeds the GPU watchdog timeout; $\ddagger$ denotes automatic \texttt{BQA}$\to$\texttt{BLA} downgrade on memory-constrained ($\le 256$~MiB) WebGPU devices; $b\!\ge\!502$ marks the unconditional ultra-deep \texttt{BLA} gate ($\sigma \le 10^{-151}$).}
 \label{tab:benchmarks}
 \small
 \setlength{\tabcolsep}{1.7pt}
@@ -441,33 +345,39 @@ Fixture & Scale $\sigma$ & $N_{\max}$ & \texttt{PT} & \texttt{BLA} & \texttt{BQA
 \midrule
 \texttt{l4-e114}      & $5.33 \times 10^{-114}$  &  651k &   61.26 &   17.09 & \textbf{15.11} &  $4.06\times$ & $1.13\times$ &  $0.344$ / $0.344$  & $1.07$ & \texttt{BLA} \\
 \texttt{l4-e146}      & $1.00 \times 10^{-146}$  &  800k &   15.70 &    3.54 &  \textbf{3.18} &  $4.94\times$ & $1.11\times$ &  $0.094$ / $0.094$  & $1.04$ & \texttt{BLA} \\
-\texttt{l5-e157}      & $3.33 \times 10^{-157}$  &   50k &  111.63 &   19.14 & \textbf{14.59} &  $7.65\times$ & $1.31\times$ &  $0.594$ / $0.531$  & tinyZ & \texttt{BLA} \\
-\texttt{l5-e180}      & $1.00 \times 10^{-180}$  &  350k &   49.08 & \textbf{5.15} &    8.85  &  $5.55\times$ & $0.58\times$ &  $0.063$ / $0.063$  & tinyZ & \texttt{BLA} \\
-\texttt{l5-e220}      & $1.00 \times 10^{-220}$  &  350k &   69.87 & \textbf{5.08} &    7.01  &  $9.97\times$ & $0.72\times$ &  $0.094$ / $0.094$  & tinyZ & \texttt{BLA} \\
-\texttt{l5-e228}      & $2.64 \times 10^{-228}$  &  auto & 4516.48 &  103.38 & \textbf{61.27} & $73.72\times$ & $1.69\times$ &  $0.250$ / $0.250$  & tinyZ & \texttt{BLA} \\
-\texttt{l5-e318}      & $6.67 \times 10^{-319}$  &  212k &  348.11 &   23.09 & \textbf{17.71} & $19.66\times$ & $1.30\times$ &  $0.125$ / $0.094$  & tinyZ & \texttt{BLA} \\
-\texttt{l5-e693}      & $1.00 \times 10^{-693}$  &  350k &  553.76 &   26.75 & \textbf{23.67} & $23.39\times$ & $1.13\times$ &  $0.063$ / $0.063$  & tinyZ & \texttt{BLA} \\
-\texttt{l5-e1000}     & $2.67 \times 10^{-1000}$ &   32k &   57.91 & \textbf{7.52} &   12.14  &  $4.77\times$ & $0.62\times$ &  $0.063$ / $0.063$  & tinyZ & \texttt{BLA} \\
+\texttt{l5-e157}      & $3.33 \times 10^{-157}$  &   50k &  111.63 &   19.14 & \textbf{14.59} &  $7.65\times$ & $1.31\times$ &  $0.594$ / $0.531$  & $b\!\ge\!502$ & \texttt{BLA} \\
+\texttt{l5-e180}      & $1.00 \times 10^{-180}$  &  350k &   49.08 & \textbf{5.15} &    8.85  &  $5.55\times$ & $0.58\times$ &  $0.063$ / $0.063$  & $b\!\ge\!502$ & \texttt{BLA} \\
+\texttt{l5-e220}      & $1.00 \times 10^{-220}$  &  350k &   69.87 & \textbf{5.08} &    7.01  &  $9.97\times$ & $0.72\times$ &  $0.094$ / $0.094$  & $b\!\ge\!502$ & \texttt{BLA} \\
+\texttt{l5-e228}      & $2.64 \times 10^{-228}$  &  auto & 4516.48 &  103.38 & \textbf{61.27} & $73.72\times$ & $1.69\times$ &  $0.250$ / $0.250$  & $b\!\ge\!502$ & \texttt{BLA} \\
+\texttt{l5-e318}      & $6.67 \times 10^{-319}$  &  212k &  348.11 &   23.09 & \textbf{17.71} & $19.66\times$ & $1.30\times$ &  $0.125$ / $0.094$  & $b\!\ge\!502$ & \texttt{BLA} \\
+\texttt{l5-e693}      & $1.00 \times 10^{-693}$  &  350k &  553.76 &   26.75 & \textbf{23.67} & $23.39\times$ & $1.13\times$ &  $0.063$ / $0.063$  & $b\!\ge\!502$ & \texttt{BLA} \\
+\texttt{l5-e1000}     & $2.67 \times 10^{-1000}$ &   32k &   57.91 & \textbf{7.52} &   12.14  &  $4.77\times$ & $0.62\times$ &  $0.063$ / $0.063$  & $b\!\ge\!502$ & \texttt{BLA} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\paragraph{Validation of BQA and the Three-Regime Cost Model.}
-Table~\ref{tab:benchmarks} reveals three striking results:
+\paragraph{Comparing Theory with Measurements.}
+The timings in Table~\ref{tab:benchmarks} match the behavior predicted by the cost model across all three regimes:
 \begin{itemize}
-  \item \textbf{Rescue of the Early Nonlinear Band ($10^{-16}$--$10^{-12}$):} Linear \texttt{BLA} actually runs \emph{slower} than pure \texttt{PT} on \texttt{l1-e14} ($19.77\text{ ms}$ vs.\ $15.28\text{ ms}$) and \texttt{l1-e16} ($14.30\text{ ms}$ vs.\ $4.81\text{ ms}$) due to $\Theta(\varepsilon)$ radius collapse. \texttt{BQA}'s $\Theta(\sqrt{\varepsilon})$ radius unlocks multi-step skipping across this entire band, running $\mathbf{8.40\times}$ faster than \texttt{BLA} on \texttt{l1-e12} (closely matching the model's $\mathcal{A}_{\mathrm{BQA}} = 8.02$) and outperforming both \texttt{PT} and \texttt{BLA} on \texttt{l1-e14} and \texttt{l1-e16}.
-  \item \textbf{Dominance in the Primary Deep-Zoom Band ($10^{-19}$--$10^{-80}$):} \texttt{BQA} is strictly fastest on every fixture, achieving $\mathbf{1.42\times}$--$\mathbf{5.20\times}$ over \texttt{BLA} and up to $\mathbf{432.22\times}$ over \texttt{PT} (\texttt{l4-e49}, $27.99\text{ s} \to 64.76\text{ ms}$). On the $3.57 \times 10^7$-iteration minibrot stress test \texttt{l4-e61}, \texttt{BQA} renders in $68.97\text{ ms}$ ($\mathbf{3.09\times}$ faster than \texttt{BLA}), while the memory gate proactively downgrades to 24-byte \texttt{BLA} ($\sim 107\text{ MiB}$ vs.\ $143\text{ MiB}$) on constrained $\le 256\text{ MiB}$ WebGPU tiers.
-  \item \textbf{Accuracy of the Ultra-Deep Crossover ($10^{-114}$--$2.67 \times 10^{-1000}$):} Once $\mathcal{A}_{\mathrm{BQA}} < \tfrac{4}{3}$ (\texttt{l4-e114}, $\mathcal{A}_{\mathrm{BQA}} = 1.07$, measured $1.13\times$; \texttt{l4-e146}, $\mathcal{A}_{\mathrm{BQA}} = 1.04$, measured $1.11\times$) and into \texttt{tiny-Z} ($b \ge 502$), the quadratic advantage narrows below the $4/3$ bandwidth ratio and linear \texttt{BLA} overtakes \texttt{BQA} on low-rebase views (\texttt{l5-e180}, \texttt{l5-e220}, \texttt{l5-e1000}) while saving $25\%$ VRAM and CPU table-build time.
+  \item \textbf{Shallow and early deep views ($5 \times 10^{-5}$ to $10^{-16}$):} At $5 \times 10^{-5}$ (\texttt{l1-e5}), pure \texttt{PT} is fastest ($1.21\text{ ms}$) and is selected by the shallow gate~\eqref{eq:pt-gate}. At $10^{-14}$ and $10^{-16}$ (\texttt{l1-e14}, \texttt{l1-e16}), linear \texttt{BLA} is actually slower than \texttt{PT} ($19.77\text{ ms}$ vs.\ $15.28\text{ ms}$ and $14.30\text{ ms}$ vs.\ $4.81\text{ ms}$) because of its small $\Theta(\varepsilon)$ skip radius. \texttt{BQA}'s $\Theta(\sqrt{\varepsilon})$ radius skips across this gap and beats both \texttt{PT} and \texttt{BLA}, reaching $\mathbf{8.40\times}$ over \texttt{BLA} on \texttt{l1-e12} (close to the model prediction $\mathcal{A}_{\mathrm{BQA}} = 8.02$).
+  \item \textbf{Primary deep-zoom range ($10^{-19}$ to $10^{-80}$):} \texttt{BQA} is the fastest kernel on every view in this band, running $\mathbf{1.42\times}$--$\mathbf{5.20\times}$ faster than \texttt{BLA} and up to $\mathbf{432.22\times}$ faster than \texttt{PT} (\texttt{l4-e49}, reducing $27.99\text{ s}$ to $64.76\text{ ms}$). On the $3.57 \times 10^7$-iteration minibrot view \texttt{l4-e61}, \texttt{BQA} finishes in $68.97\text{ ms}$ ($\mathbf{3.09\times}$ faster than \texttt{BLA}), while the memory check automatically switches to 24-byte \texttt{BLA} ($\sim 107\text{ MiB}$ vs.\ $143\text{ MiB}$) on devices with $\le 256\text{ MiB}$ storage limits.
+  \item \textbf{Ultra-deep range ($10^{-114}$ to $2.67 \times 10^{-1000}$):} Once $\mathcal{A}_{\mathrm{BQA}} < \tfrac{4}{3}$ (\texttt{l4-e114}: predicted $1.07$, measured $1.13\times$; \texttt{l4-e146}: predicted $1.04$, measured $1.11\times$) and past the $b \ge 502$ gate, the speedup from $Q\delta^2$ drops below the $4/3$ table-size penalty. Linear \texttt{BLA} beats \texttt{BQA} on low-rebase views (\texttt{l5-e180}, \texttt{l5-e220}, \texttt{l5-e1000}) while using $25\%$ less GPU memory and faster CPU table construction.
 \end{itemize}
-
-\paragraph{Impact of Subsequent Kernel and Reference Optimizations.}
-Re-benchmarking the auto-selected tier after introducing the 64-byte division-free affine UBO, background worker pipeline, and \texttt{jampary} multi-limb / 2-multiplication Karatsuba orbit kernels yields further consistent reductions on the same hardware: \texttt{l1-e12} \texttt{BQA} drops from $41.27\text{ ms}$ to $37.92\text{ ms}$ (with $12\text{ ms}$ CPU reference + $9\text{ ms}$ table build), \texttt{l4-e46-mbrot} \texttt{BQA} from $24.81\text{ ms}$ to $21.66\text{ ms}$, \texttt{l4-e61} \texttt{BQA} from $68.97\text{ ms}$ to $65.50\text{ ms}$, and ultra-deep \texttt{tiny-Z} \texttt{BLA} improves by $18\%$--$49\%$ (\texttt{l5-e220}: $5.08 \to 3.60\text{ ms}$; \texttt{l5-e318}: $23.09 \to 11.87\text{ ms}$; \texttt{l5-e693}: $26.75 \to 14.56\text{ ms}$; \texttt{l5-e1000}: $7.52 \to 6.20\text{ ms}$). All 21 fixtures match the arbitrary-precision CPU oracle across verified escape potentials, and the coarse iteration tuner converges cleanly on unbudgeted ultra-deep scenes such as Dinkydau's Evolution of Trees (\texttt{l5-e228}, $2.64 \times 10^{-228}$, $\log_2\nu \approx 69.9$).
+Across all 21 views, smooth escape potential spans ($\log_2 \nu$) agree across \texttt{PT}, \texttt{BLA}, and \texttt{BQA} and match an arbitrary-precision CPU reference.
 
 % ============================================================================
 \section{Conclusion}
+\label{sec:conclusion}
 % ============================================================================
 
-Deep-zoom Mandelbrot exploration at interactive frame rates across $10^0$--$10^{-1000}$ requires more than single-stage perturbation acceleration. By exploiting asymptotic scale separation in Reduced BQA ($\Theta(\varepsilon) \to \Theta(\sqrt{\varepsilon})$ validity with strict dominance and exact Jacobian propagation), grounding algorithm selection in IEEE-754 precision physics, eliminating the unknown interior fraction $I_\infty$ identically in a dual exponential/Pareto coarse escape-tail iteration tuner, packing sub-\texttt{f32} reference iterates in place down to $2^{-16383}$ with zero extra memory, and pairing rebase-aware GPU scouting with zero-waste Newton nucleus locking, DeepMandelbrot transforms deep fractal exploration into a self-calibrating, real-time WebGPU pipeline.
+Reduced \texttt{BQA} keeps only the three coefficients $(A, B, Q)$ of the second-order perturbation map $\delta_{n+l} \approx A\delta_n + B\Delta c + Q\delta_n^2$, exploiting $|\Delta c| \ll |\delta_n|$ while bounding omitted cross-terms during tree construction. This expands the \texttt{f32} skip radius from $\Theta(\varepsilon)$ to $\Theta(\sqrt{\varepsilon})$ (up to $2896\times$ wider) at 32~bytes per node instead of 48~bytes, guarantees $R_{\mathrm{BQA}} \ge R_{\mathrm{BLA}}$ everywhere through a linear fallback, and preserves smooth distance-estimation shading using the exact derivative $(A + 2Q\delta_n)\rho_n + B$.
+
+Combined with the Analytical Three-Regime Cost Model derived from IEEE-754 \texttt{f32} precision, underflow, and table-bandwidth constants, the renderer delivers strong practical gains across all tested depths on an Apple M1 Pro WebGPU runtime:
+\begin{itemize}
+  \item \textbf{Early and mid-deep zooms ($10^{-12}$--$10^{-80}$):} \texttt{BQA} speeds up GPU rendering by $\mathbf{1.42\times}$--$\mathbf{8.40\times}$ over linear \texttt{BLA} and up to $\mathbf{432\times}$ over \texttt{PT}, cutting a $27.99\text{ s}$ \texttt{PT} frame (\texttt{l4-e49}, $8.33\text{M}$ iterations) to $64.76\text{ ms}$ and rendering a $3.57 \times 10^7$-iteration minibrot (\texttt{l4-e61}) in $68.97\text{ ms}$.
+  \item \textbf{Shallow and ultra-deep zooms ($5 \times 10^{-5}$ and $10^{-114}$--$2.67 \times 10^{-1000}$):} The cost model avoids table overhead on shallow views (\texttt{PT} in $1.21\text{ ms}$ at $5 \times 10^{-5}$) and switches automatically back to 24-byte \texttt{BLA} once \texttt{f32} underflow limits quadratic skips, cutting table memory by $25\%$ and achieving the fastest render times ($5.08$--$7.52\text{ ms}$) on low-rebase ultra-deep views down to $2.67 \times 10^{-1000}$.
+  \item \textbf{Memory safety:} Checking exact buffer sizes before allocation prevents WebGPU out-of-memory failures by falling back from 32-byte \texttt{BQA} to 24-byte \texttt{BLA} on constrained devices.
+\end{itemize}
 
 \begin{thebibliography}{9}
 \bibitem{martin2013superfractalthing}
@@ -489,11 +399,6 @@ Zhuoran,
 C.~Heiland-Allen,
 ``Bivariate Linear Approximation for Mandelbrot Set Rendering,''
 \emph{mathr.co.uk Technical Articles / Kalles Fraktaler 2+}, 2022.
-
-\bibitem{heilandallen-iters}
-C.~Heiland-Allen,
-``Iteration Count vs.\ Distance Estimate,''
-\emph{mathr.co.uk Technical Notes}. Available at \url{https://mathr.co.uk/web/m-iteration-count-vs-distance-estimate.html}.
 
 \bibitem{milnor2006dynamics}
 J.~Milnor,

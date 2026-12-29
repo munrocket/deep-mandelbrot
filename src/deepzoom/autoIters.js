@@ -7,7 +7,7 @@
  * for visual convergence at ANY depth (10^0 → 10^-1000) directly from the
  * stride-16 GPU coarse pass (`~4,000–8,000` perturbation+BQA/BLA samples):
  *
- *   1. Physical lower-bound seed (`initialProbeBudget`):
+ *   1. Antenna lower-bound seed (`initialProbeBudget`):
  *      Uses only the Heiland–Allen antenna lower bound log4(48 / ΔC) so cold
  *      starts never waste millions of CPU iterations on fast deep exteriors.
  *
@@ -39,7 +39,7 @@ const LOG10_4 = Math.log10(4);
 const LOG10_48 = Math.log10(48);
 
 /**
- * Heiland–Allen antenna physical lower bound: ceil(log4(48 / ΔC)) where ΔC = 2|hx|/P.
+ * Heiland–Allen antenna lower bound: ceil(log4(48 / ΔC)) where ΔC = 2|hx|/P.
  * True mathematical lower bound for resolving boundary detail at pixel spacing ΔC.
  */
 export function antennaLowerBound(hx, pixels = 1024) {
@@ -55,7 +55,7 @@ export function antennaLowerBound(hx, pixels = 1024) {
  *
  * - Warm start (zooming/panning from a previously converged `seedIters`): anchors near
  *   `seedIters` (or 0.75× on zoom-out) so the coarse escape-tail iteration tuner converges in 0–1 hops.
- * - Cold start (no `seedIters`): uses a lightweight multiple of the physical antenna
+ * - Cold start (no `seedIters`): uses a lightweight multiple of the antenna
  *   lower bound (2k–32k), letting Phase 1 (reference escape/periodicity) + Phase 2
  *   (coarse escape-tail iteration tuner) determine the true minimal N* without ever
  *   blindly burning millions of iterations on a 16k-iter deep view.
