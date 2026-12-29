@@ -193,13 +193,18 @@ export function shouldAutoTinyZ(hx, hy = hx) {
  * Pack the tiny-Z orbit encoding. Only in extended scale (the plain f32
  * shader would misread the packed words).
  * `forced`: `true` pins on, `false` pins off, `null`/`undefined` follows auto.
+ *
+ * Allowed across the entire extended (`f32e`) range: `packOrbitArray` only sets
+ * `orbit.hasTinyZ = true` when `ref.tinyZ` actually contains a |Z_m| < 2^-124 sample,
+ * so orbits without tiny-Z samples stay on the lean non-tinyZ shader with zero overhead,
+ * while deep minibrots past ~1e-76 (where |Z_P| ~ √s falls below f32's 2^-126 normal
+ * floor) never flush Z_P to zero and teleport onto the reference origin.
  */
 export function wantTinyZPack(hx, hy = hx, forced = null) {
   const s = viewHalfExtent(hx, hy);
   if (!(s > 0) || s >= EXTENDED_SCALE_THRESHOLD) return false;
   if (forced === false) return false;
-  if (forced === true) return true;
-  return s <= TINYZ_AUTO_SCALE;
+  return true;
 }
 
 /**

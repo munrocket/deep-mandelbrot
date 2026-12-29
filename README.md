@@ -11,7 +11,7 @@
 - **Deep zoom to 10⁻⁵⁰⁰ and beyond** — extended-exponent WebGPU shaders (`f32`, `f32e` + `tiny-Z`) paired with fast arbitrary-precision CPU reference orbits
 - **Three dedicated WebGPU compute shaders (`PT`, `BLA`, `BQA`)** — automatic tiered selection (`PT` shallow, 32 B quadratic `BQA` mid-deep / high-iter, 24 B linear `BLA` ultra-deep) with unified Zhuoran rebasing and optional URL `#algo=pt|bla|bqa` override
 - **Hybrid GPU scout + periodic nucleus detection** — coarse GPU scout finds the deepest pixel, running-minimum period detection + Newton refinement locks exact `Z_P = 0` minibrot nuclei (with zero-waste fallback to the raw scout orbit)
-- **[jampary](https://github.com/munrocket/jampary) CPU arithmetic** — one `Real` API for camera math and arbitrary-precision reference orbits, including scales past \(10^{-1000}\)
+- **Jampary CPU arithmetic** — one `Real` API for camera math and arbitrary-precision reference orbits, including scales past \(10^{-1000}\)
 - **Shareable views** — URL hashes encode centre, scale, iterations, and optional forced algo / GPU float (`#algo=pt|bla|bqa`, `#fgpu=f32|f32e`; auto keeps URLs clean)
 - **Interactive controls** — pan/zoom, iteration and digit budgets, colouring modes (smooth, lollipop, grid, distance, stripe)
 - **Installable PWA** — runs locally in a WebGPU-capable browser

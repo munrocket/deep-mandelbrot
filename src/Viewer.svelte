@@ -4,7 +4,7 @@
   import {
     digitsForScale, toNumber, negLog10Abs,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep, originInView,
-    autoAlgoForView, shouldAutoTinyZ, viewHalfExtent,
+    autoAlgoForView, wantTinyZPack, viewHalfExtent,
     initialProbeBudget, analyzeCoarseEscape, MAX_AUTO_ITERS, MAX_REFINE_HOPS,
   } from './deepzoom/index.js';
   import { AUTOPILOT_LOG_STEP, sampleItersForAutopilot } from './deepzoom/autopilot.js';
@@ -118,7 +118,7 @@
     if (fgpuForce === 'f32') return false;
     if (force === true) return true;
     if (force === false) return false;
-    return shouldAutoTinyZ(hx, hy);
+    return wantTinyZPack(hx, hy, null);
   }
   // tinyzForce is null unless the URL pins tinyz=1 or tinyz=0.
   let tinyzForce = urlTinyZOverride();
@@ -776,12 +776,14 @@
     function materializeAim(a) {
       if (!a || !a.base) return a;
       const base = a.base;
-      const dig = Math.max(16, autoDigitsFor(base.hxBd || base.hx));
+      const sf = a.scaleFactor || 1;
+      const extraDig = sf > 0 && sf < 1 ? Math.ceil(-Math.log10(sf)) : 0;
+      const dig = Math.max(16, autoDigitsFor(base.hxBd || base.hx) + extraDig);
       const spec = cameraSpec(base.hxBd || base.hx, dig);
       const hxBase = realFrom(base.hxBd, spec);
       const xBd = clone(realFrom(base.xBd, spec)).add(clone(hxBase).mulNumber(a.offX || 0));
       const yBd = clone(realFrom(base.yBd, spec)).add(clone(hxBase).mulNumber(a.offY || 0));
-      const hxBd = clone(hxBase).mulNumber(a.scaleFactor || 1);
+      const hxBd = clone(hxBase).mulNumber(sf);
       const f = frexp(hxBd);
       const aspect = a.aspect || viewAspect();
       const hxRaw = toNumber(hxBd);
@@ -895,11 +897,24 @@
         displayAim = to;
         return;
       }
+      // Always start from the currently visible camera (displayAim), not a stale baked
+      // texture aim — in deep zoom the 150ms ease often finishes long before the new frame
+      // renders, so a follow-up zoom in/out must continue smoothly from displayAim.
       const rawFrom = fromOverride
         ? materializeAim(fromOverride)
-        : (transitionActive && displayAim
+        : (displayAim
           ? materializeAim(displayAim)
           : (screenAim || coarseAim || prevCoarseAim || prevScreenAim || liveFloatAim()));
+      // Drop stale screen/coarse slots once committed to prev so:
+      //  1. GPU scout cannot overwrite a live coarse_16 texture on screen,
+      //  2. resolvePresentMode() stays in TRANSITION after the 150ms ease until 1×1 lands,
+      //  3. updateDisplayAim's commitScreenToPrev() at t=1 cannot stomp prevCoarse with old screen.
+      if (renderer && renderer.hasAnyPrev) {
+        renderer.beginProgressive();
+        screenReady = false;
+        screenAim = null;
+        coarseAim = null;
+      }
       const log2Ratio = Math.log2(to.hxM / rawFrom.hxM) + (to.hxExp2 - rawFrom.hxExp2);
       const ratio = Math.abs(log2Ratio) <= 50 ? Math.pow(2, log2Ratio) : (log2Ratio > 0 ? Infinity : 0);
       const relDx = deltaDivScale(to.xBd, rawFrom.xBd, rawFrom.hxM, rawFrom.hxExp2);
@@ -1086,9 +1101,7 @@
       const isStale = () => dead || gen !== drawGen;
       // Match webgpu scout ceiling (16-bit packed iter).
       const scoutImax = Math.min(imax | 0, 65535);
-      const hxNow = Math.abs(toNumber(viewAim.hx));
-      const zoomIn = Number.isFinite(prevHx) && prevHx > 0 && Number.isFinite(hxNow)
-        && hxNow > 0 && (hxNow / prevHx) < ZOOM_IN_RATIO;
+      const zoomIn = zoomInFromPrev(viewAim);
       const centerOrigin = { x: realFrom(viewAim.x), y: realFrom(viewAim.y) };
 
       // Temporal reuse: previous scout winner still deep → use directly (not on zoom-in).
@@ -1213,6 +1226,7 @@
       }
       renderer.scout(scoutFrame);
       await renderer.device.queue.onSubmittedWorkDone();
+      if (renderer && !renderer.lost) renderer.finishPass(0);
       if (isStale()) throw new WorkerAbortError();
       if (deviceLostMarked || (renderer && renderer.lost)) {
         markDeviceLost(renderer && renderer.lostReason ? renderer.lostReason : 'GPU device lost');
@@ -3221,14 +3235,14 @@
         unfreezePoolOnDraw = true;
         // Empty-hash home: re-fit min(hx,hy)=2 for the new aspect.
         if (isHomeHash()) {
+          const prevLiveAim = displayAim || liveFloatAim();
           interactiveWarp = false;
           preferProgressive = true;
           transitionActive = false;
           transitionFrom = null;
           transitionTo = null;
           aim = goHomeAim();
-          displayAim = liveFloatAim();
-          beginAimTransition(aim);
+          beginAimTransition(aim, prevLiveAim);
           syncLocLabels(aim, true);
           scheduleDraw();
           return;

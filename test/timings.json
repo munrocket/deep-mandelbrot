@@ -111,7 +111,7 @@
       "exterior": 19200
     }
   },
-  "l2-e19-mbrot": {
+  "l3-e19-mbrot": {
     "scale": 3.565e-19,
     "BLA": {
       "cpu": 259,
@@ -321,7 +321,7 @@
       "exterior": 18878
     }
   },
-  "l4-e61": {
+  "l4-e61-mbrot": {
     "scale": 1.061e-61,
     "BQA": {
       "cpu": 18735,

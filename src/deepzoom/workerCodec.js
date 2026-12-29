@@ -56,9 +56,14 @@ export function deserializeReal(v) {
   if (v.__r === 5) {
     const r = Real('fixed');
     if (typeof r.bn === 'bigint') {
-      r.bn = v.bn;
-      r.bits = v.bits;
-      r.sig = v.sig;
+      if (typeof r.set === 'function') {
+        r.set(v.bn, v.bits, v.sig);
+      } else {
+        r.bn = v.bn;
+        r.bits = v.bits;
+        r.sh = BigInt(v.bits);
+        r.sig = v.sig;
+      }
       return r;
     }
   }

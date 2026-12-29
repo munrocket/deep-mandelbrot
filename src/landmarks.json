@@ -4,12 +4,13 @@
     "section": "valleys",
     "name": "Seahorse Valley",
     "blurb": "Cusp between the main cardioid and the period-2 bulb (Mu-Ency R2.C(1/2)). Deep seahorse filament — dendrites and nested satellites.",
-    "motif": "Dense seahorse filaments @ 10⁻¹⁴",
+    "motif": "Dense seahorse filaments @ ~1.8×10⁻¹³",
     "source": "DeepMandelbrot fixture / RobotMoon",
-    "x": "-0.743643887037151",
-    "y": "0.131825904205288",
-    "scale": 1e-14,
-    "iters": 50000
+    "x": "-0.743643887037159178",
+    "y": "0.131825904205312716",
+    "scale": 1.792e-13,
+    "phi": -1.034,
+    "iters": 15623
   },
   {
     "id": "double-spiral-valley",
@@ -239,5 +240,18 @@
     "y": "0.131825904205288",
     "scale": 2.96e-8,
     "iters": 200000
+  },
+  {
+    "id": "seahorse-minibrot-e13",
+    "section": "deep",
+    "name": "Seahorse Valley Minibrot",
+    "blurb": "Deep period-1532 minibrot nestled inside Seahorse Valley spirals, framed with a rotated view.",
+    "motif": "Period-1532 minibrot @ ~5.3×10⁻¹³",
+    "source": "DeepMandelbrot",
+    "x": "-0.743643927058008249",
+    "y": "0.131825980877898555",
+    "scale": 5.264e-13,
+    "phi": -1.084,
+    "iters": 26549
   }
 ]

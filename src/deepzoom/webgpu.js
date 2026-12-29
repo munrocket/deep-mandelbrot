@@ -2163,7 +2163,9 @@ struct VSOut {
 
     const mode = opts.presentMode != null ? opts.presentMode | 0 : PRESENT_MODE_STATIC;
     const canShowScreen = hasScreen && writingStride !== 1;
-    const canShowCoarse = bestPassStride > 1;
+    const canShowCoarse = bestPassStride > 1
+      && writingStride !== bestPassStride
+      && !(bestPassStride === 16 && writingStride === -1);
     const prevCoarseIdx = hasPrevCoarse ? coarseIndexForStride(prevCoarseStride) : -1;
     const canShowPrevCoarse = prevCoarseIdx >= 0 && !!prevCoarseSampleViews[prevCoarseIdx];
     const hasAnyPrev = hasPrevScreen || canShowPrevCoarse;
@@ -2190,27 +2192,35 @@ struct VSOut {
     if (useTransition) {
       const candidates = [];
       if (hasPrevScreen && prevScreenView) {
-        candidates.push({ texView: prevScreenView, bakedAim: prevAim, age: 0 });
+        candidates.push({ texView: prevScreenView, bakedAim: prevAim, stride: 1, age: 0 });
       }
       if (canShowPrevCoarse) {
         candidates.push({
           texView: prevCoarseSampleViews[prevCoarseIdx],
           bakedAim: prevCoarseAim,
+          stride: prevCoarseStride,
           age: 1,
         });
       }
       if (canShowScreen && screenSampleView) {
-        candidates.push({ texView: screenSampleView, bakedAim: screenAim, age: 2 });
+        candidates.push({ texView: screenSampleView, bakedAim: screenAim, stride: 1, age: 2 });
       } else if (canShowCoarse) {
         const cIdx = coarseIndexForStride(bestPassStride);
         if (cIdx >= 0 && coarseSampleViews[cIdx]) {
-          candidates.push({ texView: coarseSampleViews[cIdx], bakedAim: coarseAim, age: 2 });
+          candidates.push({
+            texView: coarseSampleViews[cIdx],
+            bakedAim: coarseAim,
+            stride: bestPassStride,
+            age: 2,
+          });
         }
       }
-      // Painter's order: wider (larger |hx|) draws first (underlay), tighter draws on top;
-      // equal |hx| draws older first so newer updated textures win.
+      // Painter's order: coarser world texel size (|hx| * stride) draws first (underlay),
+      // sharper/tighter draws on top; equal resolution draws older first so newer wins.
+      // Prevents a 16×16 coarse pass from stamping over a sharper 1×1 prevScreen on
+      // pan, small/4× zoom-in, or interrupted zoom-in → zoom-out.
       candidates.sort((a, b) => {
-        const ratio = scaleRatio(a.bakedAim, b.bakedAim);
+        const ratio = scaleRatio(a.bakedAim, b.bakedAim) * (a.stride / b.stride);
         if (ratio > 1 + 1e-6) return -1;
         if (ratio < 1 - 1e-6) return 1;
         return a.age - b.age;
