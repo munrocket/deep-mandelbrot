@@ -270,7 +270,7 @@ function runPostBailout(st, Zxa, Zya, start, nMax, tinyZ, shouldAbort) {
       }
     }
     M = i + 1;
-    if (i + 1 >= nMax) break;
+    if (i + 1 >= nMax || !(z2 < 1e100)) break;
     step.advance(zx, zy, cx, cy);
   }
   return { M, tinyZ, aborted: false };

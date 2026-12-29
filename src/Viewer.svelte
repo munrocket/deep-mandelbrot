@@ -1813,10 +1813,10 @@
             && probeN > meta.M * 1.15
             && res.bestBlackIdx >= 0
           );
-          // On tiny probes (<= 16k), PT runs coarse-16 in < 2 ms without building a table.
-          // Above 16k, use showAlgo directly (avoiding BLA→BQA double builds) and enable
+          // On tiny probes (<= 32k), PT runs coarse-16 in a few ms without building a table.
+          // Above 32k, use showAlgo directly (avoiding BLA→BQA double builds) and enable
           // periodic nucleus search once probeN >= 65536 so minibrots lock to M = P (~5k–30k)!
-          const probeFastOpts = !lockAlgo && !algoPinned && probeN <= 16384
+          const probeFastOpts = !lockAlgo && !algoPinned && probeN <= 32768
             ? { algo: 'PT', algoPinned: true }
             : null;
           const probeFastAlgo = probeFastOpts ? probeFastOpts.algo : showAlgo;

@@ -248,9 +248,9 @@ export function analyzeCoarseEscape(coarse, currentN, opts = {}) {
         mode: 'all-black-cap',
       };
     }
-    // After two consecutive 4× hops still yield 0 escaped pixels, climb 8× so
-    // ultra-deep (>50M) views reach the escape wave before MAX_REFINE_HOPS.
-    const jump = hop >= 2 ? 8 : 4;
+    // Jump 8× on the first all-black probe (4k→32k still runs table-free PT)
+    // and 12× thereafter so ultra-deep views reach the escape wave in 3–4 hops.
+    const jump = hop === 0 ? 8 : 12;
     return {
       status: 'grow',
       targetN: Math.min(maxIters, Math.ceil(N * jump)),
@@ -494,7 +494,7 @@ export function analyzeCoarseEscape(coarse, currentN, opts = {}) {
       }
     }
 
-    if (estFalse <= epsVis && rimPileup < 0.45) {
+    if (estFalse <= epsVis && rimPileup < 0.65) {
       return {
         status: 'ok',
         targetN: Math.max(minIters, N),
@@ -508,10 +508,15 @@ export function analyzeCoarseEscape(coarse, currentN, opts = {}) {
 
     // Cool boundary rim (rimPileup < 0.25) means we are already near N*; cap jump
     // at 1.8× so we never overshoot 4× into multi-million-iter allocations.
+    // Hot boundary cliff (rimPileup >= 0.85) with estFalse > epsVis steps at least 1.55×
+    // instead of creeping 1.18× per hop when the tail estimator is conservative.
     const maxTailJump = rimPileup < 0.25 ? 1.8 : 2.5;
+    const minTailStep = estFalse > epsVis
+      ? (rimPileup >= 0.85 ? 1.55 : (rimPileup >= 0.65 ? 1.35 : 1.18))
+      : 1.18;
     const clamped = Math.min(
       maxIters,
-      Math.max(minIters, Math.ceil(Math.max(N * 1.18, Math.min(N * maxTailJump, target)))),
+      Math.max(minIters, Math.ceil(Math.max(N * minTailStep, Math.min(N * maxTailJump, target)))),
     );
     return {
       status: 'grow',

@@ -1540,7 +1540,11 @@ struct VSOut {
     const stride = scout ? 1 : Math.max(1, opts.stride | 0);
     const reusePrev = !scout && !!opts.reusePrev;
     const trackWinner = !!opts.trackWinner || scout;
-    const skipInterior = reusePrev && !trackWinner && opts.skipInterior !== false;
+    // Only skip interior for PT (O(imax) per pixel) at stride 1 (4px coarse neighbors);
+    // BQA/BLA already skip periods in O(1) and coarse skipping clips thin filaments.
+    const blaAlgo = skipBufferAlgo(frame.blaBuffer);
+    const skipInterior = reusePrev && !trackWinner && opts.skipInterior !== false
+      && blaAlgo === 'PT' && stride === 1;
     const reuseEscaped = !scout && !trackWinner && !!opts.reuseEscaped
       && !!(prevScreenView && hasPrevScreen);
 

@@ -125,28 +125,24 @@ fn cmul_ds(hi: vec2f, lo: vec2f, w: vec2f) -> vec2f {
   return cmul(hi, w) + cmul(lo, w);
 }
 
-// Eight coarse neighbors around (px, py). Center is not sampled.
-const COARSE_PERIMETER: array<vec2i, 8> = array<vec2i, 8>(
-  vec2i(-1, -1), vec2i(0, -1), vec2i(1, -1),
-  vec2i(-1,  0),               vec2i(1,  0),
-  vec2i(-1,  1), vec2i(0,  1), vec2i(1,  1),
-);
-
-// True when all 8 perimeter taps are in-bounds, on-canvas, and interior (g < 0.5).
+// Full 3x3 coarse neighborhood around (px, py), including center.
+// True when all 9 taps are in-bounds, on-canvas, and interior (g < 0.5).
 fn coarse_perimeter_interior(px: i32, py: i32, prev_stride: u32, cw: u32, ch: u32) -> bool {
   let dims = vec2i(textureDimensions(prev_tex, 0));
-  for (var i = 0u; i < 8u; i++) {
-    let nx = px + COARSE_PERIMETER[i].x;
-    let ny = py + COARSE_PERIMETER[i].y;
-    if (nx < 0 || ny < 0 || nx >= dims.x || ny >= dims.y) {
+  for (var dy = -1; dy <= 1; dy++) {
+    let ny = py + dy;
+    if (ny < 0 || ny >= dims.y || u32(ny) * prev_stride >= ch) {
       return false;
     }
-    if (u32(nx) * prev_stride >= cw || u32(ny) * prev_stride >= ch) {
-      return false;
-    }
-    let t = textureLoad(prev_tex, vec2i(nx, ny), 0);
-    if (!(t.g < 0.5)) {
-      return false;
+    for (var dx = -1; dx <= 1; dx++) {
+      let nx = px + dx;
+      if (nx < 0 || nx >= dims.x || u32(nx) * prev_stride >= cw) {
+        return false;
+      }
+      let t = textureLoad(prev_tex, vec2i(nx, ny), 0);
+      if (!(t.g < 0.5)) {
+        return false;
+      }
     }
   }
   return true;
