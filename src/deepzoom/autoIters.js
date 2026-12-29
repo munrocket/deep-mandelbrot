@@ -31,7 +31,7 @@ import { negLog10Abs } from './scale.js';
 /** Target false-black exterior pixel fraction (0.5% visual tolerance). */
 export const DEFAULT_VISUAL_EPS = 0.005;
 /** Hard safety ceiling for automatic refinement (user +/URL iters= can still exceed). */
-export const MAX_AUTO_ITERS = 64000000;
+export const MAX_AUTO_ITERS = 128000000;
 /** Maximum coarse-pass calibration hops per frame. */
 export const MAX_REFINE_HOPS = 8;
 
@@ -80,7 +80,8 @@ export function initialProbeBudget(hx, opts = {}) {
   if (peak > 0) {
     n = Math.max(n, Math.ceil(peak * 1.2));
   }
-  return Math.max(minIters, Math.min(maxIters, Math.floor(n)));
+  const effectiveMax = Math.max(maxIters, seed);
+  return Math.max(minIters, Math.min(effectiveMax, Math.floor(n)));
 }
 
 /**
@@ -247,9 +248,12 @@ export function analyzeCoarseEscape(coarse, currentN, opts = {}) {
         mode: 'all-black-cap',
       };
     }
+    // After two consecutive 4× hops still yield 0 escaped pixels, climb 8× so
+    // ultra-deep (>50M) views reach the escape wave before MAX_REFINE_HOPS.
+    const jump = hop >= 2 ? 8 : 4;
     return {
       status: 'grow',
-      targetN: Math.min(maxIters, Math.ceil(N * 4)),
+      targetN: Math.min(maxIters, Math.ceil(N * jump)),
       estFalseFrac: 1,
       rimPileup: 1,
       unescapedFrac: 1,

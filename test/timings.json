@@ -1,4 +1,8 @@
 {
+  "_meta": {
+    "commit": "dc57fae",
+    "uncommittedFiles": 13
+  },
   "l1-e5": {
     "scale": 0.00005,
     "BLA": {
@@ -14,30 +18,30 @@
       "exterior": 19200
     },
     "PT": {
-      "cpu": 245,
-      "gpu": 218,
-      "gpuTimestamp": 1.37,
-      "ref": 60,
-      "bla": 36,
+      "cpu": 18,
+      "gpu": 13,
+      "gpuTimestamp": 1.223,
+      "ref": 0,
+      "bla": 0,
       "lognuMin": 19.53125,
-      "lognuMax": 32.09375,
-      "lognuSpan": 12.5625,
-      "unique": 213,
+      "lognuMax": 31.15625,
+      "lognuSpan": 11.625,
+      "unique": 231,
       "exterior": 19200
     }
   },
   "l1-e12": {
     "scale": 1.286e-12,
     "BQA": {
-      "cpu": 7695,
-      "gpu": 423,
-      "gpuTimestamp": 41.413,
-      "ref": 3509,
-      "bla": 3587,
+      "cpu": 40,
+      "gpu": 103,
+      "gpuTimestamp": 37.969,
+      "ref": 12,
+      "bla": 9,
       "lognuMin": 54.4375,
       "lognuMax": 68,
       "lognuSpan": 13.5625,
-      "unique": 231,
+      "unique": 228,
       "exterior": 18531
     },
     "PT": {
@@ -68,15 +72,15 @@
       "exterior": 19200
     },
     "PT": {
-      "cpu": 939,
-      "gpu": 63,
-      "gpuTimestamp": 12.727,
-      "ref": 672,
-      "bla": 67,
+      "cpu": 17,
+      "gpu": 16,
+      "gpuTimestamp": 7.282,
+      "ref": 1,
+      "bla": 0,
       "lognuMin": 40,
-      "lognuMax": 41.5625,
-      "lognuSpan": 1.5625,
-      "unique": 48,
+      "lognuMax": 43.28125,
+      "lognuSpan": 3.28125,
+      "unique": 46,
       "exterior": 19200
     }
   },
@@ -95,11 +99,11 @@
       "exterior": 19200
     },
     "PT": {
-      "cpu": 876,
-      "gpu": 30,
-      "gpuTimestamp": 10.211,
-      "ref": 528,
-      "bla": 97,
+      "cpu": 19,
+      "gpu": 14,
+      "gpuTimestamp": 4.622,
+      "ref": 3,
+      "bla": 0,
       "lognuMin": 37.5,
       "lognuMax": 41.21875,
       "lognuSpan": 3.71875,
@@ -122,16 +126,16 @@
       "exterior": 17486
     },
     "PT": {
-      "cpu": 2578,
-      "gpu": 219,
-      "gpuTimestamp": 70.386,
-      "ref": 1321,
-      "bla": 93,
+      "cpu": 22,
+      "gpu": 231,
+      "gpuTimestamp": 74.964,
+      "ref": 6,
+      "bla": 0,
       "lognuMin": 39.375,
-      "lognuMax": 55.53125,
-      "lognuSpan": 16.15625,
+      "lognuMax": 55.5625,
+      "lognuSpan": 16.1875,
       "unique": 236,
-      "exterior": 17488
+      "exterior": 17487
     }
   },
   "l3-e21": {
@@ -161,15 +165,15 @@
       "exterior": 18776
     },
     "BQA": {
-      "cpu": 3292,
-      "gpu": 54,
-      "gpuTimestamp": 17.472,
-      "ref": 427,
-      "bla": 2218,
+      "cpu": 24,
+      "gpu": 44,
+      "gpuTimestamp": 18.101,
+      "ref": 2,
+      "bla": 8,
       "lognuMin": 41.9375,
-      "lognuMax": 57.40625,
-      "lognuSpan": 15.46875,
-      "unique": 153,
+      "lognuMax": 57.53125,
+      "lognuSpan": 15.59375,
+      "unique": 149,
       "exterior": 18776
     }
   },
@@ -200,11 +204,11 @@
       "exterior": 19200
     },
     "BQA": {
-      "cpu": 4675,
-      "gpu": 42,
-      "gpuTimestamp": 11.879,
-      "ref": 2259,
-      "bla": 2137,
+      "cpu": 83,
+      "gpu": 29,
+      "gpuTimestamp": 6.122,
+      "ref": 25,
+      "bla": 41,
       "lognuMin": 51.15625,
       "lognuMax": 51.71875,
       "lognuSpan": 0.5625,
@@ -239,11 +243,11 @@
       "exterior": 19200
     },
     "BQA": {
-      "cpu": 3699,
-      "gpu": 25,
-      "gpuTimestamp": 6.739,
-      "ref": 696,
-      "bla": 2310,
+      "cpu": 41,
+      "gpu": 23,
+      "gpuTimestamp": 7.71,
+      "ref": 10,
+      "bla": 15,
       "lognuMin": 52.6875,
       "lognuMax": 53.09375,
       "lognuSpan": 0.40625,
@@ -278,11 +282,11 @@
       "exterior": 16743
     },
     "BQA": {
-      "cpu": 4779,
-      "gpu": 66,
-      "gpuTimestamp": 14.723,
-      "ref": 2103,
-      "bla": 2350,
+      "cpu": 237,
+      "gpu": 46,
+      "gpuTimestamp": 16.524,
+      "ref": 162,
+      "bla": 56,
       "lognuMin": 60.09375,
       "lognuMax": 66.375,
       "lognuSpan": 6.28125,
@@ -293,16 +297,16 @@
   "l4-e49": {
     "scale": 2.028e-49,
     "BQA": {
-      "cpu": 8475,
-      "gpu": 304,
-      "gpuTimestamp": 61.842,
-      "ref": 3861,
-      "bla": 3900,
+      "cpu": 1549,
+      "gpu": 197,
+      "gpuTimestamp": 67.876,
+      "ref": 1180,
+      "bla": 318,
       "lognuMin": 70.5625,
       "lognuMax": 79.625,
       "lognuSpan": 9.0625,
       "unique": 147,
-      "exterior": 18887
+      "exterior": 18881
     },
     "PT": {
       "cpu": 2716,
@@ -330,6 +334,18 @@
       "lognuSpan": 4.9375,
       "unique": 81,
       "exterior": 18107
+    },
+    "BLA": {
+      "cpu": 5611,
+      "gpu": 422,
+      "gpuTimestamp": 86.291,
+      "ref": 4678,
+      "bla": 790,
+      "lognuMin": 69.6875,
+      "lognuMax": 70.9375,
+      "lognuSpan": 1.25,
+      "unique": 20,
+      "exterior": 19200
     }
   },
   "l4-e80": {
@@ -359,14 +375,14 @@
       "exterior": 19200
     },
     "BQA": {
-      "cpu": 3498,
-      "gpu": 32,
-      "gpuTimestamp": 12.561,
-      "ref": 552,
-      "bla": 2335,
+      "cpu": 64,
+      "gpu": 33,
+      "gpuTimestamp": 12.417,
+      "ref": 27,
+      "bla": 8,
       "lognuMin": 46.8125,
-      "lognuMax": 47.28125,
-      "lognuSpan": 0.46875,
+      "lognuMax": 47.3125,
+      "lognuSpan": 0.5,
       "unique": 15,
       "exterior": 19200
     },
@@ -406,15 +422,15 @@
       "exterior": 19200
     },
     "BQA": {
-      "cpu": 4051,
-      "gpu": 47,
-      "gpuTimestamp": 14.787,
-      "ref": 774,
-      "bla": 3210,
+      "cpu": 33,
+      "gpu": 41,
+      "gpuTimestamp": 17.334,
+      "ref": 7,
+      "bla": 10,
       "lognuMin": 50.03125,
       "lognuMax": 50.40625,
       "lognuSpan": 0.375,
-      "unique": 13,
+      "unique": 12,
       "exterior": 19200
     }
   },
@@ -445,11 +461,11 @@
       "exterior": 19200
     },
     "BQA": {
-      "cpu": 3074,
-      "gpu": 381,
-      "gpuTimestamp": 1.885,
-      "ref": 1039,
-      "bla": 2027,
+      "cpu": 23,
+      "gpu": 9,
+      "gpuTimestamp": 1.747,
+      "ref": 1,
+      "bla": 2,
       "lognuMin": 37.5,
       "lognuMax": 37.59375,
       "lognuSpan": 0.09375,
@@ -460,11 +476,11 @@
   "l5-e157": {
     "scale": 3.333e-157,
     "BLA": {
-      "cpu": 3381,
-      "gpu": 128,
-      "gpuTimestamp": 17.594,
-      "ref": 625,
-      "bla": 2062,
+      "cpu": 39,
+      "gpu": 41,
+      "gpuTimestamp": 14.05,
+      "ref": 10,
+      "bla": 8,
       "lognuMin": 51.375,
       "lognuMax": 51.90625,
       "lognuSpan": 0.53125,
@@ -475,11 +491,11 @@
   "l5-e180": {
     "scale": 1e-180,
     "BLA": {
-      "cpu": 3769,
-      "gpu": 21,
-      "gpuTimestamp": 3.584,
-      "ref": 586,
-      "bla": 1767,
+      "cpu": 28,
+      "gpu": 19,
+      "gpuTimestamp": 6.889,
+      "ref": 6,
+      "bla": 5,
       "lognuMin": 48.03125,
       "lognuMax": 48.09375,
       "lognuSpan": 0.0625,
@@ -502,11 +518,11 @@
   "l5-e220": {
     "scale": 1e-220,
     "BLA": {
-      "cpu": 3105,
-      "gpu": 20,
-      "gpuTimestamp": 4.402,
-      "ref": 1165,
-      "bla": 1564,
+      "cpu": 35,
+      "gpu": 19,
+      "gpuTimestamp": 4.768,
+      "ref": 11,
+      "bla": 7,
       "lognuMin": 49.875,
       "lognuMax": 49.96875,
       "lognuSpan": 0.09375,
@@ -529,31 +545,30 @@
   "l5-e228": {
     "scale": 2.638e-228,
     "BLA": {
-      "cpu": 6139,
-      "gpu": 146,
-      "gpuTimestamp": 0.305,
-      "ref": 0,
-      "bla": 0,
-      "lognuMin": 0,
-      "lognuMax": 0,
-      "lognuSpan": 0,
-      "unique": 1,
-      "exterior": 0,
-      "error": "unexpected black screen (not written)"
+      "cpu": 595,
+      "gpu": 223,
+      "gpuTimestamp": 102.6,
+      "ref": 146,
+      "bla": 43,
+      "lognuMin": 69.625,
+      "lognuMax": 69.875,
+      "lognuSpan": 0.25,
+      "unique": 5,
+      "exterior": 19200
     }
   },
   "l5-e318": {
     "scale": "6.667e-319",
     "BLA": {
-      "cpu": 3410,
-      "gpu": 39,
-      "gpuTimestamp": 13.252,
-      "ref": 874,
-      "bla": 1663,
+      "cpu": 118,
+      "gpu": 37,
+      "gpuTimestamp": 13.395,
+      "ref": 74,
+      "bla": 25,
       "lognuMin": 57.84375,
-      "lognuMax": 57.96875,
-      "lognuSpan": 0.125,
-      "unique": 5,
+      "lognuMax": 57.9375,
+      "lognuSpan": 0.09375,
+      "unique": 4,
       "exterior": 19200
     },
     "PT": {
@@ -572,11 +587,11 @@
   "l5-e693": {
     "scale": "1e-693",
     "BLA": {
-      "cpu": 3959,
-      "gpu": 232,
-      "gpuTimestamp": 19.854,
-      "ref": 2355,
-      "bla": 1336,
+      "cpu": 435,
+      "gpu": 47,
+      "gpuTimestamp": 16.419,
+      "ref": 401,
+      "bla": 12,
       "lognuMin": 60.1875,
       "lognuMax": 60.25,
       "lognuSpan": 0.0625,
@@ -599,11 +614,11 @@
   "l5-e1000": {
     "scale": "2.667e-1000",
     "BLA": {
-      "cpu": 2060,
-      "gpu": 19,
-      "gpuTimestamp": 6.039,
-      "ref": 867,
-      "bla": 1049,
+      "cpu": 100,
+      "gpu": 28,
+      "gpuTimestamp": 12.78,
+      "ref": 77,
+      "bla": 5,
       "lognuMin": 48.5625,
       "lognuMax": 48.625,
       "lognuSpan": 0.0625,

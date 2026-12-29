@@ -58,7 +58,7 @@ export const WINNER_TAIL = /* wgsl */ `
     var my_key = 0u;
     if (in_bounds && !did_reuse) {
       my_iter = min(n, 0xFFFFu); // fits WIN_ITER_SHIFT packing
-      let idx = gy * u.width + gx;
+      let idx = gy * cw + gx;
       let rb = min(rebase_count, 255u);
       my_key = ((255u - rb) << 16u) | (idx & WIN_INDEX_MASK);
     }

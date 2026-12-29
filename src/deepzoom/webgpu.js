@@ -35,12 +35,13 @@ import { realFrom, frexp, deltaDivScale } from './scale.js';
 const ENABLE_GPU_TIMESTAMPS =
   typeof __ENABLE_GPU_TIMESTAMPS__ !== 'undefined' && __ENABLE_GPU_TIMESTAMPS__;
 
-// rotor+center+size(24)+imax/orbit/radius/flags(16)+w/h/scale/exp(16)
-// +stride/canvas/origin/pad(24)=80; flags: reuse_prev|skip_interior|reuse_escaped
-const COMPUTE_UNIFORM_SIZE = 80;
+// dc_center+dc_dx+dc_dy(24)+imax/orbit/flags(12)+sigma_m/exp/canvas_wh/tile_origin_xy/pad(20)=56;
+// flags: bit0 reuse_prev | bit1 skip_interior | bit2 reuse_escaped | bits3..5 stride_shift
+const COMPUTE_UNIFORM_SIZE = 56;
 const FLAG_REUSE_PREV = 1;
 const FLAG_SKIP_INTERIOR = 2;
 const FLAG_REUSE_ESCAPED = 4;
+const STRIDE_SHIFT_BITS = 3;
 /** Slots so 4+1 can share one submit without clobbering uniforms mid-encoder. */
 const COMPUTE_UNIFORM_SLOTS = 2;
 // time/discard/content_scale(16)+map_mat(16)+map_off/pad(16)=48
@@ -562,6 +563,7 @@ struct VSOut {
   const computeUniformBytes = new ArrayBuffer(COMPUTE_UNIFORM_SIZE);
   const computeUniformF32 = new Float32Array(computeUniformBytes);
   const computeUniformU32 = new Uint32Array(computeUniformBytes);
+  const computeUniformI32 = new Int32Array(computeUniformBytes);
   const presentUniformBytes = new ArrayBuffer(PRESENT_UNIFORM_SIZE);
   const presentUniformF32 = new Float32Array(presentUniformBytes);
   const presentUniformU32 = new Uint32Array(presentUniformBytes);
@@ -1178,7 +1180,6 @@ struct VSOut {
       hasTinyZ,
       center: [frame.center[0] * inv, frame.center[1] * inv],
       size: [hx * inv, hy * inv],
-      squareRadius: frame.squareRadius != null ? frame.squareRadius : 65536,
     };
   }
 
@@ -1197,47 +1198,52 @@ struct VSOut {
   }
 
   function writeComputeUniforms(slot, {
-    rotor, center, size, imax, orbitLen, squareRadius, width, height,
+    rotor, center, size, imax, orbitLen,
     pixelScale, sigma, extended, stride, canvasWidth, canvasHeight, reusePrev,
     skipInterior, reuseEscaped, originX = 0, originY = 0,
   }) {
     const f32 = computeUniformF32;
     const u32 = computeUniformU32;
-    f32[0] = rotor[0];
-    f32[1] = rotor[1];
-    f32[2] = center[0];
-    f32[3] = center[1];
-    f32[4] = size[0];
-    f32[5] = size[1];
+    const i32 = computeUniformI32;
+    const cw = Math.max(1, canvasWidth | 0);
+    const ch = Math.max(1, canvasHeight | 0);
+    const s = Math.max(1, stride | 0);
+    const strideShift = (Math.clz32(s) ^ 31) & 7;
+    const rx = rotor[0];
+    const ry = rotor[1];
+    // dc per screen pixel (stride-scaled in the shader by the integer texel index).
+    const dx = (2 / cw) * size[0];
+    const dy = (2 / ch) * size[1];
+    f32[0] = center[0];
+    f32[1] = center[1];
+    f32[2] = dx * ry;
+    f32[3] = dx * rx;
+    f32[4] = dy * rx;
+    f32[5] = -dy * ry;
     u32[6] = imax >>> 0;
     u32[7] = orbitLen >>> 0;
-    f32[8] = squareRadius;
-    u32[9] = (reusePrev ? FLAG_REUSE_PREV : 0)
+    u32[8] = (reusePrev ? FLAG_REUSE_PREV : 0)
       | (skipInterior ? FLAG_SKIP_INTERIOR : 0)
-      | (reuseEscaped ? FLAG_REUSE_ESCAPED : 0);
-    u32[10] = width >>> 0;
-    u32[11] = height >>> 0;
+      | (reuseEscaped ? FLAG_REUSE_ESCAPED : 0)
+      | (strideShift << STRIDE_SHIFT_BITS);
     const scale = pixelScale != null ? pixelScale : 1;
     if (extended) {
       if (sigma && sigma.m) {
-        f32[12] = sigma.m;
-        f32[13] = sigma.e;
+        f32[9] = sigma.m;
+        i32[10] = sigma.e | 0;
       } else {
         const { m, e } = frexp64(scale);
-        f32[12] = m;
-        f32[13] = e;
+        f32[9] = m;
+        i32[10] = e | 0;
       }
     } else {
-      f32[12] = scale;
-      f32[13] = 0;
+      f32[9] = scale;
+      i32[10] = 0;
     }
-    u32[14] = Math.max(1, stride | 0);
     // Clip ±1 must span the canvas, not the padded texture (keeps center aligned).
-    u32[15] = Math.max(1, canvasWidth | 0);
-    u32[16] = Math.max(1, canvasHeight | 0);
-    u32[17] = originX >>> 0;
-    u32[18] = originY >>> 0;
-    u32[19] = 0;
+    u32[11] = (cw & 0xffff) | ((ch & 0xffff) << 16);
+    u32[12] = (originX & 0xffff) | ((originY & 0xffff) << 16);
+    u32[13] = 0;
     const ubo = computeUniformBuffers[slot] || computeUniformBuffers[0];
     device.queue.writeBuffer(ubo, 0, computeUniformBytes);
   }
@@ -1651,9 +1657,6 @@ struct VSOut {
       size: prep.size,
       imax,
       orbitLen: prep.orbitLen,
-      squareRadius: prep.squareRadius,
-      width,
-      height,
       pixelScale: prep.scale,
       sigma: prep.sigma,
       extended: prep.extended,
@@ -1772,20 +1775,33 @@ struct VSOut {
       if (pixels <= 65536 && totalWork <= 1.6e10 * skipFactor) return h;
       const targetWork = (stride >= 4 ? 6e9 : 3e9) * skipFactor;
       rows = Math.floor(targetWork / Math.max(1, w * iter));
-      // Guarantee >= ~128 workgroups (8192 px) per tile where height allows.
+      // Guarantee >= ~128 workgroups (8192 px) per tile where height allows, except
+      // at extreme iteration counts (>= 20M) where smaller strips avoid GPU watchdogs.
       const minRowsForOcc = Math.ceil(8192 / w);
-      rows = Math.max(rows, Math.min(h, Math.max(WORKGROUP_Y * 4, minRowsForOcc)));
+      const minTileRows = iter >= 20000000
+        ? WORKGROUP_Y
+        : Math.max(WORKGROUP_Y * 4, minRowsForOcc);
+      rows = Math.max(rows, Math.min(h, minTileRows));
     }
     // Align to workgroup Y.
     rows = Math.max(WORKGROUP_Y, Math.ceil(rows / WORKGROUP_Y) * WORKGROUP_Y);
     return Math.min(h, rows);
   }
 
-  /** Tile width: full width unless strip is still huge at mobile full-DPR. */
-  function tileColsForPass(width, tileH, imax) {
+  /** Tile width: full width unless strip is still huge (mobile full-DPR or >20M desktop). */
+  function tileColsForPass(width, tileH, imax, blaAlgo = 'PT') {
     const mobile = isCoarsePointer();
-    if (!mobile) return width;
     const work = Math.max(1, width) * Math.max(1, tileH) * Math.max(1, Math.floor(imax) || 0);
+    if (!mobile) {
+      const skipFactor = blaAlgo === 'BQA' ? 64 : (blaAlgo === 'BLA' ? 16 : 1);
+      const maxStripWork = 1e11 * skipFactor;
+      if (work > maxStripWork && width > WORKGROUP_X * 4) {
+        const splits = Math.min(8, Math.ceil(work / maxStripWork));
+        const cols = Math.max(WORKGROUP_X * 4, Math.ceil(width / splits));
+        return Math.min(width, Math.ceil(cols / WORKGROUP_X) * WORKGROUP_X);
+      }
+      return width;
+    }
     // Rough budget: split X when a strip is still a huge iter×pixel product.
     if (work > 8e7 && width > WORKGROUP_X * 4) {
       const cols = Math.max(WORKGROUP_X * 4, Math.ceil(width / 4));
@@ -1871,7 +1887,7 @@ struct VSOut {
     const strideHint = scout ? 16 : (opts.stride | 0 || 1);
     const blaAlgo = skipBufferAlgo(frame.blaBuffer);
     let tileH = tileRowsForPass(width, height, imax, strideHint, blaAlgo);
-    let tileW = tileColsForPass(width, tileH, imax);
+    let tileW = tileColsForPass(width, tileH, imax, blaAlgo);
     const mobile = isCoarsePointer();
     // Soft CB budget. Exceed → shrink; under 40% → grow multiplicatively.
     const TILE_BUDGET_MS = mobile ? 64 : 120;
@@ -1930,10 +1946,10 @@ struct VSOut {
             const dt = performance.now() - prevFence.t0;
             if (dt > TILE_BUDGET_MS) {
               tileH = alignTileDim(Math.max(WORKGROUP_Y, Math.floor(tileH / 2)), WORKGROUP_Y);
-              tileW = tileColsForPass(width, tileH, imax);
+              tileW = tileColsForPass(width, tileH, imax, blaAlgo);
             } else if (dt < TILE_BUDGET_MS * 0.4 && tileH < height) {
               tileH = alignTileDim(Math.min(height, tileH * 2), WORKGROUP_Y);
-              tileW = tileColsForPass(width, tileH, imax);
+              tileW = tileColsForPass(width, tileH, imax, blaAlgo);
             }
           }
           prevFence = { promise: donePromise, t0 };
@@ -1943,10 +1959,10 @@ struct VSOut {
           const dt = performance.now() - t0;
           if (dt > TILE_BUDGET_MS) {
             tileH = alignTileDim(Math.max(WORKGROUP_Y, Math.floor(tileH / 2)), WORKGROUP_Y);
-            tileW = tileColsForPass(width, tileH, imax);
+            tileW = tileColsForPass(width, tileH, imax, blaAlgo);
           } else if (dt < TILE_BUDGET_MS * 0.35 && tileH < height) {
             tileH = alignTileDim(Math.min(height, tileH + WORKGROUP_Y), WORKGROUP_Y);
-            tileW = tileColsForPass(width, tileH, imax);
+            tileW = tileColsForPass(width, tileH, imax, blaAlgo);
           }
         }
         x0 += cols;

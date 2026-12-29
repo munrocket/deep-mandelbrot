@@ -79,7 +79,7 @@ export const COLORING = {
     onBla: '',
     onStep: '',
     writeResult: /* wgsl */ `
-  let interior = n >= max_iters && z_mag2 <= u.square_radius;
+  let interior = n >= max_iters && z_mag2 <= BAILOUT_R2;
   let exit = select(1.0, 0.0, interior);
   textureStore(gbuffer, coord, gstore(vec4f(select(lognu, 0.0, interior), exit, 0.0, 0.0)));
 `,
@@ -128,7 +128,7 @@ export const COLORING = {
     }
 `,
     writeResult: /* wgsl */ `
-  let interior = n >= max_iters && z_mag2 <= u.square_radius;
+  let interior = n >= max_iters && z_mag2 <= BAILOUT_R2;
   let exit = select(1.0, 0.0, interior);
   let zden = max(dot(z_esc, z_esc), 1e-30);
   var nd = vec2f(dot(dz_dc, z_esc), dz_dc.y * z_esc.x - dz_dc.x * z_esc.y) / zden;
@@ -214,11 +214,10 @@ fn colorize(g: vec4f, win: vec2f) -> vec4f {
     onBla: '',
     onStep: '',
     writeResult: /* wgsl */ `
-  let interior = n >= max_iters && z_mag2 <= u.square_radius;
+  let interior = n >= max_iters && z_mag2 <= BAILOUT_R2;
   let exit = select(1.0, 0.0, interior);
   let zz = max(z_mag2, 1.0001);
-  let er2 = max(u.square_radius, 16.0);
-  let v_pot = clamp(log2(zz) / log2(er2) - 1.0, 0.0, 1.0);
+  let v_pot = clamp(log2(zz) / log2(BAILOUT_R2) - 1.0, 0.0, 1.0);
   let u_ang = atan2(z_esc.y, z_esc.x) / 6.28318530718;
   textureStore(gbuffer, coord, gstore(vec4f(
     select(lognu, 0.0, interior),
@@ -271,7 +270,7 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
     }
 `,
     writeResult: /* wgsl */ `
-  let interior = n >= max_iters && z_mag2 <= u.square_radius;
+  let interior = n >= max_iters && z_mag2 <= BAILOUT_R2;
   let exit = select(1.0, 0.0, interior);
   let stripe = select(0.0, stripe_sum / max(stripe_count, 1.0), stripe_count > 0.5);
   textureStore(gbuffer, coord, gstore(vec4f(select(stripe, 0.0, interior), exit, 0.0, 0.0)));
@@ -316,7 +315,7 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
     }
 `,
     writeResult: /* wgsl */ `
-  let interior = n >= max_iters && z_mag2 <= u.square_radius;
+  let interior = n >= max_iters && z_mag2 <= BAILOUT_R2;
   let exit = select(1.0, 0.0, interior);
   let zmod = sqrt(max(z_mag2, 1e-30));
   let dzm = max(length(dz_dc), 1e-30);
@@ -353,13 +352,12 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
     onBla: '',
     onStep: '',
     writeResult: /* wgsl */ `
-  let interior = n >= max_iters && z_mag2 <= u.square_radius;
+  let interior = n >= max_iters && z_mag2 <= BAILOUT_R2;
   let exit = select(1.0, 0.0, interior);
   // |z|² at escape and the bailout radius² (matches the compute bailout gate).
   let zz = max(z_mag2, 1.0001);
-  let er2 = max(u.square_radius, 16.0);
   let u_ang = atan2(z_esc.y, z_esc.x) / 6.28318530718;
-  let v_pot = clamp(log2(zz) / log2(er2) - 1.0, 0.0, 1.0);
+  let v_pot = clamp(log2(zz) / log2(BAILOUT_R2) - 1.0, 0.0, 1.0);
   textureStore(gbuffer, coord, gstore(vec4f(
     select(u_ang, 0.0, interior),
     exit,

@@ -67,9 +67,9 @@ Needs a browser with [WebGPU](https://developer.mozilla.org/en-US/docs/Web/API/W
 - [x] Perturbation theory (PT), bivariate linear approximation (BLA)
 - [x] Scouts with periodic nucleus detection
 - [x] Progressive renderer and interior optimization
-- [x] Own arbitrary precision library (Jampary)
-- [x] Own reduced bivariate quadratic approximation (BQA)
-- [x] Coarse iteration tuner
+- [x] Own arbitrary precision library ([Jampary](https://github.com/munrocket/jampary))
+- [x] Own reduced bivariate quadratic approximation ([BQA](https://github.com/munrocket/deep-mandelbrot/blob/main/docs/bqa-paper.pdf))
+- [x] Coarse escape-tail iteration tuner
 - [x] Hitchhiker's guide
 - [ ] Better coloring
 - [ ] Update og images

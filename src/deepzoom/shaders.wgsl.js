@@ -77,26 +77,26 @@ fn gstore(v: vec4f) -> vec4f {
 `;
 
 const COMPUTE_HEAD = /* wgsl */ `
-// flags: bit0 reuse_prev | bit1 skip_interior | bit2 reuse_escaped
+// flags: bit0 reuse_prev | bit1 skip_interior | bit2 reuse_escaped | bits3..5 stride_shift
 // BLA on/off is bla_raw M (emptyBla → M=0); no uniform bit.
+const FLAG_REUSE_PREV: u32 = 1u;
+const FLAG_SKIP_INTERIOR: u32 = 2u;
+const FLAG_REUSE_ESCAPED: u32 = 4u;
+const STRIDE_SHIFT_BITS: u32 = 3u;
+const BAILOUT_R2: f32 = 65536.0;
+
 struct ComputeUniforms {
-  rotor: vec2f,
-  center: vec2f,       // offset / σ
-  size: vec2f,         // (hx,hy) / σ
+  dc_center: vec2f,    // unit-scaled dc at the viewport center (offset / σ)
+  dc_dx: vec2f,        // Δdc per +1 screen pixel in x
+  dc_dy: vec2f,        // Δdc per +1 screen pixel in y
   imax: u32,
   orbit_len: u32,
-  square_radius: f32,
   flags: u32,
-  width: u32,          // pass width
-  height: u32,         // pass height
-  pixel_scale: f32,    // σ as f32, or f32e mantissa
-  pixel_scale_exp: f32,// 0 in f32 mode; base-2 exp (narrowed to i32 in f32e)
-  stride: u32,         // screen pixels per pass texel (16/4/1); scout uses 1
-  canvas_w: u32,       // real canvas width (clip ±1 spans this, not padded tex)
-  canvas_h: u32,       // real canvas height
-  origin_x: u32,       // tiled dispatch: add to gid.x (pass-local texel)
-  origin_y: u32,       // tiled dispatch: add to gid.y
-  _pad0: u32,          // UBO size → 80
+  sigma_m: f32,        // σ as f32, or f32e mantissa
+  sigma_exp: i32,      // 0 in f32 mode; base-2 exp in f32e
+  canvas_wh: u32,      // real canvas dims: cw | (ch << 16)
+  tile_origin_xy: u32, // tiled dispatch offset: ox | (oy << 16)
+  _pad0: u32,          // UBO size → 56
 };
 
 // Bind groups by update frequency (lower = changes more often):
@@ -141,9 +141,7 @@ fn coarse_perimeter_interior(px: i32, py: i32, prev_stride: u32, cw: u32, ch: u3
     if (nx < 0 || ny < 0 || nx >= dims.x || ny >= dims.y) {
       return false;
     }
-    let nsx = f32(u32(nx) * prev_stride) + 0.5;
-    let nsy = f32(u32(ny) * prev_stride) + 0.5;
-    if (nsx > f32(cw) || nsy > f32(ch)) {
+    if (u32(nx) * prev_stride >= cw || u32(ny) * prev_stride >= ch) {
       return false;
     }
     let t = textureLoad(prev_tex, vec2i(nx, ny), 0);
@@ -423,32 +421,38 @@ __WINNER_CS_PARAMS__
 __WINNER_INIT__
   var n: u32 = 0u;
 __WINNER_STATE__
-  // Tiled submits: gid is local to the strip; origin_* shifts into pass space.
-  let gx = gid.x + u.origin_x;
-  let gy = gid.y + u.origin_y;
-  let in_bounds = gx < u.width && gy < u.height;
+  // Tiled submits: gid is local to the strip; tile_origin_xy shifts into pass space.
+  let cw = max(u.canvas_wh & 0xFFFFu, 1u);
+  let ch = max(u.canvas_wh >> 16u, 1u);
+  let stride_shift = (u.flags >> STRIDE_SHIFT_BITS) & 7u;
+  let gx = gid.x + (u.tile_origin_xy & 0xFFFFu);
+  let gy = gid.y + (u.tile_origin_xy >> 16u);
+  var in_bounds: bool;
+  if (stride_shift == 0u) {
+    // Full-res pass: the write texture is exactly the canvas.
+    in_bounds = gx < cw && gy < ch;
+  } else {
+    let dims = textureDimensions(gbuffer);
+    in_bounds = gx < dims.x && gy < dims.y;
+  }
   var did_reuse = false;
 
   if (in_bounds) {
   let coord = vec2i(i32(gx), i32(gy));
-  // Screen pixel for pass_SxS texel (i,j) is (i*S, j*S). Clip ±1 spans the
-  // canvas (not padded tex) so the aim center stays at the canvas center.
-  // Scout uses stride=1 with canvas_w=width (scout grid = full view).
-  let stride = max(u.stride, 1u);
-  let cw = max(u.canvas_w, 1u);
-  let ch = max(u.canvas_h, 1u);
+  let screen_x = gx << stride_shift;
+  let screen_y = gy << stride_shift;
 
   // Progressive reuse: 1/16 coarser copy, iters-refine copy, 8-tap solid-guess
-  if ((u.flags & 1u) != 0u && (gx & 3u) == 0u && (gy & 3u) == 0u) {
+  if ((u.flags & FLAG_REUSE_PREV) != 0u && (gx & 3u) == 0u && (gy & 3u) == 0u) {
     let prev = textureLoad(prev_tex, vec2i(i32(gx >> 2u), i32(gy >> 2u)), 0);
     __TEX_STORE_COPY__
     did_reuse = true;
   }
 
   // Iters-only refine: exterior (g≥0.5 exit) is invariant when only imax grows.
-  if (!did_reuse && (u.flags & 4u) != 0u) {
-    let lx = i32(gx * stride);
-    let ly = i32(gy * stride);
+  if (!did_reuse && (u.flags & FLAG_REUSE_ESCAPED) != 0u) {
+    let lx = i32(screen_x);
+    let ly = i32(screen_y);
     let lf_dims = vec2i(textureDimensions(last_frame, 0));
     if (lx >= 0 && ly >= 0 && lx < lf_dims.x && ly < lf_dims.y) {
       let prev = textureLoad(last_frame, vec2i(lx, ly), 0);
@@ -460,17 +464,15 @@ __WINNER_STATE__
   }
 
   if (!did_reuse) {
-  let sx = f32(gx * stride) + 0.5;
-  let sy = f32(gy * stride) + 0.5;
   // Padding past the canvas: leave empty so present never samples junk.
-  if (sx > f32(cw) || sy > f32(ch)) {
+  if (screen_x >= cw || screen_y >= ch) {
     __TEX_STORE_EMPTY__
   } else {
   // Solid-guess: if the 8 coarse perimeter taps are interior, skip PT/BLA.
   // OOB / past-canvas neighbors count as not-interior (padding exit=0).
   var did_skip = false;
-  if ((u.flags & 3u) == 3u) { // reuse_prev | skip_interior
-    let prev_stride = stride * 4u;
+  if ((u.flags & (FLAG_REUSE_PREV | FLAG_SKIP_INTERIOR)) == (FLAG_REUSE_PREV | FLAG_SKIP_INTERIOR)) {
+    let prev_stride = 1u << (stride_shift + 2u);
     if (coarse_perimeter_interior(i32(gx >> 2u), i32(gy >> 2u), prev_stride, cw, ch)) {
       __TEX_STORE_EMPTY__
       did_skip = true;
@@ -478,15 +480,11 @@ __WINNER_STATE__
     }
   }
   if (!did_skip) {
-  // Pixel offset: Δc = σ · dc (rotated complex coordinate)
+  // Pixel offset: Δc = σ · dc (centered affine screen pixel → dc, no per-pixel div)
   let sigma: float = load_sigma();
-  let ax = 2.0 * sx / f32(cw) - 1.0;
-  let ay = 1.0 - 2.0 * sy / f32(ch);
-  let zmap = u.size * vec2f(ax, ay);
-  let dc = u.center + vec2f(
-    zmap.x * u.rotor.y - zmap.y * u.rotor.x,
-    dot(zmap, u.rotor),
-  );
+  let cx = f32(screen_x) + (0.5 - 0.5 * f32(cw));
+  let cy = f32(screen_y) + (0.5 - 0.5 * f32(ch));
+  let dc = u.dc_center + cx * u.dc_dx + cy * u.dc_dy;
 
   // Perturbation state: δ = s · w, Δc = σ · dc, z = Z_m + δ
   var st = init_scale(sigma, dc);
@@ -496,8 +494,6 @@ __WINNER_STATE__
   let max_iters = u.imax;
   let orbit_last = u.orbit_len - 1u;
   var z_esc = vec2f(0.0, 0.0);
-  // Bailout as R² — compare |δ|² without sqrt.
-  let bailout_r2 = max(u.square_radius, 16.0);
 __SKIP_INIT__
   __COLOR_STATE__
 
@@ -513,7 +509,7 @@ __SKIP_INIT__
       if (w_mag2 > 1.0995116e12) {
         let wm = max(abs(w.x), abs(w.y));
         if (!(wm == wm) || wm > 1e38) {
-          z_mag2 = max(to_f32(mul_f(mul(st.s, st.s), w_mag2)), u.square_radius * 4.0);
+          z_mag2 = max(to_f32(mul_f(mul(st.s, st.s), w_mag2)), BAILOUT_R2 * 4.0);
           z_esc = w;
           break;
         }
@@ -522,7 +518,7 @@ __SKIP_INIT__
         st = make_scale(scale_pow2(st.s, k), sigma, dc);
         w_mag2 = dot(w, w);
       } else if (!(w_mag2 == w_mag2)) {
-        z_mag2 = u.square_radius * 4.0;
+        z_mag2 = BAILOUT_R2 * 4.0;
         z_esc = w;
         break;
       } else if (w.x != 0.0 || w.y != 0.0) {
@@ -548,7 +544,7 @@ __SKIP_INIT__
     if (Z_mag2 > 1.0e-16 && m < orbit_last && st.f32_val <= 3.4e10) {
       let z = Z_hi + (Z_lo + st.f32_val * w);
       z_mag2 = dot(z, z);
-      if (z_mag2 > u.square_radius) {
+      if (z_mag2 > BAILOUT_R2) {
         z_esc = z;
         break;
       }
@@ -568,7 +564,7 @@ __SKIP_TRY__
           w_next += st.f32_val * ww;
         }
         if (w_next.x != w_next.x || w_next.y != w_next.y) {
-          z_mag2 = max(delta_mag2_f, u.square_radius * 4.0);
+          z_mag2 = max(delta_mag2_f, BAILOUT_R2 * 4.0);
           z_esc = w;
           break;
         }
@@ -601,9 +597,9 @@ __TINYZ_ZFULL__
     z_mag2 = select(z_mag2, zf, z_mag2_bad && zf > 0.0);
     z_esc = z;
 
-    if (s_lt(from_f32(bailout_r2), delta_mag2) && (!(z_mag2 == z_mag2) || z_mag2 > 1e30)) {
+    if (s_lt(from_f32(BAILOUT_R2), delta_mag2) && (!(z_mag2 == z_mag2) || z_mag2 > 1e30)) {
       let df = to_f32(delta_mag2);
-      z_mag2 = select(u.square_radius * 4.0, max(df, u.square_radius * 4.0), df == df);
+      z_mag2 = select(BAILOUT_R2 * 4.0, max(df, BAILOUT_R2 * 4.0), df == df);
       z_esc = w;
       break;
     }
@@ -638,10 +634,10 @@ __TINYZ_CLEAR_Z__
     }
 
     // Escape check (float): catch bailout when f32 z flushed to 0
-    if (z_mag2 > u.square_radius || s_lt(from_f32(u.square_radius), z_mag2_s)) {
-      if (!(z_mag2 > u.square_radius)) {
+    if (z_mag2 > BAILOUT_R2 || s_lt(from_f32(BAILOUT_R2), z_mag2_s)) {
+      if (!(z_mag2 > BAILOUT_R2)) {
         let zf2 = to_f32(z_mag2_s);
-        z_mag2 = select(u.square_radius * 4.0, zf2, zf2 == zf2 && zf2 > 0.0);
+        z_mag2 = select(BAILOUT_R2 * 4.0, zf2, zf2 == zf2 && zf2 > 0.0);
       }
       break;
     }
@@ -681,7 +677,7 @@ __TINYZ_ZW__
       let w_next = vec2f(to_f32(div(next_re, st.s)), to_f32(div(next_im, st.s)));
       if (!(w_next.x == w_next.x && w_next.y == w_next.y)) {
         let df = to_f32(delta_mag2);
-        z_mag2 = select(u.square_radius * 4.0, max(df, u.square_radius * 4.0), df == df);
+        z_mag2 = select(BAILOUT_R2 * 4.0, max(df, BAILOUT_R2 * 4.0), df == df);
         z_esc = w;
         break;
       }
@@ -706,7 +702,7 @@ __TINYZ_ZW__
     );
     if (w_next.x != w_next.x || w_next.y != w_next.y) {
       let df = to_f32(delta_mag2);
-      z_mag2 = select(u.square_radius * 4.0, max(df, u.square_radius * 4.0), df == df);
+      z_mag2 = select(BAILOUT_R2 * 4.0, max(df, BAILOUT_R2 * 4.0), df == df);
       z_esc = w;
       break;
     }
@@ -720,7 +716,7 @@ __TINYZ_ZW__
   // Coloring & smooth escape: nu = n - log2(log2(|z|²)) + 4
   // Deep zoom can leave z_mag2=Inf; cap only overflow so finite fractional bands stay smooth.
   z_mag2 = min(z_mag2, 1e30);
-  z_mag2 = select(u.square_radius * 4.0, z_mag2, z_mag2 == z_mag2);
+  z_mag2 = select(BAILOUT_R2 * 4.0, z_mag2, z_mag2 == z_mag2);
   let nu = f32(n) - log2(log2(max(z_mag2, 1.0001))) + 4.0;
   let lognu = log(nu + 1.0) * 5.0;
   __COLOR_WRITE__

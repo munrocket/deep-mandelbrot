@@ -78,7 +78,7 @@ fn delta_r2_key_cached(s: float, w_mag2: f32, s_m2: f32, s_e2: i32) -> u32 {
 }
 
 fn load_sigma() -> float {
-  return max(u.pixel_scale, 1e-45);
+  return max(u.sigma_m, 1e-45);
 }
 `;
 
@@ -258,8 +258,7 @@ fn s_lt(a: float, b: float) -> bool {
 }
 
 fn load_sigma() -> float {
-  // UBO keeps exp as f32 for alignment; narrow to i32 on load.
-  return fnorm(float(u.pixel_scale, i32(u.pixel_scale_exp)));
+  return fnorm(float(u.sigma_m, u.sigma_exp));
 }
 `;
 

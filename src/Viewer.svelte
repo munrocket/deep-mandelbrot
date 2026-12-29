@@ -386,6 +386,14 @@
       return { autoBase, imax, hashItersThisDraw, sameView };
     }
 
+    function maxAutoItersLimit() {
+      const storageLimit = renderer ? (renderer.storageLimit || 0) : 0;
+      if (storageLimit > 0) {
+        return Math.max(MIN_ITERS, Math.min(MAX_AUTO_ITERS, Math.floor((storageLimit * 0.85) / 16)));
+      }
+      return MAX_AUTO_ITERS;
+    }
+
     /**
      * Fast O(1) initial probe budget before the coarse escape-tail iteration tuner calibrates
      * exact minimal N* from the stride-16 GPU coarse pass.
@@ -397,7 +405,7 @@
       const seedIters = (hasPrev && prior > 0) ? prior : 0;
       return initialProbeBudget(snap.hx, {
         minIters: MIN_ITERS,
-        maxIters: MAX_AUTO_ITERS,
+        maxIters: maxAutoItersLimit(),
         pixels: digitPixels(),
         seedIters,
         zoomOut,
@@ -1197,7 +1205,6 @@
         imax: scoutImax,
         orbit: seedPrepared.orbit,
         blaBuffer: seedPrepared.blaBuffer,
-        squareRadius: 65536.0,
         fgpu: fgpuForce,
       };
       if (renderer.ensurePipelineForFrame) {
@@ -1652,7 +1659,6 @@
         imax: curImax,
         orbit: curPrepared.orbit,
         blaBuffer: curPrepared.blaBuffer,
-        squareRadius: 65536.0,
         fgpu: fgpuForce,
       };
       // Keep last full-res in prev_screen for underlay + exterior reuse.
@@ -1757,12 +1763,13 @@
         let probeN = curImax;
         let resolvedAuto = curAutoBase;
         let usedProbeTable = false;
-        for (let hop = 0; hop < MAX_REFINE_HOPS; hop++) {
+        const autoMaxIters = Math.max(probeN, maxAutoItersLimit());
+        for (let hop = 0; hop <= MAX_REFINE_HOPS; hop++) {
           const coarse = await renderer.readCoarse16();
           if (!stillCurrent() || !coarse) return null;
           const res = analyzeCoarseEscape(coarse, probeN, {
             minIters: MIN_ITERS,
-            maxIters: MAX_AUTO_ITERS,
+            maxIters: autoMaxIters,
             refMeta: curPrepared.refMeta || null,
             hop,
           });
@@ -1775,7 +1782,7 @@
             break;
           }
           // res.status === 'grow'
-          const nextProbe = Math.max(MIN_ITERS, Math.min(MAX_AUTO_ITERS, Math.floor(res.targetN)));
+          const nextProbe = Math.max(MIN_ITERS, Math.min(autoMaxIters, Math.floor(res.targetN)));
           if (nextProbe <= probeN) {
             resolvedAuto = probeN;
             break;
@@ -1864,7 +1871,6 @@
               imax: probeN,
               orbit: curPrepared.orbit,
               blaBuffer: curPrepared.blaBuffer,
-              squareRadius: 65536.0,
               fgpu: fgpuForce,
             };
             if (renderer.ensurePipelineForFrame) {
@@ -1927,7 +1933,6 @@
             imax: curImax,
             orbit: curPrepared.orbit,
             blaBuffer: curPrepared.blaBuffer,
-            squareRadius: 65536.0,
             fgpu: fgpuForce,
           };
           if (renderer.ensurePipelineForFrame) {
