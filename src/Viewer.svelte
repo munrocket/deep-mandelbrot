@@ -4,7 +4,7 @@
   import {
     digitsForScale, toNumber, negLog10Abs,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep, originInView,
-    autoAlgoForView, wantTinyZPack, wantOrbitDs, viewHalfExtent,
+    autoAlgoForView, wantTinyZPack, viewHalfExtent,
     initialProbeBudget, analyzeCoarseEscape, MAX_AUTO_ITERS, MAX_REFINE_HOPS,
     blaMinLevelForScale, minLevelForMemoryBudget, estimateTotalBytes, maxItersForMemoryBudget, fitMemoryBudget,
     resolveMemoryBudget,
@@ -26,7 +26,7 @@
   } from './deepzoom/webgpu.js';
   import {
     readAimFromLocation, writeAimToLocation, parseAim, formatXY, formatScalePhi,
-    hashHasAlgo, readTinyZOverride, hashFgpuOverride, hashOrbitDsOverride, defaultHomeHx, DEFAULT_SCALE_MIN,
+    hashHasAlgo, readTinyZOverride, hashFgpuOverride, defaultHomeHx, DEFAULT_SCALE_MIN,
   } from './deepzoom/urlAim.js';
 
   const MIN_DIGITS = 2; // allow very low precision for testing
@@ -90,14 +90,16 @@
   let gpuLostMessage = '';
   let gpuRetrying = false;
   let gpuDegradeLabel = '';
-  let gpuPtDegradeLabel = '';
+  let gpuIterDegradeLabel = '';
   let gpuOverrideLabel = '';
+  let gpuDismissLabel = '';
   let canCancelDegrade = false;
   let onRetryGpu = () => {};
   let onDegradeGpu = () => {};
-  let onDegradePtGpu = () => {};
+  let onDegradeItersGpu = () => {};
   let onOverrideLimits = () => {};
   let onCancelDegrade = () => {};
+  let onDismissGpuLost = () => {};
 
   // Console capture: ?export=lognu forces 160×120.
   // Hash algo= pins PT/BLA/BQA. Without algo=, use the same auto choice as interactive.
@@ -142,17 +144,7 @@
   }
   // fgpuForce is null unless the URL pins fgpu=f32|f32e.
   let fgpuForce = urlFgpuOverride();
-  function urlOrbitDsOverride() {
-    if (typeof location === 'undefined') return null;
-    return hashOrbitDsOverride(location.hash);
-  }
-  function resolveOrbitDs(hx, hy, force = orbitdsForce) {
-    return wantOrbitDs(hx, hy, force);
-  }
-  // orbitdsForce is null unless the URL pins orbitds=1 or orbitds=0.
-  let orbitdsForce = urlOrbitDsOverride();
   let useTinyZ = resolveTinyZ(aim.hx, aim.hy, tinyzForce);
-  let useOrbitDs = resolveOrbitDs(aim.hx, aim.hy, orbitdsForce);
 
   function scaleFlushedToZero(v) {
     const x = realFrom(v);
@@ -199,6 +191,26 @@
     // Runtime cap learned if WebGPU/CPU rejects an allocation despite reported limits.
     let gpuBqaByteCap = 0;
     let learnedMaxBytes = 0;
+    const MEM_GUESS_KEY = 'deepmandel_mem_guess_v1';
+    const MIN_DEGRADE_ITERS = 65536;
+    function readSavedMemoryGuess() {
+      try {
+        const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(MEM_GUESS_KEY) : null;
+        const n = Number(raw);
+        return Number.isFinite(n) && n >= 128 * 1024 * 1024 ? Math.floor(n) : 0;
+      } catch {
+        return 0;
+      }
+    }
+    function writeSavedMemoryGuess(bytes) {
+      try {
+        if (typeof localStorage === 'undefined') return;
+        const n = Math.floor(Number(bytes) || 0);
+        if (n >= 128 * 1024 * 1024) localStorage.setItem(MEM_GUESS_KEY, String(n));
+        else localStorage.removeItem(MEM_GUESS_KEY);
+      } catch { /* ignore */ }
+    }
+    let savedMaxBytes = readSavedMemoryGuess();
     // User opted into breaking soft phone/RAM limits via the degradation modal.
     let breakSafeLimits = false;
 
@@ -215,8 +227,8 @@
         exportLognu,
         breakSafeLimits,
         learnedMaxBytes,
+        savedMaxBytes,
         gpuBqaByteCap,
-        orbitDs: useOrbitDs,
         minIters: MIN_ITERS,
         maxIters: MAX_AUTO_ITERS,
       });
@@ -1179,9 +1191,7 @@
         dig,
         algo: showAlgo,
         tinyz: useTinyZ,
-        orbitDs: useOrbitDs,
         seedCentral,
-        gpuSkipTable: true,
       }, { isStale });
       if (isStale()) throw new WorkerAbortError();
 
@@ -1398,8 +1408,10 @@
     }
 
     function tightenLearnedBudget(failedIters, failedAlgo, hx, explicitFailedBytes = 0) {
+      if (failedIters <= MIN_DEGRADE_ITERS && !(explicitFailedBytes >= 1024 * 1024)) return;
+      if (explicitFailedBytes > 0 && explicitFailedBytes < 1024 * 1024) return;
       const minLv = blaMinLevelForScale(hx, failedIters);
-      const est = estimateTotalBytes(failedIters, failedAlgo, minLv, useOrbitDs);
+      const est = estimateTotalBytes(failedIters, failedAlgo, minLv);
       const curBudget = memoryBudget().maxTotalBytes || 0;
       const basis = explicitFailedBytes > 0
         ? (est > 0 ? Math.min(est, explicitFailedBytes) : explicitFailedBytes)
@@ -1407,8 +1419,12 @@
       if (basis > 0) {
         const nextCap = Math.max(16 * 1024 * 1024, Math.floor(basis * 0.65));
         learnedMaxBytes = learnedMaxBytes > 0 ? Math.min(learnedMaxBytes, nextCap) : nextCap;
+        if (savedMaxBytes > 0 && nextCap < savedMaxBytes && isCompactTimingUi()) {
+          savedMaxBytes = nextCap >= 128 * 1024 * 1024 ? nextCap : 0;
+          writeSavedMemoryGuess(savedMaxBytes);
+        }
       }
-      if (failedAlgo === 'BQA' && explicitFailedBytes > 1) {
+      if (failedAlgo === 'BQA' && explicitFailedBytes >= 1024 * 1024) {
         gpuBqaByteCap = gpuBqaByteCap > 0
           ? Math.min(gpuBqaByteCap, explicitFailedBytes - 1)
           : explicitFailedBytes - 1;
@@ -1424,8 +1440,8 @@
         hx,
         budget,
       });
-      if (prop.algo === requestedAlgo && prop.iters >= requestedIters && requestedIters > MIN_ITERS) {
-        const reduced = Math.max(MIN_ITERS, Math.floor(requestedIters * 0.65));
+      if (prop.algo === requestedAlgo && prop.iters >= requestedIters && requestedIters > MIN_DEGRADE_ITERS) {
+        const reduced = Math.max(MIN_DEGRADE_ITERS, Math.floor(requestedIters * 0.65));
         prop = fitMemoryBudget({
           desiredIters: reduced,
           algo: requestedAlgo === 'BQA' && !lockAlgo ? 'BLA' : requestedAlgo,
@@ -1440,7 +1456,7 @@
     function fitsHardwareLimit(requestedIters, requestedAlgo, hx) {
       const hardLimit = renderer ? (renderer.storageLimit || 0) : 0;
       if (!(hardLimit > 0)) return true;
-      if (orbitBufferBytes(requestedIters, useOrbitDs) > hardLimit) return false;
+      if (orbitBufferBytes(requestedIters) > hardLimit) return false;
       if (requestedAlgo === 'PT') return true;
       const baseMin = blaMinLevelForScale(hx, requestedIters);
       return minLevelForMemoryBudget(requestedIters, requestedAlgo, baseMin, hardLimit) >= 0;
@@ -1453,7 +1469,7 @@
       reason,
       isLost = false,
       canCancel = false,
-      allowBreakLimit = !isLost && !breakSafeLimits && fitsHardwareLimit(requestedIters, requestedAlgo, aim.hx),
+      allowBreakLimit = !breakSafeLimits && fitsHardwareLimit(requestedIters, requestedAlgo, aim.hx),
       pinnedHashIters = null,
       requestedMult = itersMult,
       previousIters = prevIters,
@@ -1469,22 +1485,20 @@
       needsDraw = false;
 
       const hasDegrade = proposal && (proposal.algo !== requestedAlgo || proposal.iters < requestedIters);
-      const ptProposal = (!lockAlgo && requestedAlgo !== 'PT')
+      const iterBase = proposal ? proposal.iters : requestedIters;
+      const halfIters = Math.max(MIN_DEGRADE_ITERS, Math.floor(iterBase * 0.5));
+      const iterTargetAlgo = proposal
+        ? proposal.algo
+        : (requestedAlgo === 'BQA' && !lockAlgo ? 'BLA' : requestedAlgo);
+      const iterDegradeProposal = (iterBase > MIN_DEGRADE_ITERS && halfIters < Math.min(requestedIters, iterBase))
         ? fitMemoryBudget({
-            desiredIters: requestedIters,
-            algo: 'PT',
-            algoPinned: true,
+            desiredIters: halfIters,
+            algo: iterTargetAlgo,
+            algoPinned: !!(lockAlgo || algoPinned || iterTargetAlgo === 'PT'),
             hx: aim.hx,
             budget: memoryBudget(),
           })
         : null;
-      const showPtOption = !!(
-        ptProposal
-        && (ptProposal.fits
-          || !proposal
-          || ptProposal.iters >= proposal.iters
-          || ptProposal.fittedBytes < proposal.fittedBytes)
-      );
       gpuLostTitle = isLost ? 'GPU device lost' : 'Memory limit reached';
       gpuLostBody = reason || (isLost
         ? 'Rendering was interrupted — common on phones when zooming or using high iterations.'
@@ -1493,7 +1507,6 @@
         requestedIters,
         requestedAlgo,
         blaMinLevelForScale(aim.hx, requestedIters),
-        useOrbitDs,
       );
       gpuLostMessage = proposal
         ? `Requested ${requestedAlgo} · ${formatItersCompact(requestedIters)} (~${formatMiB(reqBytes)})`
@@ -1502,25 +1515,24 @@
       gpuDegradeLabel = hasDegrade
         ? `Degrade to ${proposal.algo} · ${formatItersCompact(proposal.iters)} iters`
         : (isLost ? '' : 'Degrade & Continue');
-      gpuPtDegradeLabel = showPtOption
-        ? (ptProposal.fits
-            ? `Switch to PT · ${formatItersCompact(ptProposal.iters)} iters (~${formatMiB(ptProposal.fittedBytes)})`
-            : `Degrade to PT · ${formatItersCompact(ptProposal.iters)} iters`)
+      gpuIterDegradeLabel = (iterDegradeProposal && iterDegradeProposal.iters < Math.min(requestedIters, iterBase))
+        ? `Reduce to ${formatItersCompact(iterDegradeProposal.iters)} iters`
         : '';
       gpuOverrideLabel = allowBreakLimit
         ? `Ignore limit (${formatItersCompact(requestedIters)})`
         : '';
+      gpuDismissLabel = isLost ? 'Ignore' : '';
       canCancelDegrade = !!canCancel && !isLost;
       gpuRetrying = false;
 
       onDegradeGpu = () => {
         if (dead || gpuRetrying) return;
         const target = proposal || computeDegradeProposal(requestedIters, requestedAlgo, aim.hx);
-        if (!lockAlgo && target.algo !== showAlgo) {
-          algoPinned = false;
+        if (!lockAlgo && target.algo !== requestedAlgo) {
+          algoPinned = true;
         }
         showAlgo = target.algo;
-        pendingHashIters = null;
+        pendingHashIters = pinnedHashIters != null ? target.iters : null;
         itersMult = ITERS_MULT_DEFAULT;
         prevAuto = target.iters;
         committedAuto = target.iters;
@@ -1530,45 +1542,31 @@
         cachedAimKey = null;
         refreshShowFloat(aim.hx, aim.hy);
         persistUrl({ replace: true });
-        gpuDegradeLabel = '';
-        gpuPtDegradeLabel = '';
-        gpuOverrideLabel = '';
-        canCancelDegrade = false;
-        if (deviceLostMarked || !renderer || renderer.lost) {
-          retryAfterGpuLoss();
-        } else {
-          gpuLostOpen = false;
-          gpuLostMessage = '';
-          if (!presentRaf) presentRaf = requestAnimationFrame(presentLoop);
-          scheduleDraw();
+        gpuRetrying = true;
+        if (typeof location !== 'undefined' && typeof location.reload === 'function') {
+          location.reload();
         }
       };
 
-      onDegradePtGpu = () => {
-        if (dead || gpuRetrying || !ptProposal) return;
-        algoPinned = !lockAlgo;
-        showAlgo = 'PT';
-        pendingHashIters = (ptProposal.fits && pinnedHashIters != null) ? ptProposal.iters : null;
+      onDegradeItersGpu = () => {
+        if (dead || gpuRetrying || !iterDegradeProposal) return;
+        if (!lockAlgo && iterDegradeProposal.algo !== requestedAlgo) {
+          algoPinned = true;
+        }
+        showAlgo = iterDegradeProposal.algo;
+        pendingHashIters = iterDegradeProposal.iters;
         itersMult = ITERS_MULT_DEFAULT;
-        prevAuto = ptProposal.iters;
-        committedAuto = ptProposal.iters;
-        prevIters = ptProposal.iters;
-        showIters = ptProposal.iters;
+        prevAuto = iterDegradeProposal.iters;
+        committedAuto = iterDegradeProposal.iters;
+        prevIters = iterDegradeProposal.iters;
+        showIters = iterDegradeProposal.iters;
         lastDrawnKey = '';
         cachedAimKey = null;
         refreshShowFloat(aim.hx, aim.hy);
         persistUrl({ replace: true });
-        gpuDegradeLabel = '';
-        gpuPtDegradeLabel = '';
-        gpuOverrideLabel = '';
-        canCancelDegrade = false;
-        if (deviceLostMarked || !renderer || renderer.lost) {
-          retryAfterGpuLoss();
-        } else {
-          gpuLostOpen = false;
-          gpuLostMessage = '';
-          if (!presentRaf) presentRaf = requestAnimationFrame(presentLoop);
-          scheduleDraw();
+        gpuRetrying = true;
+        if (typeof location !== 'undefined' && typeof location.reload === 'function') {
+          location.reload();
         }
       };
 
@@ -1589,12 +1587,17 @@
         refreshShowFloat(aim.hx, aim.hy);
         persistUrl({ replace: true });
         gpuDegradeLabel = '';
-        gpuPtDegradeLabel = '';
+        gpuIterDegradeLabel = '';
         gpuOverrideLabel = '';
+        gpuDismissLabel = '';
         canCancelDegrade = false;
+        if (deviceLostMarked || !renderer || renderer.lost) {
+          retryAfterGpuLoss();
+          return;
+        }
         gpuLostOpen = false;
         gpuLostMessage = '';
-        if (!deviceLostMarked && renderer && !renderer.lost && !presentRaf) {
+        if (!presentRaf) {
           presentRaf = requestAnimationFrame(presentLoop);
         }
         scheduleDraw();
@@ -1604,8 +1607,9 @@
         gpuLostOpen = false;
         gpuLostMessage = '';
         gpuDegradeLabel = '';
-        gpuPtDegradeLabel = '';
+        gpuIterDegradeLabel = '';
         gpuOverrideLabel = '';
+        gpuDismissLabel = '';
         canCancelDegrade = false;
         pendingHashIters = null;
         itersMult = previousMult;
@@ -1617,6 +1621,17 @@
         if (!deviceLostMarked && renderer && !renderer.lost && !presentRaf) {
           presentRaf = requestAnimationFrame(presentLoop);
         }
+      };
+
+      onDismissGpuLost = () => {
+        if (dead || gpuRetrying) return;
+        gpuLostOpen = false;
+        gpuLostMessage = '';
+        gpuDegradeLabel = '';
+        gpuIterDegradeLabel = '';
+        gpuOverrideLabel = '';
+        gpuDismissLabel = '';
+        canCancelDegrade = false;
       };
 
       gpuLostOpen = true;
@@ -1638,9 +1653,16 @@
       drawGen += 1;
       needsDraw = false;
       gpuDegradeLabel = '';
-      gpuPtDegradeLabel = '';
+      gpuIterDegradeLabel = '';
       gpuOverrideLabel = '';
+      gpuDismissLabel = 'Ignore';
       canCancelDegrade = false;
+      onDismissGpuLost = () => {
+        if (dead || gpuRetrying) return;
+        gpuLostOpen = false;
+        gpuLostMessage = '';
+        gpuDismissLabel = '';
+      };
       gpuLostMessage = msg;
       gpuLostOpen = true;
       gpuRetrying = false;
@@ -1754,8 +1776,9 @@
         gpuLostOpen = false;
         gpuLostMessage = '';
         gpuDegradeLabel = '';
-        gpuPtDegradeLabel = '';
+        gpuIterDegradeLabel = '';
         gpuOverrideLabel = '';
+        gpuDismissLabel = '';
         canCancelDegrade = false;
         try { delete window.__gpuDeviceLost; } catch { /* ignore */ }
         showTiming = '…';
@@ -1764,6 +1787,13 @@
         scheduleDraw();
       } catch (err) {
         console.error('GPU retry failed:', err);
+        gpuDismissLabel = 'Ignore';
+        onDismissGpuLost = () => {
+          if (dead || gpuRetrying) return;
+          gpuLostOpen = false;
+          gpuLostMessage = '';
+          gpuDismissLabel = '';
+        };
         gpuLostOpen = true;
         if (isGpuStorageError(err)) {
           const storageMsg = gpuErrorText(err).replace(/^GpuStorageLimitError:\s*/, '');
@@ -1794,8 +1824,6 @@
         algoPinned: !!(lockAlgo || algoPinned),
         ...algoBudgetOpts(),
         tinyz: useTinyZ,
-        orbitDs: useOrbitDs,
-        gpuSkipTable: true,
         tryNucleusIters,
         ...(extraOpts || {}),
       }, { isStale: () => dead || gen !== drawGen });
@@ -2393,10 +2421,6 @@
         if (nextTiny !== useTinyZ) {
           useTinyZ = nextTiny;
         }
-        const nextOrbitDs = resolveOrbitDs(snap.hx, snap.hy);
-        if (nextOrbitDs !== useOrbitDs) {
-          useOrbitDs = nextOrbitDs;
-        }
       }
       refreshShowFloat(snap.hx, snap.hy);
 
@@ -2537,6 +2561,25 @@
 
           screenReady = true;
           screenImax = imax;
+          if (!exportLognu && isCompactTimingUi()) {
+            const okBytes = estimateTotalBytes(imax, showAlgo, blaMinLevelForScale(snap.hx, imax));
+            if (okBytes >= 128 * 1024 * 1024) {
+              const deviceMemoryGb = (typeof navigator !== 'undefined' && Number(navigator.deviceMemory) > 0)
+                ? Number(navigator.deviceMemory)
+                : 0;
+              const baselineCap = resolveMemoryBudget({
+                compact: true,
+                deviceMemoryGb,
+                storageLimit: renderer ? (renderer.storageLimit || 0) : 0,
+                minIters: MIN_ITERS,
+                maxIters: MAX_AUTO_ITERS,
+              }).maxTotalBytes || 0;
+              if (okBytes > Math.max(savedMaxBytes, baselineCap)) {
+                savedMaxBytes = okBytes;
+                writeSavedMemoryGuess(savedMaxBytes);
+              }
+            }
+          }
           firstFrame = false;
           // Always remember what aim the new screen texture was baked at.
           screenAim = floatAim(snap);
@@ -3652,7 +3695,6 @@
         algo: (algoPinned || lockAlgo) ? showAlgo : null,
         tinyz: tinyzForce,
         fgpu: fgpuForce,
-        orbitds: orbitdsForce,
         push: !!opts.push,
         aspect: viewAspect(),
       });
@@ -3727,9 +3769,7 @@
       showAlgo = 'PT';
       tinyzForce = null;
       fgpuForce = null;
-      orbitdsForce = null;
       useTinyZ = false;
-      useOrbitDs = false;
       refreshShowFloat(aim.hx, aim.hy);
       prevIters = MIN_ITERS;
       prevAuto = MIN_ITERS;
@@ -3781,9 +3821,7 @@
           showAlgo = 'PT';
           tinyzForce = urlTinyZOverride();
           fgpuForce = urlFgpuOverride();
-          orbitdsForce = urlOrbitDsOverride();
           useTinyZ = resolveTinyZ(aim.hx, aim.hy, tinyzForce);
-          useOrbitDs = resolveOrbitDs(aim.hx, aim.hy, orbitdsForce);
           refreshShowFloat(aim.hx, aim.hy);
           prevIters = MIN_ITERS;
           prevAuto = MIN_ITERS;
@@ -3838,9 +3876,7 @@
       }
       tinyzForce = urlTinyZOverride();
       fgpuForce = urlFgpuOverride();
-      orbitdsForce = urlOrbitDsOverride();
       useTinyZ = resolveTinyZ(next.hx, next.hy, tinyzForce);
-      useOrbitDs = resolveOrbitDs(next.hx, next.hy, orbitdsForce);
       refreshShowFloat(next.hx, next.hy);
       prevPhi = null;
       cachedOrigin = null;
@@ -4028,13 +4064,13 @@
                 on:click={onDegradeGpu}
               >{gpuRetrying ? 'Working…' : gpuDegradeLabel}</button>
             {/if}
-            {#if gpuPtDegradeLabel}
+            {#if gpuIterDegradeLabel}
               <button
                 type="button"
-                class="gpu-lost-retry gpu-lost-pt"
+                class="gpu-lost-retry gpu-lost-iters"
                 disabled={gpuRetrying}
-                on:click={onDegradePtGpu}
-              >{gpuRetrying ? 'Working…' : gpuPtDegradeLabel}</button>
+                on:click={onDegradeItersGpu}
+              >{gpuRetrying ? 'Working…' : gpuIterDegradeLabel}</button>
             {/if}
             {#if gpuOverrideLabel}
               <button
@@ -4043,6 +4079,14 @@
                 disabled={gpuRetrying}
                 on:click={onOverrideLimits}
               >{gpuOverrideLabel}</button>
+            {/if}
+            {#if gpuDismissLabel}
+              <button
+                type="button"
+                class="gpu-lost-retry"
+                disabled={gpuRetrying}
+                on:click={onDismissGpuLost}
+              >{gpuDismissLabel}</button>
             {/if}
             {#if canCancelDegrade}
               <button
@@ -4220,7 +4264,7 @@
     background: #122238;
   }
 
-  .gpu-lost-pt {
+  .gpu-lost-iters {
     border-color: #6ec4a8;
     background: #102620;
   }

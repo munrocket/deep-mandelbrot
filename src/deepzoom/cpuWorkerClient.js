@@ -1,15 +1,15 @@
 /**
  * Main-thread client for cpu.worker.js.
  *
- * Uses two dedicated worker channels so lightweight DE / autopilot probes
- * (`autoIterations`, `acquireAutopilotTarget`) never queue behind or interrupt
- * heavy reference / BLA / BQA preparation (`prepare`, `scoutSeed`, `scoutNucleus`, `searchNewton`).
+ * Uses two dedicated worker channels so lightweight autopilot probes
+ * (`acquireAutopilotTarget`) never queue behind or interrupt
+ * heavy reference preparation (`prepare`, `scoutSeed`, `scoutNucleus`, `searchNewton`).
  *
  * Zero-copy buffer reuse:
- *   Transferred Float32Arrays (`orbit`, `blaBuffer`) are stored in bounded maps
- *   keyed by `${workerEpoch}:${id}`. On worker cache hits (orbitId/blaId unchanged),
- *   0 bytes are transferred and the exact same Float32Array reference is returned
- *   so `webgpu.js` skips GPU buffer re-uploads.
+ *   Transferred `vec4f` orbit Float32Arrays and skip-table plans are stored in
+ *   bounded maps keyed by `${workerEpoch}:${id}`. On worker cache hits
+ *   (orbitId/blaId unchanged), 0 bytes are transferred and the exact same
+ *   Float32Array reference is returned so `webgpu.js` skips GPU buffer re-uploads.
  */
 import {
   deserializeReal,
@@ -281,20 +281,15 @@ export function createCpuWorkerClient(opts = {}) {
     const oKey = raw.orbitId ? `${epoch}:${raw.orbitId}` : null;
     if (raw.orbitBuf instanceof Float32Array && oKey) {
       raw.orbitBuf.hasTinyZ = !!raw.orbitHasTinyZ;
-      raw.orbitBuf.orbitDs = raw.orbitDs !== false;
       setBounded(orbitById, oKey, raw.orbitBuf, maxBufferCache);
     }
     const orbit = oKey ? (orbitById.get(oKey) || null) : null;
 
     const bKey = raw.blaId ? `${epoch}:${raw.blaId}` : null;
-    if (raw.blaBuf instanceof Float32Array && bKey) {
-      setBounded(blaById, bKey, raw.blaBuf, maxBufferCache);
-    } else if (raw.blaPlan && bKey && !blaById.has(bKey)) {
+    if (raw.blaPlan && bKey && !blaById.has(bKey)) {
       setBounded(blaById, bKey, raw.blaPlan, maxBufferCache);
     }
-    const blaEntry = bKey ? (blaById.get(bKey) || null) : null;
-    const blaBuffer = blaEntry instanceof Float32Array ? blaEntry : null;
-    const blaPlan = blaEntry && !(blaEntry instanceof Float32Array) ? blaEntry : null;
+    const blaPlan = bKey ? (blaById.get(bKey) || null) : null;
 
     return {
       algo: raw.algo,
@@ -306,7 +301,7 @@ export function createCpuWorkerClient(opts = {}) {
       refMs: raw.refMs || 0,
       blaMs: raw.blaMs || 0,
       orbit,
-      blaBuffer,
+      blaBuffer: null,
       blaPlan,
       refMeta: raw.refMeta || null,
     };
@@ -334,7 +329,6 @@ export function createCpuWorkerClient(opts = {}) {
       maxTotalBytes: opts.maxTotalBytes || 0,
       bqaByteCap: opts.bqaByteCap || 0,
       tinyz: opts.tinyz,
-      orbitDs: opts.orbitDs,
       tryNucleusIters: opts.tryNucleusIters,
       precomputedRefId: opts.precomputedRefId || 0,
       precomputedBudget: opts.precomputedBudget,
@@ -342,7 +336,6 @@ export function createCpuWorkerClient(opts = {}) {
       blaCAbs: opts.blaCAbs,
       blaEps: opts.blaEps,
       blaMinLevel: opts.blaMinLevel,
-      gpuSkipTable: !!opts.gpuSkipTable,
     };
     const { result, epoch } = await prepChannel.call(
       'prepare',
@@ -363,9 +356,7 @@ export function createCpuWorkerClient(opts = {}) {
         dig: params.dig,
         algo: params.algo,
         tinyz: params.tinyz,
-        orbitDs: params.orbitDs,
         seedCentral: !!params.seedCentral,
-        gpuSkipTable: !!params.gpuSkipTable,
       },
       { isStale },
     );
@@ -417,15 +408,6 @@ export function createCpuWorkerClient(opts = {}) {
     };
   }
 
-  async function autoIterations(aim, prevIters, opts = {}, { isStale } = {}) {
-    const { result } = await probeChannel.call(
-      'autoIterations',
-      { aim: serializeAim(aim), prevIters, opts },
-      { isStale },
-    );
-    return result.value;
-  }
-
   async function acquireAutopilotTarget(aim, maxIter, { isStale } = {}) {
     const { result } = await probeChannel.call(
       'acquireAutopilotTarget',
@@ -454,7 +436,6 @@ export function createCpuWorkerClient(opts = {}) {
     scoutSeed,
     scoutNucleus,
     searchNewton,
-    autoIterations,
     acquireAutopilotTarget,
     dispose,
   };

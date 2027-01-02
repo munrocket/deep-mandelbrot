@@ -1,12 +1,11 @@
 /**
  * Web Worker hosting all heavy CPU computations for deep-mandelbrot:
- *   - prepareView (computeReference / extendReference / findPeriodicNucleus / buildBLA / buildBQA / packOrbitArray)
+ *   - prepareView (computeReference / extendReference / findPeriodicNucleus / planSkipTable / packOrbitArray)
  *   - GPU scout pre- & post-processing (scoutSeed, scoutNucleus)
  *   - Newton-Raphson fallback origin search (searchNewton)
- *   - DE probe grid budget estimation (autoIterations)
  *   - Autopilot boundary targeting (acquireAutopilotTarget)
  *
- * Orbit and skip-table Float32Arrays are transferred zero-copy to the main thread
+ * Orbit Float32Arrays are transferred zero-copy to the main thread
  * with monotonically increasing IDs so cache hits transfer 0 bytes and preserve
  * GPU buffer identity on the main thread.
  */
@@ -16,7 +15,6 @@ import {
   computeReference,
   findPeriodicNucleus,
   searchOriginNewtonRaphson,
-  autoIterations,
   realFrom,
 } from './index.js';
 import { acquireAutopilotTarget } from './autopilot.js';
@@ -87,31 +85,24 @@ function dehydratePrepared(entry, transfer) {
   let orbitHasTinyZ = entry._orbitHasTinyZ != null
     ? !!entry._orbitHasTinyZ
     : !!(entry.orbit && entry.orbit.hasTinyZ);
-  let orbitDs = entry._orbitDs != null
-    ? !!entry._orbitDs
-    : (entry.orbit && entry.orbit.orbitDs != null ? !!entry.orbit.orbitDs : true);
   let orbitBuf = null;
 
   if (entry.orbit instanceof Float32Array) {
     orbitId = nextOrbitId++;
     orbitHasTinyZ = !!entry.orbit.hasTinyZ;
-    orbitDs = entry.orbit.orbitDs !== false;
     orbitBuf = entry.orbit;
     transfer.push(orbitBuf.buffer);
     entry._orbitId = orbitId;
     entry._orbitHasTinyZ = orbitHasTinyZ;
-    entry._orbitDs = orbitDs;
-    // Leave lightweight metadata stub on cached entry so index.js tinyZ/orbitDs checks
+    // Leave lightweight metadata stub on cached entry so index.js tinyZ checks
     // and PT↔BQA/BLA ref-cache hits preserve orbitId cleanly without retaining RAM.
-    entry.orbit = { hasTinyZ: orbitHasTinyZ, orbitDs, _orbitId: orbitId };
+    entry.orbit = { hasTinyZ: orbitHasTinyZ, _orbitId: orbitId };
   } else if (orbitId) {
     entry._orbitId = orbitId;
     entry._orbitHasTinyZ = orbitHasTinyZ;
-    entry._orbitDs = orbitDs;
   }
 
   let blaId = 0;
-  let blaBuf = null;
   let blaPlan = null;
   if (entry.algo !== 'PT') {
     if (entry.blaPlan) {
@@ -120,13 +111,6 @@ function dehydratePrepared(entry, transfer) {
       }
       blaId = entry._blaId;
       blaPlan = entry.blaPlan;
-    } else if (entry.blaBuffer instanceof Float32Array) {
-      blaId = nextBlaId++;
-      blaBuf = entry.blaBuffer;
-      transfer.push(blaBuf.buffer);
-      entry._blaId = blaId;
-      entry.blaBuffer = null;
-      entry.bla = null;
     } else if (entry._blaId) {
       blaId = entry._blaId;
     }
@@ -145,10 +129,8 @@ function dehydratePrepared(entry, transfer) {
     blaMs: entry.blaMs || 0,
     orbitId,
     orbitHasTinyZ,
-    orbitDs,
     orbitBuf,
     blaId,
-    blaBuf,
     blaPlan,
     refMeta,
   };
@@ -176,7 +158,6 @@ function handlePrepare(payload, reqId, transfer) {
     maxTotalBytes: opts.maxTotalBytes || 0,
     bqaByteCap: opts.bqaByteCap || 0,
     tinyz: opts.tinyz,
-    orbitDs: opts.orbitDs,
     tryNucleusIters: opts.tryNucleusIters,
     precomputedRef: opts.precomputedRefId ? getRef(opts.precomputedRefId) : null,
     precomputedBudget: opts.precomputedBudget,
@@ -184,7 +165,6 @@ function handlePrepare(payload, reqId, transfer) {
     blaCAbs: opts.blaCAbs,
     blaEps: opts.blaEps,
     blaMinLevel: opts.blaMinLevel,
-    gpuSkipTable: !!opts.gpuSkipTable,
     shouldAbort,
   };
   const entry = prepareView(aim, payload.maxIters, prepOpts);
@@ -201,7 +181,7 @@ function handleScoutSeed(payload, reqId, transfer) {
   const shouldAbort = makeAbortCheck(reqId);
   const seedOrigin = deserializePoint(payload.seedOrigin);
   const viewAim = deserializeAim(payload.viewAim);
-  const { scoutImax, imax, dig, algo, tinyz, orbitDs, seedCentral, gpuSkipTable } = payload;
+  const { scoutImax, imax, dig, algo, tinyz, seedCentral } = payload;
 
   let seedPrepared = null;
   if (imax > scoutImax) {
@@ -257,8 +237,6 @@ function handleScoutSeed(payload, reqId, transfer) {
       cache: preparedCache,
       algo,
       tinyz,
-      orbitDs,
-      gpuSkipTable: !!gpuSkipTable,
       tryNucleusIters: 0,
       precomputedRef: probe,
       precomputedBudget: scoutImax,
@@ -271,8 +249,6 @@ function handleScoutSeed(payload, reqId, transfer) {
       cache: preparedCache,
       algo,
       tinyz,
-      orbitDs,
-      gpuSkipTable: !!gpuSkipTable,
       tryNucleusIters: 0,
       shouldAbort,
     });
@@ -368,12 +344,6 @@ function handleSearchNewton(payload, reqId) {
   };
 }
 
-function handleAutoIterations(payload) {
-  const aim = deserializeAim(payload.aim);
-  const value = autoIterations(aim, payload.prevIters, payload.opts || {});
-  return { value };
-}
-
 function handleAcquireAutopilotTarget(payload, reqId) {
   const shouldAbort = makeAbortCheck(reqId);
   const aim = deserializeAim(payload.aim);
@@ -413,8 +383,6 @@ self.onmessage = (e) => {
       result = handleScoutNucleus(payload, id);
     } else if (type === 'searchNewton') {
       result = handleSearchNewton(payload, id);
-    } else if (type === 'autoIterations') {
-      result = handleAutoIterations(payload);
     } else if (type === 'acquireAutopilotTarget') {
       result = handleAcquireAutopilotTarget(payload, id);
     } else {

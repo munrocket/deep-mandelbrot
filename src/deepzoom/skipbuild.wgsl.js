@@ -641,16 +641,10 @@ export const SKIP_BUILD_BQA_NODE_BYTES = 64; // 16 × 4 B
 /**
  * Build WGSL module for GPU BLA or BQA skip-table construction.
  * @param {'BLA'|'BQA'} algo
- * @param {{ orbitDs?: boolean }} [opts]
  */
-export function buildSkipBuildWgsl(algo, { orbitDs = true } = {}) {
+export function buildSkipBuildWgsl(algo) {
   const isBqa = algo === 'BQA';
-  const orbitDecl = orbitDs
-    ? '@group(0) @binding(1) var<storage, read> orbit: array<vec4f>;'
-    : '@group(0) @binding(1) var<storage, read> orbit: array<vec2f>;';
-  const orbitLoad = orbitDs ? 'orbit[gi].xy' : 'orbit[gi]';
-  const body = (SKIP_BUILD_COMMON + (isBqa ? BQA_NODE_AND_OPS : BLA_NODE_AND_OPS) + SKIP_BUILD_KERNELS)
-    .replaceAll('__ORBIT_DECL__', orbitDecl)
-    .replaceAll('__ORBIT_LOAD__', orbitLoad);
-  return body;
+  return (SKIP_BUILD_COMMON + (isBqa ? BQA_NODE_AND_OPS : BLA_NODE_AND_OPS) + SKIP_BUILD_KERNELS)
+    .replaceAll('__ORBIT_DECL__', '@group(0) @binding(1) var<storage, read> orbit: array<vec4f>;')
+    .replaceAll('__ORBIT_LOAD__', 'orbit[gi].xy');
 }

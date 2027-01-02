@@ -1,10 +1,7 @@
 /**
- * Reference-point search and auto iteration budget for deep-zoom Mandelbrot.
+ * Reference-point search for deep-zoom Mandelbrot.
  *
  * searchOriginNewtonRaphson: nucleus of a nearby hyperbolic component via Newton–Raphson.
- * autoIterations: Distance Estimation Hybrid
- *   (scale soft floor + DE probe grid + local doubling until escapes stop).
- *   Scale-only formulas cannot pick an ideal maxiter.
  *
  * All orbit and derivative calculations use jampary's `Real(spec)` + `csqrAdd(spec)`
  * across every precision tier (`'f64'`, `'f64x2'`, `'f64x3'`, `'f64x4'`, `'fixed'`).
@@ -12,7 +9,6 @@
 import { Real, clone } from 'jampary';
 import { csqrAdd } from 'jampary/mandel';
 import { realFrom, cameraSpec, digitsForScale, toNumber } from './scale.js';
-import { itersForScale } from './reference.js';
 
 /**
  * Preallocated z²/w²/zw carriers for jampary's `csqrAdd(spec)` kernel.
@@ -31,198 +27,6 @@ function makeOrbit(spec, cx, cy) {
   yy.from(0);
   xy.from(0);
   return { step, zx, zy, xx, yy, xy, cx, cy };
-}
-
-/** Neighbors (4-connected) for local DE filament checks. */
-const DE_NEIGHBORS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
-
-/** Shared scratch for `'f64'` DE probe updates (single-threaded CPU probing). */
-const _deStepF64 = csqrAdd('f64');
-const _deT0 = Real('f64');
-const _deT1 = Real('f64');
-const _deNdx = Real('f64');
-const _deNdy = Real('f64');
-
-/** One jampary `'f64'` grid per autoIterations call. Deep views bypass probing entirely. */
-function createDEGrid(aim, n) {
-  const spec = 'f64';
-  const phi = aim.phi || 0;
-  const cos = Math.cos(phi);
-  const sin = Math.sin(phi);
-  const win = alignWin(aim, spec);
-  const size = n + 1;
-  const probes = [];
-  for (let j = 0; j < size; j++) {
-    const fy = 1 - 2 * j / n;
-    for (let i = 0; i < size; i++) {
-      const fx = 2 * i / n - 1;
-      const c = viewToComplex(win, fx, fy, cos, sin);
-      probes.push({
-        cx: c.x,
-        cy: c.y,
-        zx: Real.from(0, spec),
-        zy: Real.from(0, spec),
-        xx: Real.from(0, spec),
-        yy: Real.from(0, spec),
-        xy: Real.from(0, spec),
-        dx: Real.from(0, spec),
-        dy: Real.from(0, spec),
-        ox: Real.from(0, spec),
-        oy: Real.from(0, spec),
-        brentPow: 1,
-        brentLam: 0,
-        iter: 0,
-        escaped: false,
-        interior: false,
-        dist: 0,
-      });
-    }
-  }
-  return { size, probes, pixelSpacing: 2 * Math.abs(toNumber(aim.hx)) / n, budget: 0, peak: 0 };
-}
-
-// Unfinished probes keep z, dz/dc, and iter count so increasing the budget
-// never replays an orbit or changes its DE.
-function advanceDEGrid(grid, maxIters) {
-  for (const probe of grid.probes) {
-    if (probe.escaped || probe.interior || probe.iter >= maxIters) continue;
-    const escapedAt = advanceProbe(probe, probe.iter, maxIters);
-    if (escapedAt > grid.peak) grid.peak = escapedAt;
-  }
-  grid.budget = maxIters;
-}
-
-/** Advance only a subset of probe indices (used for filament-candidate doubling). */
-function advanceDEProbes(grid, indices, maxIters) {
-  for (let k = 0; k < indices.length; k++) {
-    const probe = grid.probes[indices[k]];
-    if (probe.escaped || probe.interior || probe.iter >= maxIters) continue;
-    const escapedAt = advanceProbe(probe, probe.iter, maxIters);
-    if (escapedAt > grid.peak) grid.peak = escapedAt;
-  }
-  grid.budget = maxIters;
-}
-
-/**
- * Indices of unescaped probes that border a very-close exterior (filament tile).
- * True deep interior next to a smooth boundary is filtered out later: we only
- * keep doubling when a higher budget makes such a candidate escape.
- */
-function filamentCandidates(grid, distThresh) {
-  const { size, probes } = grid;
-  /** @type {number[]} */
-  const out = [];
-  for (let j = 0; j < size; j++) {
-    for (let i = 0; i < size; i++) {
-      const idx = j * size + i;
-      if (probes[idx].escaped) continue;
-      for (const [di, dj] of DE_NEIGHBORS) {
-        const ni = i + di;
-        const nj = j + dj;
-        if (ni < 0 || nj < 0 || ni >= size || nj >= size) continue;
-        const neighbor = probes[nj * size + ni];
-        if (neighbor.escaped && neighbor.dist < distThresh) {
-          out.push(idx);
-          break;
-        }
-      }
-    }
-  }
-  return out;
-}
-
-/**
- * Distance Estimation Hybrid iteration budget (primary maxiter chooser).
- * Soft scale floor + DE probe grid; for tiles where an unescaped probe borders
- * a thin filament (small exterior DE), double max_iter locally and re-probe.
- * Stop when candidates stay unescaped (true interior) or the cap is hit.
- * Matches Munafo dwell / Heiland-Allen “double until no more pixels escape”.
- *
- * Does not ratchet on a previous multiplied budget — seed is scale floor only
- * (optional unscaled seedIters / peakHint). Caller applies a user ×1.3^k mult.
- *
- * @param {{ x, y, hx, hy, phi?: number }} aim
- * @param {number} [_prevIters] unused (kept for call-site compatibility)
- * @param {{
- *   maxIters?: number,
- *   minIters?: number,
- *   grid?: number,
- *   maxDoubles?: number,
- *   deFrac?: number,
- *   pixels?: number,
- *   seedIters?: number,
- *   peakHint?: number,
- * }} [opts]
- */
-export function autoIterations(aim, _prevIters = 2048, opts = {}) {
-  const cap = opts.maxIters != null ? opts.maxIters : Infinity;
-  const minIters = opts.minIters != null ? opts.minIters : 2048;
-  const pixels = opts.pixels != null ? opts.pixels : undefined;
-  const scaleFloor = itersForScale(aim.hx, { minIters, maxIters: cap, pixels });
-  const seed = opts.seedIters != null ? Math.floor(opts.seedIters) : 0;
-  let n = Math.max(minIters, scaleFloor, seed);
-  const hxN = Math.abs(toNumber(aim.hx));
-  // Deep zoom: skip f64 Mandelbrot probes (would require multi-limb Real DE).
-  // Scale floor + optional scout/escaped peak headroom (no permanent ratchet).
-  if (!(hxN > 1e-12)) {
-    const peak = opts.peakHint != null ? Number(opts.peakHint) : 0;
-    if (peak > 0 && Number.isFinite(peak)) {
-      n = Math.max(n, Math.floor(peak * 1.25));
-    }
-    return Math.max(minIters, Math.min(cap, Math.floor(n)));
-  }
-
-  const maxDoubles = opts.maxDoubles != null ? opts.maxDoubles : 8;
-  // DE below this fraction of probe spacing ⇒ filament through the tile.
-  const deFrac = opts.deFrac != null ? opts.deFrac : 0.5;
-
-  let budget = Math.min(cap, Math.floor(n));
-  const divisions = opts.grid ?? 8;
-  if (!Number.isFinite(hxN) || !Number.isInteger(divisions) || divisions <= 0) {
-    return Math.max(minIters, Math.min(cap, budget));
-  }
-  const grid = createDEGrid(aim, divisions);
-  advanceDEGrid(grid, budget);
-
-  // All probes "interior": may be under-iterated detail. Probe-double until
-  // something escapes; if nothing ever does, keep the scale-floor budget.
-  if (!grid.peak) {
-    const floor = budget;
-    for (let pass = 0; pass < maxDoubles; pass++) {
-      const next = Math.min(cap, budget * 2);
-      if (next <= budget) break;
-      advanceDEGrid(grid, next);
-      budget = next;
-      if (grid.peak) break;
-    }
-    if (!grid.peak) {
-      return Math.max(minIters, Math.min(cap, floor));
-    }
-  }
-
-  // Honor escaped-probe peak (with light headroom).
-  const withHeadroom = Math.min(cap, Math.floor(grid.peak * 1.25));
-  if (withHeadroom > budget) {
-    budget = withHeadroom;
-    advanceDEGrid(grid, budget);
-  }
-
-  for (let pass = 0; pass < maxDoubles; pass++) {
-    const thresh = grid.pixelSpacing * deFrac;
-    const cands = filamentCandidates(grid, thresh);
-    if (cands.length === 0) break;
-
-    const next = Math.min(cap, budget * 2);
-    if (next <= budget) break;
-
-    advanceDEProbes(grid, cands, next);
-    // Only commit the higher budget if a filament candidate escaped.
-    if (!cands.some((idx) => grid.probes[idx].escaped)) break;
-
-    budget = next;
-  }
-
-  return Math.max(minIters, budget);
 }
 
 function alignWin(aim, spec) {
@@ -244,61 +48,6 @@ function viewToComplex(win, fx, fy, cos, sin) {
     x: clone(win.x).add(clone(zx).mulNumber(cos).sub(clone(zy).mulNumber(sin))),
     y: clone(win.y).add(clone(zx).mulNumber(sin).add(clone(zy).mulNumber(cos))),
   };
-}
-
-/**
- * Mandelbrot DE probe using jampary `'f64'` `Real` + `csqrAdd('f64')` with
- * running derivative for exterior DE and Brent cycle detection:
- *   z ← z²+c,  dz ← 2 z dz + 1  (dz₀ = 0)
- *   d ≈ |z| ln|z| / |dz|  when escaped
- */
-function advanceProbe(probe, start, maxIters) {
-  if (probe.escaped || probe.interior) return 0;
-  const { cx, cy, zx, zy, xx, yy, xy, dx, dy, ox, oy } = probe;
-  let { brentPow, brentLam } = probe;
-  for (let i = start; i < maxIters; i++) {
-    const r2 = xx.toNumber() + yy.toNumber();
-    if (r2 > 256) {
-      const absZ = Math.sqrt(r2);
-      const absDz = Math.hypot(dx.toNumber(), dy.toNumber());
-      probe.dist = absDz > 0 ? (absZ * Math.log(absZ)) / absDz : Infinity;
-      probe.escaped = true;
-      probe.iter = i;
-      return i;
-    }
-    // dz ← 2 z dz + 1
-    Real.mul(zx, dx, _deT0);
-    Real.mul(zy, dy, _deT1);
-    _deNdx.copy(_deT0).sub(_deT1).mulNumber(2).addNumber(1);
-    Real.mul(zx, dy, _deT0);
-    Real.mul(zy, dx, _deT1);
-    _deNdy.copy(_deT0).add(_deT1).mulNumber(2);
-    dx.copy(_deNdx);
-    dy.copy(_deNdy);
-    _deStepF64(zx, zy, xx, yy, xy, cx, cy);
-
-    // Brent cycle detection catches attracting interior orbits quickly.
-    if (
-      brentLam > 0
-      && Math.abs(zx.toNumber() - ox.toNumber()) < 1e-14
-      && Math.abs(zy.toNumber() - oy.toNumber()) < 1e-14
-    ) {
-      probe.interior = true;
-      probe.iter = i + 1;
-      return 0;
-    }
-    brentLam++;
-    if (brentLam === brentPow) {
-      ox.copy(zx);
-      oy.copy(zy);
-      brentPow <<= 1;
-      brentLam = 0;
-    }
-  }
-  probe.brentPow = brentPow;
-  probe.brentLam = brentLam;
-  probe.iter = maxIters;
-  return 0;
 }
 
 /**

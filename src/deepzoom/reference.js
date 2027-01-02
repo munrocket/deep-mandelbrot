@@ -627,10 +627,8 @@ export function findPeriodicNucleus(seedOrigin, viewAim, ref, digits, maxIters, 
 }
 
 /**
- * Pack orbit for GPU upload:
- *   - `ds === false && !hasTinyZ`: `vec2f` (8 B/step): `(x_hi, y_hi)`
- *   - `ds === true || hasTinyZ`:   `vec4f` (16 B/step): `(x_hi, y_hi, x_lo, y_lo)`
- * orbit[0] = Z_1 = C.
+ * Pack orbit for GPU upload as double-single `vec4f` (16 B/step):
+ *   orbit[i] = (x_hi, y_hi, x_lo, y_lo)  with Z ≈ hi + lo,  orbit[0] = Z_1 = C.
  *
  * Tiny non-zero samples (0 < max(|Zx|,|Zy|) < 2^-124, which would flush to 0
  * in f32 below 2^-126) are encoded with hi = (0, 0) and lo = normal-f32-safe
@@ -639,35 +637,7 @@ export function findPeriodicNucleus(seedOrigin, viewAim, ref, digits, maxIters, 
 export function packOrbitArray(ref, opts = {}) {
   const { Zx, Zy, M, tinyZ } = ref;
   const allowTinyZ = opts.tinyz !== false;
-  const wantDs = opts.ds === true;
   const hasTinyMap = !!(tinyZ && tinyZ.size > 0);
-
-  // Use lean 8 B/step vec2f packing when double-single is disabled and no tiny-Z samples exist.
-  let canUseVec2 = !wantDs && (!allowTinyZ || (ref._state && !hasTinyMap));
-  if (!wantDs && !canUseVec2 && !ref._state) {
-    let foundTiny = false;
-    for (let i = 0; i < M; i++) {
-      const zx = Zx[i];
-      const zy = Zy[i];
-      if (zx > -TINY_Z_ABS && zx < TINY_Z_ABS && zy > -TINY_Z_ABS && zy < TINY_Z_ABS && (zx !== 0 || zy !== 0)) {
-        foundTiny = true;
-        break;
-      }
-    }
-    if (!foundTiny) canUseVec2 = true;
-  }
-
-  if (canUseVec2) {
-    const out = new Float32Array(M * 2);
-    for (let i = 0, o = 0; i < M; i++, o += 2) {
-      out[o] = Math.fround(Zx[i]);
-      out[o + 1] = Math.fround(Zy[i]);
-    }
-    out.hasTinyZ = false;
-    out.orbitDs = false;
-    return out;
-  }
-
   const out = new Float32Array(M * 4);
   let hasTinyZ = false;
 
@@ -685,7 +655,6 @@ export function packOrbitArray(ref, opts = {}) {
       out[o + 3] = Math.fround(zy - yh);
     }
     out.hasTinyZ = false;
-    out.orbitDs = true;
     return out;
   }
 
@@ -723,7 +692,6 @@ export function packOrbitArray(ref, opts = {}) {
     out[o + 3] = Math.fround(zy - yh);
   }
   out.hasTinyZ = hasTinyZ;
-  out.orbitDs = true;
   return out;
 }
 

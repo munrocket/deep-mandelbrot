@@ -1,12 +1,8 @@
 /**
  * Per-mode Mandelbrot coloring for dynamic WGSL assembly.
  *
- * Preferred storage gbuffer format is per-mode:
- *   - `rg16float` (4 B/px) for 2-channel modes (`smooth`, `stripe`, `distance`)
- *     when the WebGPU device supports `texture-formats-tier1`; falls back to
- *     `rgba16float` automatically otherwise.
- *   - `rgba16float` (8 B/px) for 3–4 channel modes (`lollipop`, `grid`, `tiling`).
- * Layout: (data0, exit, data1?, data2?) — exit is always .g.
+ * Storage gbuffer format is uniformly `rgba16float` (8 B/px).
+ * Layout: (data0, exit, data1, data2) — exit is always .g.
  *
  * Only the selected mode's compute hooks + present colorize are compiled in.
  * A mode that samples a texture (`tiling`) declares `tile: true` and declares its
@@ -62,7 +58,6 @@ fn palette_cos(x: f32) -> vec3f {
 
 /** @type {Record<string, {
  *   n: number,
- *   format: 'rg16float' | 'rgba16float',
  *   tile?: boolean,
  *   stateInit: string,
  *   onBla: string,
@@ -74,14 +69,13 @@ fn palette_cos(x: f32) -> vec3f {
 export const COLORING = {
   smooth: {
     n: 1,
-    format: 'rg16float',
     stateInit: '',
     onBla: '',
     onStep: '',
     writeResult: /* wgsl */ `
   let interior = n >= max_iters && z_mag2 <= BAILOUT_R2;
   let exit = select(1.0, 0.0, interior);
-  textureStore(gbuffer, coord, gstore(vec4f(select(lognu, 0.0, interior), exit, 0.0, 0.0)));
+  textureStore(gbuffer, coord, vec4f(select(lognu, 0.0, interior), exit, 0.0, 0.0));
 `,
     present: COMMON + /* wgsl */ `
   fn colorize(g: vec4f, _win: vec2f) -> vec4f {
@@ -95,7 +89,6 @@ export const COLORING = {
   // Prior lolipop albedo + Phong normals (gcollombet/mandelbrot_rust_wgpu).
   lollipop: {
     n: 2,
-    format: 'rgba16float',
     stateInit: /* wgsl */ `
   var dz_dc = vec2f(1.0, 0.0);
 `,
@@ -135,12 +128,12 @@ export const COLORING = {
   let ndlen = length(nd);
   nd = select(nd, nd * (1e4 / max(ndlen, 1e-30)), ndlen > 1e4);
   nd = select(nd, vec2f(0.0), !(nd.x == nd.x && nd.y == nd.y));
-  textureStore(gbuffer, coord, gstore(vec4f(
+  textureStore(gbuffer, coord, vec4f(
     select(lognu, 0.0, interior),
     exit,
     select(nd.x, 0.0, interior),
     select(nd.y, 0.0, interior),
-  )));
+  ));
 `,
     present: COMMON + /* wgsl */ `
 fn pcg1f(n: u32) -> u32 {
@@ -209,7 +202,6 @@ fn colorize(g: vec4f, win: vec2f) -> vec4f {
 
   grid: {
     n: 3,
-    format: 'rgba16float',
     stateInit: '',
     onBla: '',
     onStep: '',
@@ -219,12 +211,12 @@ fn colorize(g: vec4f, win: vec2f) -> vec4f {
   let zz = max(z_mag2, 1.0001);
   let v_pot = clamp(log2(zz) / log2(BAILOUT_R2) - 1.0, 0.0, 1.0);
   let u_ang = atan2(z_esc.y, z_esc.x) / 6.28318530718;
-  textureStore(gbuffer, coord, gstore(vec4f(
+  textureStore(gbuffer, coord, vec4f(
     select(lognu, 0.0, interior),
     exit,
     select(v_pot, 0.0, interior),
     select(u_ang, 0.0, interior),
-  )));
+  ));
 `,
     // Base ramp identical to `smooth`; analytic box-filtered Bottcher grid lines
     // with mod-1 wrapped derivatives so the [-0.5, 0.5] atan2 branch cut has no
@@ -256,7 +248,6 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
 
   stripe: {
     n: 1,
-    format: 'rg16float',
     stateInit: /* wgsl */ `
   var stripe_sum = 0.0;
   var stripe_count = 0.0;
@@ -273,7 +264,7 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
   let interior = n >= max_iters && z_mag2 <= BAILOUT_R2;
   let exit = select(1.0, 0.0, interior);
   let stripe = select(0.0, stripe_sum / max(stripe_count, 1.0), stripe_count > 0.5);
-  textureStore(gbuffer, coord, gstore(vec4f(select(stripe, 0.0, interior), exit, 0.0, 0.0)));
+  textureStore(gbuffer, coord, vec4f(select(stripe, 0.0, interior), exit, 0.0, 0.0));
 `,
     present: COMMON + /* wgsl */ `
 fn colorize(g: vec4f, _win: vec2f) -> vec4f {
@@ -286,7 +277,6 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
 
   distance: {
     n: 1,
-    format: 'rg16float',
     stateInit: /* wgsl */ `
   var dz_dc = vec2f(0.0, 0.0);
 `,
@@ -321,7 +311,7 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
   let dzm = max(length(dz_dc), 1e-30);
   let dist = zmod * log(zmod) / dzm;
   let logd = log(max(dist, 1e-45));
-  textureStore(gbuffer, coord, gstore(vec4f(select(logd, 0.0, interior), exit, 0.0, 0.0)));
+  textureStore(gbuffer, coord, vec4f(select(logd, 0.0, interior), exit, 0.0, 0.0));
 `,
     present: COMMON + /* wgsl */ `
 fn colorize(g: vec4f, _win: vec2f) -> vec4f {
@@ -346,7 +336,6 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
    */
   tiling: {
     n: 3,
-    format: 'rgba16float',
     tile: true,
     stateInit: '',
     onBla: '',
@@ -358,12 +347,12 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
   let zz = max(z_mag2, 1.0001);
   let u_ang = atan2(z_esc.y, z_esc.x) / 6.28318530718;
   let v_pot = clamp(log2(zz) / log2(BAILOUT_R2) - 1.0, 0.0, 1.0);
-  textureStore(gbuffer, coord, gstore(vec4f(
+  textureStore(gbuffer, coord, vec4f(
     select(u_ang, 0.0, interior),
     exit,
     select(v_pot, 0.0, interior),
     select(lognu, 0.0, interior),
-  )));
+  ));
 `,
     present: COMMON + /* wgsl */ `
 // Tiling source image: rgba8unorm, mipmapped, mirror-repeat in both axes.
@@ -392,11 +381,4 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
 
 export function presentFor(color) {
   return color.present;
-}
-
-export function formatStoreHelpers(_format) {
-  return {
-    storeEmpty: 'textureStore(gbuffer, coord, gstore(vec4f(0.0)));',
-    storeCopy: 'textureStore(gbuffer, coord, gstore(prev));',
-  };
 }

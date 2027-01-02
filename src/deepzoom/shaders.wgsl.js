@@ -6,7 +6,6 @@ import {
 } from './tinyz.wgsl.js';
 import {
   resolveColoring,
-  formatStoreHelpers,
   presentFor,
   DEFAULT_COLORING,
 } from './color.wgsl.js';
@@ -20,7 +19,7 @@ import {
  * WGSL compute + present shaders for deep-zoom Mandelbrot perturbation.
  *
  * Recurrence (Zhuoran / mathr):
- *   Reference orbit: Z_0 = 0, Z_{m+1} = Z_m² + C  (vec2f when !orbitDs, vec4f Z_hi+Z_lo when orbitDs)
+ *   Reference orbit: Z_0 = 0, Z_{m+1} = Z_m² + C  (vec4f double-single Z_hi + Z_lo)
  *   Pixel offset:    Δc = 2^sigma_exp · dc        (sigma.m folded into dc on CPU)
  *   Perturbation:    δ  = 2^s_exp · w             (pure power-of-2 running scale, f32 mantissa w)
  *   Full orbit:      z  = Z_m + δ
@@ -44,9 +43,9 @@ import {
  *     Never take a BLA/BQA jump across a rebase; on the next loop iteration at math m = 1
  *     rebasing is re-checked and BLA/BQA resumes cleanly.
  *
- * Compute backends share the unified power-of-2 ScaleState fast path and cf32e slow path:
- *   f32   — scale ≥ EXTENDED_SCALE_THRESHOLD (1e-30): omits underflow checks & tinyZ
- *   f32e  — scale < 1e-30 (or tiny-Z orbit): enables s_exp < -126 underflow skips & tinyZ
+ * Compute backends:
+ *   f32   — scale ≥ EXTENDED_SCALE_THRESHOLD (1e-30): native unscaled f32 perturbation
+ *   f32e  — scale < 1e-30 (or tiny-Z orbit): ScaleState fast path + cf32e slow path + tinyZ
  *
  * Progressive compute omits scout winner atomics/barriers (see scouts.wgsl.js).
  * Coloring hooks come from color.wgsl.js — only the active mode is compiled.
@@ -59,27 +58,14 @@ import {
 export const EXTENDED_SCALE_THRESHOLD = 1e-30;
 
 /**
- * Double-single orbit packing threshold (`vec2f` 8 B/step above vs `vec4f` 16 B/step below).
- * Tiny-Z orbits also use `vec4f`.
- */
-export const ORBIT_DS_THRESHOLD = 1e-40;
-
-/**
  * At/below this σ, auto-enable tiny-Z packing for near-zero reference orbits
  * (`|Z| < 2^-124`). Extended `f32e` itself starts at EXTENDED_SCALE_THRESHOLD.
  */
 export const F32E_DEPTH_THRESHOLD = 1e-151;
 
-/** Must match `@workgroup_size` in COMPUTE_SHADER / COMPUTE_SHADER_EXT. */
+/** Must match `@workgroup_size` in COMPUTE_BODY / COMPUTE_F32_BODY. */
 export const WORKGROUP_X = 8;
 export const WORKGROUP_Y = 8;
-
-const COMPUTE_PRELUDE = /* wgsl */ `
-fn gstore(v: vec4f) -> vec4f {
-  return v;
-}
-
-`;
 
 const COMPUTE_HEAD = /* wgsl */ `
 // flags: bit0 reuse_prev | bit1 skip_interior | bit2 reuse_escaped | bits3..5 stride_shift
@@ -109,7 +95,7 @@ struct ComputeUniforms {
 //   1 — per progressive stage / frame: sampled inputs (+ scout winner)
 //   2 — per reference view: orbit (+ bla_table in BLA or bqa_table in BQA; omitted in PT)
 @group(0) @binding(0) var<uniform> u: ComputeUniforms;
-@group(0) @binding(1) var gbuffer: texture_storage_2d<__GBUFFER_FORMAT__, write>;
+@group(0) @binding(1) var gbuffer: texture_storage_2d<rgba16float, write>;
 
 // Previous coarser pass (or 1×1 dummy). Sampled when reuse_prev != 0.
 @group(1) @binding(0) var prev_tex: texture_2d<f32>;
@@ -117,7 +103,8 @@ struct ComputeUniforms {
 @group(1) @binding(1) var last_frame: texture_2d<f32>;
 __WINNER_BIND__
 
-__ORBIT_DECL__
+// Double-single orbit: xy = Z_hi, zw = Z_lo (Z ≈ Z_hi + Z_lo, ~48 bits in 2·Z·w).
+@group(2) @binding(0) var<storage, read> orbit: array<vec4f>;
 __SKIP_BIND__
 
 fn cmul(a: vec2f, b: vec2f) -> vec2f {
@@ -582,7 +569,7 @@ __WINNER_STATE__
   // Progressive reuse: 1/16 coarser copy, iters-refine copy, 8-tap solid-guess
   if ((u.flags & FLAG_REUSE_PREV) != 0u && (gx & 3u) == 0u && (gy & 3u) == 0u) {
     let prev = textureLoad(prev_tex, vec2i(i32(gx >> 2u), i32(gy >> 2u)), 0);
-    __TEX_STORE_COPY__
+    textureStore(gbuffer, coord, prev);
     did_reuse = true;
   }
 
@@ -594,7 +581,7 @@ __WINNER_STATE__
     if (lx >= 0 && ly >= 0 && lx < lf_dims.x && ly < lf_dims.y) {
       let prev = textureLoad(last_frame, vec2i(lx, ly), 0);
       if (prev.g >= 0.5) {
-        __TEX_STORE_COPY__
+        textureStore(gbuffer, coord, prev);
         did_reuse = true;
       }
     }
@@ -603,7 +590,7 @@ __WINNER_STATE__
   if (!did_reuse) {
   // Padding past the canvas: leave empty so present never samples junk.
   if (screen_x >= cw || screen_y >= ch) {
-    __TEX_STORE_EMPTY__
+    textureStore(gbuffer, coord, vec4f(0.0));
   } else {
   // Solid-guess: if the 8 coarse perimeter taps are interior, skip PT/BLA.
   // OOB / past-canvas neighbors count as not-interior (padding exit=0).
@@ -611,7 +598,7 @@ __WINNER_STATE__
   if ((u.flags & (FLAG_REUSE_PREV | FLAG_SKIP_INTERIOR)) == (FLAG_REUSE_PREV | FLAG_SKIP_INTERIOR)) {
     let prev_stride = 1u << (stride_shift + 2u);
     if (coarse_perimeter_interior(i32(gx >> 2u), i32(gy >> 2u), prev_stride, cw, ch)) {
-      __TEX_STORE_EMPTY__
+      textureStore(gbuffer, coord, vec4f(0.0));
       did_skip = true;
       did_reuse = true;
     }
@@ -671,14 +658,16 @@ __SKIP_INIT__
     }
 
     // Reference orbit: Z_m
-__ORBIT_READ__
+    let ref_ds = orbit[min(m, orbit_last)];
+    var Z_hi = ref_ds.xy;
+    var Z_lo = ref_ds.zw;
     let Z_mag2 = dot(Z_hi, Z_hi);
 
     // Fast path (f32): bailout check, no-rebase guard, skip, PT step
     // Covers ~99.9% of iterations in both normal and deep extended modes.
     if (Z_mag2 > 1.0e-16 && m < orbit_last && st.s_exp <= 35) {
       let sw_fast = st.f32_val * w;
-      let z = __Z_PLUS_SW__;
+      let z = Z_hi + (Z_lo + sw_fast);
       z_mag2 = dot(z, z);
       if (z_mag2 > BAILOUT_R2) {
         z_esc = z;
@@ -693,9 +682,12 @@ __ORBIT_READ__
       if (fast_no_rebase) {
 __SKIP_TRY__
         // PT step (f32): w <- 2·Z·w + s·w² + (σ/s)·dc (skip s·w² when s underflows f32)
-        let zw = __CMUL_Z_W__;
+        let zw = cmul_ds(Z_hi, Z_lo, w);
         var w_next = 2.0 * zw + st.dc_scaled;
-__FAST_PT_W2__
+        if (st.f32_val != 0.0) {
+          let ww = vec2f(w.x * w.x - w.y * w.y, 2.0 * w.x * w.y);
+          w_next += st.f32_val * ww;
+        }
         if (w_next.x != w_next.x || w_next.y != w_next.y) {
           z_mag2 = max(delta_mag2_f, BAILOUT_R2 * 4.0);
           z_esc = w;
@@ -741,7 +733,7 @@ __TINYZ_ZFULL__
     //            across a rebase; on the next loop iteration at math m = 1, rebasing is
     //            re-checked and BLA/BQA resumes cleanly.
     var resume_at_z1 = false;
-    let z_zero = __Z_ZERO__;
+    let z_zero = Z_hi.x == 0.0 && Z_hi.y == 0.0 && Z_lo.x == 0.0 && Z_lo.y == 0.0;
     let want_rebase = (m + 1u >= u.orbit_len) || cf_mag2_lt(z_c, delta) || (z_zero && w_live);
     if (want_rebase) {
 __WINNER_ON_REBASE__
@@ -755,7 +747,7 @@ __WINNER_ON_REBASE__
       }
       st = make_scale(next_s_exp, u.sigma_exp, dc);
       Z_hi = vec2f(0.0);
-__CLEAR_Z_LO__
+      Z_lo = vec2f(0.0);
 __TINYZ_CLEAR_Z__
       resume_at_z1 = true;
     }
@@ -810,7 +802,7 @@ __TINYZ_CLEAR_Z__
     }
 
     // PT step (high-scale fallback): s > 2^35 without rebase
-    let zw = __CMUL_Z_W__;
+    let zw = cmul_ds(Z_hi, Z_lo, w);
     let ww = cmul(w, w);
     let sw2_c = cf_norm(ww, st.s_exp);
     let dc_rel_c = cf_norm(dc, u.sigma_exp - st.s_exp);
@@ -955,7 +947,7 @@ __WINNER_STATE__
 
   if ((u.flags & FLAG_REUSE_PREV) != 0u && (gx & 3u) == 0u && (gy & 3u) == 0u) {
     let prev = textureLoad(prev_tex, vec2i(i32(gx >> 2u), i32(gy >> 2u)), 0);
-    __TEX_STORE_COPY__
+    textureStore(gbuffer, coord, prev);
     did_reuse = true;
   }
 
@@ -966,7 +958,7 @@ __WINNER_STATE__
     if (lx >= 0 && ly >= 0 && lx < lf_dims.x && ly < lf_dims.y) {
       let prev = textureLoad(last_frame, vec2i(lx, ly), 0);
       if (prev.g >= 0.5) {
-        __TEX_STORE_COPY__
+        textureStore(gbuffer, coord, prev);
         did_reuse = true;
       }
     }
@@ -974,13 +966,13 @@ __WINNER_STATE__
 
   if (!did_reuse) {
   if (screen_x >= cw || screen_y >= ch) {
-    __TEX_STORE_EMPTY__
+    textureStore(gbuffer, coord, vec4f(0.0));
   } else {
   var did_skip = false;
   if ((u.flags & (FLAG_REUSE_PREV | FLAG_SKIP_INTERIOR)) == (FLAG_REUSE_PREV | FLAG_SKIP_INTERIOR)) {
     let prev_stride = 1u << (stride_shift + 2u);
     if (coarse_perimeter_interior(i32(gx >> 2u), i32(gy >> 2u), prev_stride, cw, ch)) {
-      __TEX_STORE_EMPTY__
+      textureStore(gbuffer, coord, vec4f(0.0));
       did_skip = true;
       did_reuse = true;
     }
@@ -1005,8 +997,10 @@ __SKIP_INIT__
       break;
     }
 
-__ORBIT_READ__
-    let z = __Z_PLUS_W__;
+    let ref_ds = orbit[min(m, orbit_last)];
+    let Z_hi = ref_ds.xy;
+    let Z_lo = ref_ds.zw;
+    let z = Z_hi + (Z_lo + w);
     z_mag2 = dot(z, z);
     if (z_mag2 > BAILOUT_R2 || !(z_mag2 == z_mag2)) {
       z_esc = z;
@@ -1014,7 +1008,7 @@ __ORBIT_READ__
     }
 
     let d_mag2 = dot(w, w);
-    var want_rebase = (m >= orbit_last) || (z_mag2 < d_mag2) || (__Z_ZERO__ && (w.x != 0.0 || w.y != 0.0));
+    var want_rebase = (m >= orbit_last) || (z_mag2 < d_mag2) || (Z_hi.x == 0.0 && Z_hi.y == 0.0 && Z_lo.x == 0.0 && Z_lo.y == 0.0 && (w.x != 0.0 || w.y != 0.0));
     if (!want_rebase && d_mag2 == 0.0 && z_mag2 == 0.0 && (w.x != 0.0 || w.y != 0.0)) {
       let zs = z * 1.8446744e19;
       let ws = w * 1.8446744e19;
@@ -1038,7 +1032,7 @@ __WINNER_ON_REBASE__
 
 __SKIP_TRY__
 
-    let zw = __CMUL_Z_W__;
+    let zw = cmul_ds(Z_hi, Z_lo, w);
     let ww = vec2f(w.x * w.x - w.y * w.y, 2.0 * w.x * w.y);
     let w_next = 2.0 * zw + ww + dc;
     if (!(w_next.x == w_next.x && w_next.y == w_next.y)) {
@@ -1068,36 +1062,14 @@ __WINNER_TAIL__
 
 // ─── Orbit layout snippets (vec4f double-single vs vec2f single-f32) ───────────
 
-const ORBIT_DECL_DS = /* wgsl */ `// Double-single orbit: xy = Z_hi, zw = Z_lo (Z ≈ Z_hi + Z_lo, ~48 bits in 2·Z·w).
-@group(2) @binding(0) var<storage, read> orbit: array<vec4f>;`;
-
-const ORBIT_DECL_F32 = /* wgsl */ `// Single-precision orbit: Z_hi only (8 B/step).
-@group(2) @binding(0) var<storage, read> orbit: array<vec2f>;`;
-
-const ORBIT_READ_DS = /* wgsl */ `    let ref_ds = orbit[min(m, orbit_last)];
-    var Z_hi = ref_ds.xy;
-    var Z_lo = ref_ds.zw;`;
-
-const ORBIT_READ_F32 = /* wgsl */ `    var Z_hi = orbit[min(m, orbit_last)];`;
-
 /** Default reference Z: double-single Z_hi + Z_lo, no packed tiny-Z decode. */
 const PLAIN_LOAD_DS = /* wgsl */ `
     let w_live = w_mag2 > 0.0;
     let Z_c = cf_add(cf_norm(Z_hi, 0), cf_norm(Z_lo, 0));
 `;
 
-const PLAIN_LOAD_F32 = /* wgsl */ `
-    let w_live = w_mag2 > 0.0;
-    let Z_c = cf_norm(Z_hi, 0);
-`;
-
 const PLAIN_ZFULL_DS = /* wgsl */ `
     var z = Z_hi + (Z_lo + sw);
-    let z_c = cf_add(Z_c, delta);
-`;
-
-const PLAIN_ZFULL_F32 = /* wgsl */ `
-    var z = Z_hi + sw;
     let z_c = cf_add(Z_c, delta);
 `;
 
@@ -1108,64 +1080,34 @@ const BQA_Q_TERM_EXT = /* wgsl */ `            if (st.f32_val != 0.0) {
               aw += cmul(vec2f(b.qx, b.qy), ww) * st.f32_val;
             }`;
 
-const BQA_Q_TERM_F32 = /* wgsl */ `            {
-              let ww = vec2f(w.x * w.x - w.y * w.y, 2.0 * w.x * w.y);
-              aw += cmul(vec2f(b.qx, b.qy), ww) * st.f32_val;
-            }`;
-
-const FAST_PT_W2_EXT = /* wgsl */ `        if (st.f32_val != 0.0) {
-          let ww = vec2f(w.x * w.x - w.y * w.y, 2.0 * w.x * w.y);
-          w_next += st.f32_val * ww;
-        }`;
-
-const FAST_PT_W2_F32 = /* wgsl */ `        {
-          let ww = vec2f(w.x * w.x - w.y * w.y, 2.0 * w.x * w.y);
-          w_next += st.f32_val * ww;
-        }`;
-
 function normalizeShaderAlgo(opts = {}) {
   if (opts.algo === 'PT' || opts.algo === 'BLA' || opts.algo === 'BQA') return opts.algo;
   if (typeof opts.algo === 'string') {
     const u = opts.algo.toUpperCase();
     if (u === 'PT' || u === 'BLA' || u === 'BQA') return u;
   }
-  // Backwards-compatible fallback for callers passing boolean { bla }.
   if (opts.bla === false) return 'PT';
   return 'BQA';
 }
 
-function assembleComputeBody(color, { ext = false, algo = 'BQA', tinyz = false, orbitDs = true } = {}) {
-  const stores = formatStoreHelpers(color.format);
-  const ds = !!(orbitDs || tinyz);
+function assembleComputeBody(color, { ext = false, algo = 'BQA', tinyz = false } = {}) {
   const skipInit = algo === 'BQA' ? BQA_INIT : (algo === 'BLA' ? BLA_INIT : '');
   if (!ext) {
     const skipTryF32 = algo === 'BQA' ? BQA_TRY_F32 : (algo === 'BLA' ? BLA_TRY_F32 : '');
     return COMPUTE_F32_BODY
-      .replaceAll('__ORBIT_READ__', ds ? ORBIT_READ_DS : ORBIT_READ_F32)
-      .replaceAll('__Z_PLUS_W__', ds ? 'Z_hi + (Z_lo + w)' : 'Z_hi + w')
-      .replaceAll('__CMUL_Z_W__', ds ? 'cmul_ds(Z_hi, Z_lo, w)' : 'cmul(Z_hi, w)')
-      .replaceAll('__Z_ZERO__', ds ? 'Z_hi.x == 0.0 && Z_hi.y == 0.0 && Z_lo.x == 0.0 && Z_lo.y == 0.0' : 'Z_hi.x == 0.0 && Z_hi.y == 0.0')
       .replaceAll('__SKIP_INIT__', skipInit)
       .replaceAll('__SKIP_TRY__', skipTryF32)
       .replaceAll('__COLOR_STATE__', color.stateInit || '')
       .replaceAll('__COLOR_ON_BLA__', color.onBla || '')
       .replaceAll('__COLOR_ON_BQA__', color.onBqa || color.onBla || '')
       .replaceAll('__COLOR_ON_STEP__', color.onStep || '')
-      .replaceAll('__COLOR_WRITE__', color.writeResult || '')
-      .replaceAll('__TEX_STORE_EMPTY__', stores.storeEmpty)
-      .replaceAll('__TEX_STORE_COPY__', stores.storeCopy);
+      .replaceAll('__COLOR_WRITE__', color.writeResult || '');
   }
   const skipTry = (algo === 'BQA' ? BQA_TRY : (algo === 'BLA' ? BLA_TRY : ''))
     .replaceAll('__BQA_Q_TERM__', BQA_Q_TERM_EXT);
   return COMPUTE_BODY
-    .replaceAll('__ORBIT_READ__', ds ? ORBIT_READ_DS : ORBIT_READ_F32)
-    .replaceAll('__Z_PLUS_SW__', ds ? 'Z_hi + (Z_lo + sw_fast)' : 'Z_hi + sw_fast')
-    .replaceAll('__CMUL_Z_W__', ds ? 'cmul_ds(Z_hi, Z_lo, w)' : 'cmul(Z_hi, w)')
-    .replaceAll('__Z_ZERO__', ds ? 'Z_hi.x == 0.0 && Z_hi.y == 0.0 && Z_lo.x == 0.0 && Z_lo.y == 0.0' : 'Z_hi.x == 0.0 && Z_hi.y == 0.0')
-    .replaceAll('__CLEAR_Z_LO__', ds ? '      Z_lo = vec2f(0.0);' : '')
-    .replaceAll('__FAST_PT_W2__', FAST_PT_W2_EXT)
-    .replaceAll('__TINYZ_LOAD__', tinyz ? TINYZ_LOAD : (ds ? PLAIN_LOAD_DS : PLAIN_LOAD_F32))
-    .replaceAll('__TINYZ_ZFULL__', tinyz ? TINYZ_ZFULL : (ds ? PLAIN_ZFULL_DS : PLAIN_ZFULL_F32))
+    .replaceAll('__TINYZ_LOAD__', tinyz ? TINYZ_LOAD : PLAIN_LOAD_DS)
+    .replaceAll('__TINYZ_ZFULL__', tinyz ? TINYZ_ZFULL : PLAIN_ZFULL_DS)
     .replaceAll('__TINYZ_CLEAR_Z__', tinyz ? TINYZ_CLEAR_Z : PLAIN_CLEAR_Z)
     .replaceAll('__SKIP_INIT__', skipInit)
     .replaceAll('__SKIP_TRY__', skipTry)
@@ -1173,32 +1115,20 @@ function assembleComputeBody(color, { ext = false, algo = 'BQA', tinyz = false, 
     .replaceAll('__COLOR_ON_BLA__', color.onBla || '')
     .replaceAll('__COLOR_ON_BQA__', color.onBqa || color.onBla || '')
     .replaceAll('__COLOR_ON_STEP__', color.onStep || '')
-    .replaceAll('__COLOR_WRITE__', color.writeResult || '')
-    .replaceAll('__TEX_STORE_EMPTY__', stores.storeEmpty)
-    .replaceAll('__TEX_STORE_COPY__', stores.storeCopy);
-}
-
-function resolveStorageFormat(requested, color) {
-  if (requested === 'rg16float' || requested === 'rgba16float') return requested;
-  return color && color.format === 'rg16float' ? 'rgba16float' : 'rgba16float';
+    .replaceAll('__COLOR_WRITE__', color.writeResult || '');
 }
 
 function buildComputeShader(
   arith,
   color,
-  { ext = false, scout = false, algo = 'BQA', tinyz = false, orbitDs = true, format = 'rgba16float' } = {},
+  { ext = false, scout = false, algo = 'BQA', tinyz = false } = {},
 ) {
-  const ds = !!(orbitDs || tinyz);
   const skipBind = algo === 'BQA' ? BQA_BIND : (algo === 'BLA' ? BLA_BIND : '');
   const skipFuncs = algo === 'BQA' ? BQA_FUNCS : (algo === 'BLA' ? BLA_FUNCS : '');
-  const gfmt = format === 'rg16float' ? 'rg16float' : 'rgba16float';
-  const head = COMPUTE_HEAD
-    .replaceAll('__ORBIT_DECL__', ds ? ORBIT_DECL_DS : ORBIT_DECL_F32)
-    .replaceAll('__SKIP_BIND__', skipBind)
-    .replaceAll('__GBUFFER_FORMAT__', gfmt);
-  const body = assembleComputeBody(color, { ext, algo, tinyz, orbitDs: ds });
+  const head = COMPUTE_HEAD.replaceAll('__SKIP_BIND__', skipBind);
+  const body = assembleComputeBody(color, { ext, algo, tinyz });
   const helpers = ext ? (arith + SCALE_HELPERS) : F32_HELPERS;
-  const raw = COMPUTE_PRELUDE + head + helpers + skipFuncs + body;
+  const raw = head + helpers + skipFuncs + body;
   return applyWinnerSnippets(raw, scout ? SCOUT_SNIPPETS : PROGRESSIVE_SNIPPETS);
 }
 
@@ -1307,18 +1237,13 @@ function arithFor(opts) {
 /**
  * Build only the present shader for one coloring mode (used for lazy pipeline init).
  * @param {string} [coloringId]
- * @param {{ format?: 'rg16float' | 'rgba16float' }} [opts]
  */
-export function buildPresentShader(coloringId = DEFAULT_COLORING, opts = {}) {
+export function buildPresentShader(coloringId = DEFAULT_COLORING) {
   const color = resolveColoring(coloringId);
-  const format = resolveStorageFormat(opts.format, color);
   return {
     id: color.id,
-    format,
-    preferredFormat: color.format,
     n: color.n,
     tile: !!color.tile,
-    bytesPerPixel: format === 'rg16float' ? 4 : 8,
     present: PRESENT_SHELL.replace('__COLORIZE__', presentFor(color)),
   };
 }
@@ -1326,7 +1251,7 @@ export function buildPresentShader(coloringId = DEFAULT_COLORING, opts = {}) {
 /**
  * Build a single compute WGSL variant on demand (avoids assembling unused variants).
  * @param {string} [coloringId]
- * @param {{ ext?: boolean, scout?: boolean, algo?: 'PT'|'BLA'|'BQA', bla?: boolean, tinyz?: boolean, orbitDs?: boolean, format?: 'rg16float'|'rgba16float' }} [opts]
+ * @param {{ ext?: boolean, scout?: boolean, algo?: 'PT'|'BLA'|'BQA', bla?: boolean, tinyz?: boolean }} [opts]
  */
 export function buildComputeVariant(
   coloringId = DEFAULT_COLORING,
@@ -1335,70 +1260,12 @@ export function buildComputeVariant(
   const color = resolveColoring(coloringId);
   const ext = !!optsIn.ext;
   const tinyz = !!(ext && optsIn.tinyz);
-  const orbitDs = tinyz || optsIn.orbitDs !== false;
   const algo = normalizeShaderAlgo(optsIn);
-  const format = resolveStorageFormat(optsIn.format, color);
   const opts = {
     ext,
     scout: !!optsIn.scout,
     algo,
     tinyz,
-    orbitDs,
-    format,
   };
   return buildComputeShader(arithFor(opts), color, opts);
-}
-
-/**
- * Build compute (f32 + f32e) and present WGSL for one coloring mode across PT, BLA, and BQA.
- * `tinyz` splices tinyz.wgsl.js (packed |Z| < 2^-124). Off by default.
- * @param {string} [coloringId]
- * @param {{ tinyz?: boolean, orbitDs?: boolean, format?: 'rg16float' | 'rgba16float' }} [opts]
- */
-export function buildShaders(coloringId = DEFAULT_COLORING, { tinyz = false, orbitDs = true, format } = {}) {
-  const pres = buildPresentShader(coloringId, { format });
-  const mk = (opts) => buildComputeVariant(coloringId, { ...opts, tinyz, orbitDs, format: pres.format });
-  return {
-    id: pres.id,
-    format: pres.format,
-    preferredFormat: pres.preferredFormat,
-    n: pres.n,
-    tile: pres.tile,
-    bytesPerPixel: pres.bytesPerPixel,
-    // BQA (32 B/entry quadratic skip)
-    compute: mk({ ext: false, algo: 'BQA' }),
-    computeExt: mk({ ext: true, algo: 'BQA' }),
-    // BLA (24 B/entry linear skip)
-    computeBla: mk({ ext: false, algo: 'BLA' }),
-    computeBlaExt: mk({ ext: true, algo: 'BLA' }),
-    // PT-only variants omit skip lookups/bindings completely.
-    computePt: mk({ ext: false, algo: 'PT' }),
-    computePtExt: mk({ ext: true, algo: 'PT' }),
-    // Scout pipelines include winner atomics (absent from progressive WGSL).
-    computeScout: mk({ ext: false, scout: true, algo: 'BQA' }),
-    computeScoutExt: mk({ ext: true, scout: true, algo: 'BQA' }),
-    computeScoutBla: mk({ ext: false, scout: true, algo: 'BLA' }),
-    computeScoutBlaExt: mk({ ext: true, scout: true, algo: 'BLA' }),
-    computeScoutPt: mk({ ext: false, scout: true, algo: 'PT' }),
-    computeScoutPtExt: mk({ ext: true, scout: true, algo: 'PT' }),
-    present: pres.present,
-  };
-}
-
-/**
- * Lazily built f32e + tiny-Z compute shaders (used automatically at scale ≤ 1e-151
- * or when tinyz=1 forces tiny-Z packing).
- */
-export function buildTinyZExtShaders(coloringId = DEFAULT_COLORING) {
-  const color = resolveColoring(coloringId);
-  const mk = (opts) => buildComputeVariant(coloringId, { ...opts, ext: true, tinyz: true, orbitDs: true });
-  return {
-    id: color.id,
-    computeExt: mk({ algo: 'BQA' }),
-    computeBlaExt: mk({ algo: 'BLA' }),
-    computePtExt: mk({ algo: 'PT' }),
-    computeScoutExt: mk({ scout: true, algo: 'BQA' }),
-    computeScoutBlaExt: mk({ scout: true, algo: 'BLA' }),
-    computeScoutPtExt: mk({ scout: true, algo: 'PT' }),
-  };
 }
