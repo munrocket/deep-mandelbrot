@@ -12,7 +12,7 @@
  * Progressive 16→4→1: tiled strip submits (computePassAsync) so mobile
  * watchdogs can fence between strips and cancel mid-pass on rapid taps.
  * reusePrev copies every 4th texel from the coarser pass (1/16).
- * skipInterior: 8 coarse perimeter taps fill safe interiors without PT.
+ * skipInterior: 3x3 coarse neighborhood fills safe interiors without iterating.
  * reuseEscaped: copy exterior from prev_screen when only imax grew.
  *
  * Transition: bottom layer is a fullscreen inverse-mapped quad with clamp-to-edge
@@ -1862,11 +1862,8 @@ struct VSOut {
     const stride = scout ? 1 : Math.max(1, opts.stride | 0);
     const reusePrev = !scout && !!opts.reusePrev;
     const trackWinner = !!opts.trackWinner || scout;
-    // Only skip interior for PT (O(imax) per pixel) at stride 1 (4px coarse neighbors);
-    // BQA/BLA already skip periods in O(1) and coarse skipping clips thin filaments.
-    const blaAlgo = frameSkipAlgo(frame);
-    const skipInterior = reusePrev && !trackWinner && opts.skipInterior !== false
-      && blaAlgo === 'PT' && stride === 1;
+    // Skip pixel whenever the 3x3 neighborhood in the previous coarse pass is all interior.
+    const skipInterior = reusePrev && !trackWinner && opts.skipInterior !== false;
     const reuseEscaped = !scout && !trackWinner && !!opts.reuseEscaped
       && !!(prevScreenView && hasPrevScreen);
 
@@ -2163,7 +2160,7 @@ struct VSOut {
    * Dispatch one progressive (or scout) compute pass (single submit, no tiling).
    * Prefer computePassAsync for interactive progressive frames on mobile.
    * Progressive: with reusePrev, every 4th texel copies from coarser (1/16).
-   * skipInterior (default on with reusePrev): 8 coarse perimeter taps skip PT.
+   * skipInterior (default on with reusePrev): 3x3 coarse neighborhood skips interior.
    * reuseEscaped: copy exterior from prev_screen (iters-only refine).
    * Scout writes the same coarse_16 texture (winner atomics only need the pass).
    */
