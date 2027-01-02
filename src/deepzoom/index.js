@@ -8,7 +8,7 @@ export {
   digitsForScale, toNumber, negLog10Abs,
 } from './scale.js';
 export { searchOriginNewtonRaphson, autoIterations } from './search.js';
-export {
+import {
   DEFAULT_VISUAL_EPS,
   MAX_AUTO_ITERS,
   MAX_REFINE_HOPS,
@@ -17,6 +17,15 @@ export {
   extractCoarseEscape,
   analyzeCoarseEscape,
 } from './autoIters.js';
+export {
+  DEFAULT_VISUAL_EPS,
+  MAX_AUTO_ITERS,
+  MAX_REFINE_HOPS,
+  antennaLowerBound,
+  initialProbeBudget,
+  extractCoarseEscape,
+  analyzeCoarseEscape,
+};
 export {
   originFromScoutPixel,
   shouldUpgradeOrigin,
@@ -39,12 +48,17 @@ import {
   buildBLA,
   buildBQA,
   packBLABuffer,
+  planSkipTable,
   skipBufferAlgo,
   skipTableEntryCount,
   skipTableBytes,
   orbitBufferBytes,
 } from './perturbation.js';
-import { EXTENDED_SCALE_THRESHOLD, F32E_DEPTH_THRESHOLD } from './shaders.wgsl.js';
+import {
+  EXTENDED_SCALE_THRESHOLD,
+  F32E_DEPTH_THRESHOLD,
+  ORBIT_DS_THRESHOLD,
+} from './shaders.wgsl.js';
 
 export {
   computeReference,
@@ -54,6 +68,7 @@ export {
   buildBLA,
   buildBQA,
   packBLABuffer,
+  planSkipTable,
   skipBufferAlgo,
   skipTableEntryCount,
   skipTableBytes,
@@ -113,7 +128,6 @@ export const AUTO_BLA_HIGH_ITER_MAX = 2000000;
 export const AUTO_BQA_MAX_BYTES = 256 * 1024 * 1024;
 
 const LOG2_10 = Math.LOG2E * Math.LN10;
-const TINYZ_DEPTH_BITS = -Math.log2(F32E_DEPTH_THRESHOLD); // ~501.6 bits
 
 /**
  * Auto tiny-Z once the larger half-extent hits the tiny-Z depth gate (1e-151).
@@ -137,7 +151,7 @@ export function zoomDepthBits(hx) {
  * headroom for orbit length `M` and tree `minLevel`. When false, BLA (24 B/entry)
  * is preferred to avoid WebGPU storage-limit failures and VRAM pressure.
  */
-export function bqaFitsGpuMemory(M, minLevel, maxStorageBytes = 0, bqaByteCap = 0) {
+export function bqaFitsGpuMemory(M, minLevel, maxStorageBytes = 0, bqaByteCap = 0, orbitDs = true) {
   const n = Math.floor(Number(M) || 0);
   if (n < 1) return true;
   const bqaBytes = skipTableBytes(n, 'BQA', minLevel);
@@ -145,7 +159,7 @@ export function bqaFitsGpuMemory(M, minLevel, maxStorageBytes = 0, bqaByteCap = 
   if (maxStorageBytes > 0) {
     // Hard WebGPU single-buffer limit (maxStorageBufferBindingSize / maxBufferSize).
     if (bqaBytes > maxStorageBytes) return false;
-    const orbitBytes = orbitBufferBytes(n);
+    const orbitBytes = orbitBufferBytes(n, orbitDs);
     // Constrained GPUs (<= 256 MiB limit, e.g. mobile / default WebGPU tier) need
     // stricter VRAM headroom because orbit + skip table + G-buffers share memory.
     const constrained = maxStorageBytes <= 256 * 1024 * 1024;
@@ -159,19 +173,274 @@ export function bqaFitsGpuMemory(M, minLevel, maxStorageBytes = 0, bqaByteCap = 
 }
 
 /**
- * Raise `minLevel` (if needed) so a skip table for `algo` fits inside `maxStorageBytes`.
- * Returns `-1` if even the root level cannot fit.
+ * Estimate combined CPU + GPU working-set memory in bytes for orbit length `M`,
+ * shader `algo`, and tree `minLevel` (orbit GPU buffer + skip table + CPU Float64
+ * reference + packed Float32 transfer array).
  */
-export function minLevelForMemoryBudget(M, algo, baseMinLevel, maxStorageBytes) {
-  if (!(maxStorageBytes > 0) || algo === 'PT') return baseMinLevel;
+export function estimateTotalBytes(M, algo, minLevel = 1, orbitDs = true) {
+  const n = Math.max(0, Math.floor(Number(M) || 0));
+  if (n < 1) return 0;
+  const gpuOrbit = orbitBufferBytes(n, orbitDs);
+  const gpuSkip = skipTableBytes(n, algo, minLevel);
+  const cpuOrbit = (16 + (orbitDs ? 16 : 8)) * n;
+  return gpuOrbit + gpuSkip + cpuOrbit;
+}
+
+/**
+ * Raise `minLevel` (if needed) so a skip table for `algo` fits inside `maxStorageBytes`
+ * and combined `maxTotalBytes`. Returns `-1` if even the root level cannot fit.
+ */
+export function minLevelForMemoryBudget(
+  M,
+  algo,
+  baseMinLevel,
+  maxStorageBytes,
+  maxTotalBytes = 0,
+  orbitDs = true,
+  maxMinLevel = null,
+) {
+  if ((!(maxStorageBytes > 0) && !(maxTotalBytes > 0)) || algo === 'PT') return baseMinLevel;
   const n = Math.floor(Number(M) || 0);
   if (n < 1) return baseMinLevel;
   const L = (31 - Math.clz32(Math.max(n - 1, 1))) + 1;
-  let ml = Math.max(0, Math.min(baseMinLevel | 0, L));
-  while (ml <= L && skipTableBytes(n, algo, ml) > maxStorageBytes) {
+  const capLv = maxMinLevel != null ? Math.max(baseMinLevel | 0, Math.min(maxMinLevel | 0, L)) : L;
+  let ml = Math.max(0, Math.min(baseMinLevel | 0, capLv));
+  while (ml <= capLv) {
+    const skipOk = !(maxStorageBytes > 0) || skipTableBytes(n, algo, ml) <= maxStorageBytes;
+    const totalOk = !(maxTotalBytes > 0) || estimateTotalBytes(n, algo, ml, orbitDs) <= maxTotalBytes;
+    if (skipOk && totalOk) return ml;
     ml++;
   }
-  return ml <= L ? ml : -1;
+  return -1;
+}
+
+/**
+ * Binary-search the largest iteration count `M` in `[minIters, maxCap]` that fits
+ * within `budget` (`maxSingleBytes` / `maxStorageBytes`, `maxTotalBytes`, `bqaByteCap`).
+ */
+export function maxItersForMemoryBudget(algo, hx, budget = {}) {
+  const a = typeof algo === 'string' ? algo.toUpperCase() : 'PT';
+  const minIters = Math.max(256, Math.floor(Number(budget.minIters) || 2048));
+  const maxCap = Math.max(minIters, Math.floor(Number(budget.maxIters) || MAX_AUTO_ITERS));
+  const maxSingleBytes = Math.max(0, Number(budget.maxSingleBytes ?? budget.maxStorageBytes) || 0);
+  const maxTotalBytes = Math.max(0, Number(budget.maxTotalBytes) || 0);
+  const bqaByteCap = Math.max(0, Number(budget.bqaByteCap) || 0);
+  const orbitDs = budget.orbitDs != null ? !!budget.orbitDs : wantOrbitDs(hx);
+  if (!(maxSingleBytes > 0) && !(maxTotalBytes > 0) && !(bqaByteCap > 0)) {
+    return maxCap;
+  }
+
+  const fitsAt = (M, allowHighMinLevel = false) => {
+    const orb = orbitBufferBytes(M, orbitDs);
+    if (maxSingleBytes > 0 && orb > maxSingleBytes) return false;
+    if (a === 'PT') {
+      return !(maxTotalBytes > 0 && estimateTotalBytes(M, 'PT', 0, orbitDs) > maxTotalBytes);
+    }
+    const baseMin = budget.blaMinLevel != null ? budget.blaMinLevel : blaMinLevelForScale(hx, M);
+    // Keep a fast skip table (avoid raising minLevel all the way to L) unless minIters requires it.
+    const capLv = allowHighMinLevel ? null : Math.max(baseMin, Math.min(6, baseMin + 2));
+    const ml = minLevelForMemoryBudget(M, a, baseMin, maxSingleBytes, maxTotalBytes, orbitDs, capLv);
+    if (ml < 0) return false;
+    if (a === 'BQA' && !bqaFitsGpuMemory(M, ml, maxSingleBytes, bqaByteCap, orbitDs)) {
+      return false;
+    }
+    return !(maxTotalBytes > 0 && estimateTotalBytes(M, a, ml, orbitDs) > maxTotalBytes);
+  };
+
+  if (fitsAt(maxCap, false)) return maxCap;
+  const allowHigh = !fitsAt(minIters, false);
+  if (allowHigh && !fitsAt(minIters, true)) return minIters;
+  let lo = minIters;
+  let hi = maxCap;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi + 1) / 2);
+    if (fitsAt(mid, allowHigh)) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+const MIB = 1024 * 1024;
+const GIB = 1024 * MIB;
+export const MOBILE_BUDGET_TINY_BYTES = 128 * MIB;
+export const MOBILE_BUDGET_MIN_BYTES = 256 * MIB;
+export const MOBILE_BUDGET_MID_BYTES = 512 * MIB;
+export const MOBILE_BUDGET_MAX_BYTES = 1024 * MIB;
+
+/**
+ * Resolve unified CPU+GPU memory limits from device signals (`storageLimit`,
+ * `navigator.deviceMemory`, and compact/mobile viewport).
+ *
+ * Mobile Balanced tiers (256-1024 MiB):
+ *   - When `deviceMemoryGb > 0` (Android/Chromium): clamp `deviceMemory * 12%` to [256, 1024] MiB.
+ *   - When `deviceMemoryGb == 0` (iOS/WebKit): infer device class from WebGPU `storageLimit`
+ *     (>=1 GiB -> 1024 MiB, >=512 MiB -> 512 MiB, >=256 MiB or unknown -> 256 MiB).
+ */
+export function resolveMemoryBudget({
+  compact = false,
+  deviceMemoryGb = 0,
+  storageLimit = 0,
+  exportLognu = false,
+  breakSafeLimits = false,
+  learnedMaxBytes = 0,
+  gpuBqaByteCap = 0,
+  orbitDs = true,
+  minIters = 2048,
+  maxIters = MAX_AUTO_ITERS,
+} = {}) {
+  const hardLimit = Math.max(0, Math.floor(Number(storageLimit) || 0));
+  const bqaByteCap = Math.max(0, Math.floor(Number(gpuBqaByteCap) || 0));
+  if (breakSafeLimits) {
+    return {
+      maxStorageBytes: hardLimit,
+      maxSingleBytes: hardLimit,
+      maxTotalBytes: 0,
+      bqaByteCap,
+      orbitDs: !!orbitDs,
+      minIters,
+      maxIters,
+    };
+  }
+
+  const devMem = Number(deviceMemoryGb) > 0 ? Number(deviceMemoryGb) : 0;
+  let maxTotalBytes = 0;
+  if (!exportLognu) {
+    if (compact) {
+      if (devMem > 0) {
+        const raw = Math.floor(devMem * GIB * 0.12);
+        maxTotalBytes = Math.max(MOBILE_BUDGET_MIN_BYTES, Math.min(MOBILE_BUDGET_MAX_BYTES, raw));
+        if (hardLimit > 0) {
+          maxTotalBytes = Math.min(maxTotalBytes, Math.max(MOBILE_BUDGET_TINY_BYTES, hardLimit * 2));
+        }
+      } else if (hardLimit >= 1024 * MIB) {
+        maxTotalBytes = MOBILE_BUDGET_MAX_BYTES;
+      } else if (hardLimit >= 512 * MIB) {
+        maxTotalBytes = MOBILE_BUDGET_MID_BYTES;
+      } else if (hardLimit >= 256 * MIB || hardLimit === 0) {
+        maxTotalBytes = MOBILE_BUDGET_MIN_BYTES;
+      } else {
+        maxTotalBytes = Math.max(MOBILE_BUDGET_TINY_BYTES, Math.floor(hardLimit * 1.5));
+      }
+    } else if (devMem > 0) {
+      maxTotalBytes = Math.floor(devMem * GIB * 0.25);
+    }
+  }
+
+  let maxSingleBytes = hardLimit;
+  if (!exportLognu && compact && maxTotalBytes > 0) {
+    const singleCap = Math.floor(maxTotalBytes * 0.75);
+    maxSingleBytes = maxSingleBytes > 0 ? Math.min(maxSingleBytes, singleCap) : singleCap;
+  }
+
+  const learned = Math.max(0, Math.floor(Number(learnedMaxBytes) || 0));
+  if (learned > 0) {
+    maxTotalBytes = maxTotalBytes > 0 ? Math.min(maxTotalBytes, learned) : learned;
+    maxSingleBytes = maxSingleBytes > 0 ? Math.min(maxSingleBytes, learned) : learned;
+  }
+
+  return {
+    maxStorageBytes: maxSingleBytes,
+    maxSingleBytes,
+    maxTotalBytes,
+    bqaByteCap,
+    orbitDs: !!orbitDs,
+    minIters,
+    maxIters,
+  };
+}
+
+/**
+ * Resolve an iteration + shader plan that fits within `budget`:
+ *   BQA -> BLA (with minLevel raised up to L) -> reduced iterations keeping BLA.
+ * Never switches BLA or BQA to PT.
+ */
+export function fitMemoryBudget({
+  desiredIters,
+  algo = 'BQA',
+  algoPinned = false,
+  hx,
+  budget = {},
+}) {
+  const minIters = Math.max(256, Math.floor(Number(budget.minIters) || 2048));
+  const M = Math.max(minIters, Math.floor(Number(desiredIters) || minIters));
+  const wantAlgo = typeof algo === 'string' ? algo.toUpperCase() : 'PT';
+  const maxSingleBytes = Math.max(0, Number(budget.maxSingleBytes ?? budget.maxStorageBytes) || 0);
+  const maxTotalBytes = Math.max(0, Number(budget.maxTotalBytes) || 0);
+  const bqaByteCap = Math.max(0, Number(budget.bqaByteCap) || 0);
+  const orbitDs = budget.orbitDs != null ? !!budget.orbitDs : wantOrbitDs(hx);
+
+  const checkAt = (iters, a, allowRaiseMinLevel = true) => {
+    const orb = orbitBufferBytes(iters, orbitDs);
+    const singleOk = !(maxSingleBytes > 0 && orb > maxSingleBytes);
+    if (a === 'PT') {
+      const totalBytes = estimateTotalBytes(iters, 'PT', 0, orbitDs);
+      return {
+        fits: singleOk && !(maxTotalBytes > 0 && totalBytes > maxTotalBytes),
+        minLevel: 0,
+        totalBytes,
+      };
+    }
+    const baseMin = budget.blaMinLevel != null ? budget.blaMinLevel : blaMinLevelForScale(hx, iters);
+    const L = (31 - Math.clz32(Math.max(iters - 1, 1))) + 1;
+    let effMl = baseMin;
+    let fitsSkip = true;
+    if (allowRaiseMinLevel) {
+      const ml = minLevelForMemoryBudget(iters, a, baseMin, maxSingleBytes, maxTotalBytes, orbitDs);
+      fitsSkip = ml >= 0;
+      effMl = ml >= 0 ? ml : L;
+    } else if (maxSingleBytes > 0 && skipTableBytes(iters, a, baseMin) > maxSingleBytes) {
+      fitsSkip = false;
+    }
+    const bqaOk = a !== 'BQA' || bqaFitsGpuMemory(iters, effMl, maxSingleBytes, bqaByteCap, orbitDs);
+    const totalBytes = estimateTotalBytes(iters, a, effMl, orbitDs);
+    const totalOk = !(maxTotalBytes > 0 && totalBytes > maxTotalBytes);
+    return {
+      fits: singleOk && fitsSkip && bqaOk && totalOk,
+      minLevel: effMl,
+      totalBytes,
+    };
+  };
+
+  // When algo is not pinned, prefer BQA -> BLA before raising minLevel on BQA.
+  const first = checkAt(M, wantAlgo, !(wantAlgo === 'BQA' && !algoPinned));
+  if (first.fits) {
+    return {
+      fits: true,
+      algo: wantAlgo,
+      iters: M,
+      minLevel: first.minLevel,
+      requestedBytes: first.totalBytes,
+      fittedBytes: first.totalBytes,
+    };
+  }
+
+  let effectiveAlgo = wantAlgo;
+  if (effectiveAlgo === 'BQA' && !algoPinned) {
+    effectiveAlgo = 'BLA';
+    const blaCheck = checkAt(M, 'BLA', true);
+    if (blaCheck.fits) {
+      return {
+        fits: true,
+        algo: 'BLA',
+        iters: M,
+        minLevel: blaCheck.minLevel,
+        requestedBytes: first.totalBytes,
+        fittedBytes: blaCheck.totalBytes,
+      };
+    }
+  }
+
+  // Keep BLA/BQA (never fall back to PT); reduce iterations to fit memory budget.
+  const degradedIters = maxItersForMemoryBudget(effectiveAlgo, hx, budget);
+  const fitted = checkAt(degradedIters, effectiveAlgo, true);
+  return {
+    fits: false,
+    algo: effectiveAlgo,
+    iters: degradedIters,
+    minLevel: fitted.minLevel,
+    requestedBytes: first.totalBytes,
+    fittedBytes: fitted.totalBytes,
+  };
 }
 
 function halfExtent(v) {
@@ -208,23 +477,36 @@ export function wantTinyZPack(hx, hy = hx, forced = null) {
 }
 
 /**
+ * Enable double-single (`vec4f`, 16 B/step) orbit packing for `scale < ORBIT_DS_THRESHOLD`
+ * (`1e-40`) unless explicitly overridden (`forced = true|false`).
+ * Shallower views stay on lean `vec2f` (8 B/step) orbits (half VRAM & orbit bandwidth).
+ * Note: `packOrbitArray` still upgrades to `vec4f` automatically if `hasTinyZ` is true.
+ */
+export function wantOrbitDs(hx, hy = hx, forced = null) {
+  if (forced === true) return true;
+  if (forced === false) return false;
+  const s = viewHalfExtent(hx, hy);
+  return s > 0 && s < ORBIT_DS_THRESHOLD;
+}
+
+/**
  * Analytical Three-Regime Cost Model for automatic shader selection when URL does not pin `algo=`.
  *
- * Balances three regimes derived from IEEE-754 f32 perturbation arithmetic and bandwidth:
+ * Balances three regimes derived from IEEE-754 f32 perturbation arithmetic and boundary-layer skipping:
  *   1. PT vs Skip Table: BQA's quadratic validity radius R_BQA ≈ 2^-12 / |A_l| needs
  *      depth b >= 32 bits (and effective depth b + 3.5·log2(N/50k) >= 40) to amortize
  *      probe overhead over native f32 PT; budgets < 4096 always stay on PT.
- *   2. BQA vs BLA: BQA adds +12 bits of radius (R_BQA / R_BLA = 2^12) at 4/3 the
- *      memory/bandwidth (32 B vs 24 B) while Q·δ² is disabled below f32 underflow
- *      (2^-126, leaving active fraction q = min(1, 126/b)). Once depth pushes
- *      expected BQA advantage below 4/3 (b ≳ 252, ~1e-76) or hits tiny-Z (b >= 502),
- *      BLA wins both GPU throughput and VRAM.
+ *   2. BQA vs BLA: Even at ultra-deep zooms (including tiny-Z), skipping happens in
+ *      the shallow boundary layer (|w| ~ R_BQA) while the deep core runs after a rebase,
+ *      so BQA's quadratic advantage decays only logarithmically with depth rather than
+ *      1/b². High-iteration / high-density views (`l3-e21`..`l5-e693`) stay on BQA;
+ *      ultra-deep low-density views (`l5-e1000` with low N/b) switch to BLA.
  *   3. GPU Memory Fit: Whenever BQA exceeds device storage/VRAM headroom, downgrade
  *      BQA → BLA proactively (25% smaller table, faster CPU build).
  *
  * @param hx view half-width (number, string, or jampary Real)
  * @param {number} [imax=0] active iteration budget (0 = not yet known)
- * @param {{ maxStorageBytes?: number, bqaByteCap?: number, orbitLen?: number, minLevel?: number }} [opts]
+ * @param {{ maxStorageBytes?: number, bqaByteCap?: number, orbitLen?: number, minLevel?: number, orbitDs?: boolean }} [opts]
  * @returns {'PT' | 'BLA' | 'BQA'}
  */
 export function autoAlgoForView(hx, imax = 0, opts = {}) {
@@ -242,16 +524,11 @@ export function autoAlgoForView(hx, imax = 0, opts = {}) {
     return 'PT';
   }
 
-  // 2. BQA vs BLA cost model.
-  // In tiny-Z (<= 1e-151), >75% of depth is in f32 underflow and extra BQA payload
-  // registers reduce GPU occupancy — linear BLA wins decisively.
-  if (b >= TINYZ_DEPTH_BITS) return 'BLA';
-
-  const qActive = Math.min(1, F32_UNDERFLOW_BITS / b);
-  const radGain = BQA_RADIUS_GAIN_BITS / Math.max(12, b - F32_MANTISSA_BITS);
+  // 2. BQA vs BLA boundary-layer cost model.
+  const deepSkipRatio = Math.max(0, Math.log2(Math.max(1, b / F32_UNDERFLOW_BITS)));
   const iterDensity = N > 0 ? N / b : 1000;
-  const rebaseBoost = 1 + 0.15 * Math.max(0, Math.log2(Math.max(1, iterDensity / 2000)));
-  const bqaAdvantage = 1 + 6.0 * qActive * radGain * rebaseBoost;
+  const rebaseBoost = 1 + 0.20 * Math.max(0, Math.log2(Math.max(1, iterDensity / 1000)));
+  const bqaAdvantage = 1 + 0.85 * rebaseBoost / (1 + 0.35 * deepSkipRatio);
   if (bqaAdvantage < BQA_BANDWIDTH_RATIO) {
     return 'BLA';
   }
@@ -261,7 +538,8 @@ export function autoAlgoForView(hx, imax = 0, opts = {}) {
   const M = opts.orbitLen > 0 ? opts.orbitLen : N;
   if (M > 0) {
     const ml = opts.minLevel != null ? opts.minLevel : blaMinLevelForScale(hx, M);
-    if (!bqaFitsGpuMemory(M, ml, opts.maxStorageBytes || 0, opts.bqaByteCap || 0)) {
+    const orbitDs = opts.orbitDs != null ? !!opts.orbitDs : wantOrbitDs(hx);
+    if (!bqaFitsGpuMemory(M, ml, opts.maxStorageBytes || 0, opts.bqaByteCap || 0, orbitDs)) {
       return 'BLA';
     }
   }
@@ -286,24 +564,28 @@ function resolveRequestedAlgo(opts, maxIters) {
   return maxIters >= AUTO_MIN_SKIP_ITERS ? m : 'PT';
 }
 
-/** Apply exact-M GPU memory fitting to the requested algo and minLevel. */
+/** Apply exact-M GPU+CPU memory fitting to the requested algo and minLevel (never switching BLA->PT). */
 function fitSkipPlanForMemory(algo, hx, M, opts) {
   let effectiveAlgo = algo;
   let minLevel = opts.blaMinLevel != null
     ? opts.blaMinLevel
     : blaMinLevelForScale(hx, M);
-  const maxStorageBytes = opts.maxStorageBytes || 0;
+  const maxStorageBytes = opts.maxSingleBytes || opts.maxStorageBytes || 0;
+  const maxTotalBytes = opts.maxTotalBytes || 0;
   const bqaByteCap = opts.bqaByteCap || 0;
+  const orbitDs = opts.orbitDs != null ? !!opts.orbitDs : wantOrbitDs(hx);
 
   if (effectiveAlgo === 'BQA' && !opts.algoPinned) {
-    if (!bqaFitsGpuMemory(M, minLevel, maxStorageBytes, bqaByteCap)) {
+    const bqaOverTotal = maxTotalBytes > 0 && estimateTotalBytes(M, 'BQA', minLevel, orbitDs) > maxTotalBytes;
+    if (!bqaFitsGpuMemory(M, minLevel, maxStorageBytes, bqaByteCap, orbitDs) || bqaOverTotal) {
       effectiveAlgo = 'BLA';
     }
   }
-  if (effectiveAlgo !== 'PT' && maxStorageBytes > 0) {
-    const fitted = minLevelForMemoryBudget(M, effectiveAlgo, minLevel, maxStorageBytes);
+  if (effectiveAlgo !== 'PT' && (maxStorageBytes > 0 || maxTotalBytes > 0)) {
+    const fitted = minLevelForMemoryBudget(M, effectiveAlgo, minLevel, maxStorageBytes, maxTotalBytes, orbitDs);
     if (fitted < 0) {
-      effectiveAlgo = 'PT';
+      const n = Math.max(1, Math.floor(Number(M) || 0));
+      minLevel = (31 - Math.clz32(Math.max(n - 1, 1))) + 1;
     } else {
       minLevel = fitted;
     }
@@ -447,9 +729,18 @@ export function prepareView(aim, maxIters, opts = {}) {
   const wantTinyZEarly = viewEarly
     ? wantTinyZPack(viewEarly.hx, viewEarly.hy, opts.tinyz)
     : false;
+  const wantDsEarly = viewEarly
+    ? wantOrbitDs(viewEarly.hx, viewEarly.hy, opts.orbitDs)
+    : false;
+  const cachedHasTiny = !!(cache && cache.entry && cache.entry.orbit && cache.entry.orbit.hasTinyZ);
+  const cachedOrbitDs = !!(cache && cache.entry && cache.entry.orbit && cache.entry.orbit.orbitDs);
+  const effectiveWantDsEarly = wantDsEarly || (wantTinyZEarly && !!(cachedRef && cachedRef.tinyZ && cachedRef.tinyZ.size > 0));
   const tinyZModeOk = !(cachedRef && cachedRef.tinyZ && cachedRef.tinyZ.size > 0
-    && wantTinyZEarly !== !!(cache.entry.orbit && cache.entry.orbit.hasTinyZ));
-  if (viewEarly && cAbsEarly != null && !needExtend && tinyZModeOk && !precomputedRef) {
+    && wantTinyZEarly !== cachedHasTiny);
+  const orbitDsModeOk = !cacheMatch || (effectiveWantDsEarly === cachedOrbitDs);
+  const wantGpuSkip = !!opts.gpuSkipTable;
+  const gpuSkipModeOk = !cacheMatch || (wantGpuSkip === !!cache.entry.gpuSkipTable);
+  if (viewEarly && cAbsEarly != null && !needExtend && tinyZModeOk && orbitDsModeOk && gpuSkipModeOk && !precomputedRef) {
     const baked = cache.entry.blaCAbs ?? 0;
     const cAbsOk = !(cAbsEarly > baked * 1.25);
     const cachedAlgo = cache.entry.algo || (cache.entry.bla ? (cache.entry.bla.algo || 'BQA') : 'PT');
@@ -475,6 +766,7 @@ export function prepareView(aim, maxIters, opts = {}) {
         algo: 'PT',
         bla: null,
         blaBuffer: null,
+        blaPlan: null,
         view: viewEarly,
         digits,
         maxIters,
@@ -600,22 +892,32 @@ export function prepareView(aim, maxIters, opts = {}) {
   const finalAlgo = skipPlan.algo;
   const blaMinLevel = skipPlan.minLevel;
   let bla = null;
-  if (finalAlgo === 'BQA') {
-    bla = buildBQA(ref, { eps: blaEps, cAbs, minLevel: blaMinLevel, shouldAbort });
-    if (!bla) return null;
-  } else if (finalAlgo === 'BLA') {
-    bla = buildBLA(ref, { eps: blaEps, cAbs, minLevel: blaMinLevel, shouldAbort });
-    if (!bla) return null;
+  let blaBuffer = null;
+  let blaPlan = null;
+  if (finalAlgo === 'BQA' || finalAlgo === 'BLA') {
+    if (wantGpuSkip) {
+      blaPlan = planSkipTable(ref.M, finalAlgo, { eps: blaEps, cAbs, minLevel: blaMinLevel });
+    } else if (finalAlgo === 'BQA') {
+      bla = buildBQA(ref, { eps: blaEps, cAbs, minLevel: blaMinLevel, shouldAbort });
+      if (!bla) return null;
+      blaBuffer = packBLABuffer(bla);
+    } else {
+      bla = buildBLA(ref, { eps: blaEps, cAbs, minLevel: blaMinLevel, shouldAbort });
+      if (!bla) return null;
+      blaBuffer = packBLABuffer(bla);
+    }
   }
-  const blaBuffer = bla ? packBLABuffer(bla) : null;
   const t2 = performance.now();
 
   const wantTinyZ = wantTinyZPack(view.hx, view.hy, opts.tinyz);
-  const needRepack = cacheHitRef
-    && !!(ref.tinyZ && ref.tinyZ.size > 0)
-    && (wantTinyZ !== !!(orbit && orbit.hasTinyZ));
+  const wantDs = wantOrbitDs(view.hx, view.hy, opts.orbitDs);
+  const effectiveWantDs = wantDs || (wantTinyZ && !!(ref.tinyZ && ref.tinyZ.size > 0));
+  const needRepack = cacheHitRef && (
+    (!!(ref.tinyZ && ref.tinyZ.size > 0) && (wantTinyZ !== !!(orbit && orbit.hasTinyZ)))
+    || (effectiveWantDs !== !!(orbit && orbit.orbitDs))
+  );
   if (!cacheHitRef || needRepack) {
-    orbit = packOrbitArray(ref, { tinyz: wantTinyZ });
+    orbit = packOrbitArray(ref, { tinyz: wantTinyZ, ds: wantDs });
   }
 
   const entry = {
@@ -625,6 +927,8 @@ export function prepareView(aim, maxIters, opts = {}) {
     bla,
     orbit,
     blaBuffer,
+    blaPlan,
+    gpuSkipTable: wantGpuSkip,
     blaCAbs: cAbs,
     blaEps,
     view,

@@ -36,10 +36,25 @@ export function isWorkerAbortError(err) {
   return !!(err && (err.aborted || err.name === 'WorkerAbortError'));
 }
 
-function setBounded(map, key, value) {
+export class CpuMemoryLimitError extends Error {
+  constructor(message = 'CPU memory limit exceeded') {
+    super(message);
+    this.name = 'CpuMemoryLimitError';
+    this.cpuMemoryLimit = true;
+  }
+}
+
+export function isCpuMemoryError(err) {
+  if (!err) return false;
+  if (err.cpuMemoryLimit || err.name === 'CpuMemoryLimitError') return true;
+  const msg = String(err.message || err);
+  return /out of memory|allocation failed|array buffer allocation|RangeError/i.test(msg);
+}
+
+function setBounded(map, key, value, maxSize = MAX_BUFFER_CACHE) {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
-  while (map.size > MAX_BUFFER_CACHE) {
+  while (map.size > maxSize) {
     const oldest = map.keys().next().value;
     map.delete(oldest);
   }
@@ -111,7 +126,11 @@ class WorkerChannel {
         return;
       }
       if (!msg.ok) {
-        entry.reject(new Error(msg.error || 'Worker execution error'));
+        if (msg.errorName === 'CpuMemoryLimitError') {
+          entry.reject(new CpuMemoryLimitError(msg.error));
+        } else {
+          entry.reject(new Error(msg.error || 'Worker execution error'));
+        }
         return;
       }
       if (msg.result && msg.result.aborted) {
@@ -244,7 +263,8 @@ class WorkerChannel {
   }
 }
 
-export function createCpuWorkerClient() {
+export function createCpuWorkerClient(opts = {}) {
+  const maxBufferCache = Math.max(1, (opts.maxBufferCache | 0) || MAX_BUFFER_CACHE);
   const prepChannel = new WorkerChannel(WORKER_URL, DEFAULT_PREEMPT_MS);
   const probeChannel = new WorkerChannel(WORKER_URL, 80);
 
@@ -261,15 +281,20 @@ export function createCpuWorkerClient() {
     const oKey = raw.orbitId ? `${epoch}:${raw.orbitId}` : null;
     if (raw.orbitBuf instanceof Float32Array && oKey) {
       raw.orbitBuf.hasTinyZ = !!raw.orbitHasTinyZ;
-      setBounded(orbitById, oKey, raw.orbitBuf);
+      raw.orbitBuf.orbitDs = raw.orbitDs !== false;
+      setBounded(orbitById, oKey, raw.orbitBuf, maxBufferCache);
     }
     const orbit = oKey ? (orbitById.get(oKey) || null) : null;
 
     const bKey = raw.blaId ? `${epoch}:${raw.blaId}` : null;
     if (raw.blaBuf instanceof Float32Array && bKey) {
-      setBounded(blaById, bKey, raw.blaBuf);
+      setBounded(blaById, bKey, raw.blaBuf, maxBufferCache);
+    } else if (raw.blaPlan && bKey && !blaById.has(bKey)) {
+      setBounded(blaById, bKey, raw.blaPlan, maxBufferCache);
     }
-    const blaBuffer = bKey ? (blaById.get(bKey) || null) : null;
+    const blaEntry = bKey ? (blaById.get(bKey) || null) : null;
+    const blaBuffer = blaEntry instanceof Float32Array ? blaEntry : null;
+    const blaPlan = blaEntry && !(blaEntry instanceof Float32Array) ? blaEntry : null;
 
     return {
       algo: raw.algo,
@@ -282,6 +307,7 @@ export function createCpuWorkerClient() {
       blaMs: raw.blaMs || 0,
       orbit,
       blaBuffer,
+      blaPlan,
       refMeta: raw.refMeta || null,
     };
   }
@@ -304,8 +330,11 @@ export function createCpuWorkerClient() {
       algo: opts.algo,
       algoPinned: !!opts.algoPinned,
       maxStorageBytes: opts.maxStorageBytes || 0,
+      maxSingleBytes: opts.maxSingleBytes || 0,
+      maxTotalBytes: opts.maxTotalBytes || 0,
       bqaByteCap: opts.bqaByteCap || 0,
       tinyz: opts.tinyz,
+      orbitDs: opts.orbitDs,
       tryNucleusIters: opts.tryNucleusIters,
       precomputedRefId: opts.precomputedRefId || 0,
       precomputedBudget: opts.precomputedBudget,
@@ -313,6 +342,7 @@ export function createCpuWorkerClient() {
       blaCAbs: opts.blaCAbs,
       blaEps: opts.blaEps,
       blaMinLevel: opts.blaMinLevel,
+      gpuSkipTable: !!opts.gpuSkipTable,
     };
     const { result, epoch } = await prepChannel.call(
       'prepare',
@@ -333,7 +363,9 @@ export function createCpuWorkerClient() {
         dig: params.dig,
         algo: params.algo,
         tinyz: params.tinyz,
+        orbitDs: params.orbitDs,
         seedCentral: !!params.seedCentral,
+        gpuSkipTable: !!params.gpuSkipTable,
       },
       { isStale },
     );

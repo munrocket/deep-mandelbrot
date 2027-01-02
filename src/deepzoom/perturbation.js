@@ -110,6 +110,64 @@ export function skipTableEntryCount(M, minLevel = 1) {
 }
 
 /**
+ * Plan skip-table layout & parameters for GPU-side construction without running
+ * CPU `buildBLA` / `buildBQA`. Returns null for `'PT'` or `M < 1`.
+ */
+export function planSkipTable(M, algo, opts = {}) {
+  const a = typeof algo === 'string' ? algo.toUpperCase() : '';
+  const n = Math.floor(Number(M) || 0);
+  if ((a !== 'BLA' && a !== 'BQA') || n < 1) return null;
+  const L = (31 - Math.clz32(Math.max(n - 1, 1))) + 1;
+  const minLevel = Math.max(0, Math.min(opts.minLevel ?? 0, L));
+  const levelWidths = new Uint32Array(L + 1);
+  levelWidths[0] = n;
+  for (let lv = 1; lv <= L; lv++) {
+    levelWidths[lv] = (levelWidths[lv - 1] + 1) >> 1;
+  }
+  const offsets = new Uint32Array(L + 1);
+  let entryCount = 0;
+  for (let lv = minLevel; lv <= L; lv++) {
+    offsets[lv] = entryCount;
+    entryCount += levelWidths[lv];
+  }
+  const strideWords = a === 'BQA' ? 8 : 6;
+  const totalWords = HEADER_U32 + entryCount * strideWords;
+  const totalBytes = Math.ceil((totalWords * 4) / 16) * 16;
+  const cAbs = opts.cAbs ?? 0;
+  let cAbsM = 0;
+  let cAbsE = 0;
+  if (cAbs > 0 && Number.isFinite(cAbs)) {
+    _f64View[0] = cAbs;
+    let hi = _u32View[_hiIdx];
+    let e = ((hi >>> 20) & 0x7ff) - 1022;
+    if (e === -1022) {
+      _f64View[0] = cAbs * 18014398509481984;
+      hi = _u32View[_hiIdx];
+      e = (((hi >>> 20) & 0x7ff) - 1022) - 54;
+    }
+    const scaled = e >= -1020 && e <= 1020
+      ? cAbs * Math.pow(2, -e)
+      : (cAbs * Math.pow(2, -(e >> 1))) * Math.pow(2, -(e - (e >> 1)));
+    cAbsM = Math.fround(scaled);
+    cAbsE = e;
+  }
+  return {
+    algo: a,
+    M: n,
+    L,
+    minLevel,
+    levelWidths,
+    offsets,
+    entryCount,
+    totalBytes,
+    eps: opts.eps ?? Math.pow(2, -24),
+    cAbs,
+    cAbsM,
+    cAbsE,
+  };
+}
+
+/**
  * Exact 16-byte-aligned GPU storage buffer size in bytes for a packed skip table.
  *   - 'PT'  → 0 bytes
  *   - 'BLA' → 272 B header + 24 B/entry (2 u32 probe + 4 f32 payload)
@@ -121,16 +179,17 @@ export function skipTableBytes(M, algo, minLevel = 1) {
   const strideWords = a === 'BQA' ? 8 : 6;
   const entries = skipTableEntryCount(M, minLevel);
   const totalWords = HEADER_U32 + entries * strideWords;
-  return (totalWords * 4 + 15) & ~15;
+  return Math.ceil((totalWords * 4) / 16) * 16;
 }
 
 /**
- * Exact 16-byte-aligned GPU storage buffer size in bytes for a double-single reference orbit
- * (`vec4f` = 16 B per step).
+ * Exact 16-byte-aligned GPU storage buffer size in bytes for a reference orbit
+ * (`vec4f` = 16 B/step when `ds`, `vec2f` = 8 B/step otherwise).
  */
-export function orbitBufferBytes(M) {
+export function orbitBufferBytes(M, ds = true) {
   const n = Math.max(0, Math.floor(Number(M) || 0));
-  return Math.max(16, (n * 16 + 15) & ~15);
+  const stepBytes = ds ? 16 : 8;
+  return Math.max(16, Math.ceil((n * stepBytes) / 16) * 16);
 }
 
 /**
@@ -519,7 +578,7 @@ export function buildBLA(ref, opts = {}) {
   // Single direct-SoA output allocation:
   //   Header (68 u32) + Probes (entryCount × 2 u32) + Payload (entryCount × 4 f32)
   const totalWords = HEADER_U32 + entryCount * 6;
-  const totalBytes = ((totalWords * 4 + 15) & ~15);
+  const totalBytes = Math.ceil((totalWords * 4) / 16) * 16;
   const outBuf = new ArrayBuffer(totalBytes);
   const outU32 = new Uint32Array(outBuf);
   const outF32 = new Float32Array(outBuf);
@@ -747,6 +806,8 @@ export function buildBLA(ref, opts = {}) {
   };
 }
 
+const INV_1_125 = 8 / 9;
+
 // ============================================================================
 // Quadratic BQA (cold helpers: root levels 11..L and minLevel === 0)
 // ============================================================================
@@ -810,13 +871,16 @@ function finishBQARoots(
             else { Babs = aby + OCT_K * abx; BabsLo = aby; }
           }
 
+          const invXA = xA > 0 ? 1 / xA : 0;
+
           // Exact running linear-BLA validity radius (guarantees R_BQA >= R_BLA at every level).
           let rLin = pRlin[mx];
           if (rLin > 0) {
             const yRlin = pRlin[my];
             if (yRlin <= 0) rLin = 0;
-            else if (xA > 0) {
-              const rlY = (useCAbs ? (yRlin - xB * cAbs) : yRlin) / xA;
+            else if (invXA > 0) {
+              const xBc = useCAbs && cAbs > 1e-30 * xA ? xB * cAbs : 0;
+              const rlY = (yRlin - xBc) * invXA;
               if (rlY < rLin) rLin = rlY;
             }
             if (!(rLin > 0)) rLin = 0;
@@ -834,7 +898,11 @@ function finishBQARoots(
           if (quadOk) {
             r = Rx;
             if (xQ > 0) { const rSub = 0.125 * xA / xQ; if (rSub < r) r = rSub; }
-            if (xA > 0) { const rFromY = (useCAbs ? (Ry - xB * cAbs) : Ry) / (1.125 * xA); if (rFromY < r) r = rFromY; }
+            if (invXA > 0) {
+              const xBc = useCAbs && cAbs > 1e-30 * xA ? xB * cAbs : 0;
+              const rFromY = (Ry - xBc) * invXA * INV_1_125;
+              if (rFromY < r) r = rFromY;
+            }
             if (yQ > 0 && xQ > 0) { const num = eps * yA, den = 2 * yQ * xQ; if (num < den * r * r) r = Math.sqrt(num / den); }
             const aqx = Math.abs(qx), aqy = Math.abs(qy);
             Qabs = aqx > aqy ? aqx + OCT_K * aqy : aqy + OCT_K * aqx;
@@ -848,10 +916,11 @@ function finishBQARoots(
             if (!useCAbs || yQ * xB * cAbs <= eps * yA) {
               r = Rx;
               if (xQ > 0) { const rX = eps * xA / xQ; if (rX < r) r = rX; }
-              if (xA > 0) {
-                const rFromY = (useCAbs ? (Ry - xB * cAbs) : Ry) / xA;
+              if (invXA > 0) {
+                const xBc = useCAbs && cAbs > 1e-30 * xA ? xB * cAbs : 0;
+                const rFromY = (Ry - xBc) * invXA;
                 if (rFromY < r) r = rFromY;
-                if (yQ > 0) { const rY = eps * yA / (yQ * xA); if (rY < r) r = rY; }
+                if (yQ > 0) { const rY = (eps * yA * invXA) / yQ; if (rY < r) r = rY; }
               }
             } else {
               r = 0;
@@ -1013,12 +1082,15 @@ function buildBQAMinLevel0(
               else { Babs = aby + OCT_K * abx; BabsLo = aby; }
             }
 
+            const invXA = xA > 0 ? 1 / xA : 0;
+
             let rLin = pRlin[mx];
             if (rLin > 0) {
               const yRlin = pRlin[my];
               if (yRlin <= 0) rLin = 0;
-              else if (xA > 0) {
-                const rlY = (useCAbs ? (yRlin - xB * cAbs) : yRlin) / xA;
+              else if (invXA > 0) {
+                const xBc = useCAbs && cAbs > 1e-30 * xA ? xB * cAbs : 0;
+                const rlY = (yRlin - xBc) * invXA;
                 if (rlY < rLin) rLin = rlY;
               }
               if (!(rLin > 0)) rLin = 0;
@@ -1036,7 +1108,11 @@ function buildBQAMinLevel0(
             if (quadOk) {
               r = Rx;
               if (xQ > 0) { const rSub = 0.125 * xA / xQ; if (rSub < r) r = rSub; }
-              if (xA > 0) { const rFromY = (useCAbs ? (Ry - xB * cAbs) : Ry) / (1.125 * xA); if (rFromY < r) r = rFromY; }
+              if (invXA > 0) {
+                const xBc = useCAbs && cAbs > 1e-30 * xA ? xB * cAbs : 0;
+                const rFromY = (Ry - xBc) * invXA * INV_1_125;
+                if (rFromY < r) r = rFromY;
+              }
               if (yQ > 0 && xQ > 0) { const num = eps * yA, den = 2 * yQ * xQ; if (num < den * r * r) r = Math.sqrt(num / den); }
               const aqx = Math.abs(qx), aqy = Math.abs(qy);
               Qabs = aqx > aqy ? aqx + OCT_K * aqy : aqy + OCT_K * aqx;
@@ -1050,10 +1126,11 @@ function buildBQAMinLevel0(
               if (!useCAbs || yQ * xB * cAbs <= eps * yA) {
                 r = Rx;
                 if (xQ > 0) { const rX = eps * xA / xQ; if (rX < r) r = rX; }
-                if (xA > 0) {
-                  const rFromY = (useCAbs ? (Ry - xB * cAbs) : Ry) / xA;
+                if (invXA > 0) {
+                  const xBc = useCAbs && cAbs > 1e-30 * xA ? xB * cAbs : 0;
+                  const rFromY = (Ry - xBc) * invXA;
                   if (rFromY < r) r = rFromY;
-                  if (yQ > 0) { const rY = eps * yA / (yQ * xA); if (rY < r) r = rY; }
+                  if (yQ > 0) { const rY = (eps * yA * invXA) / yQ; if (rY < r) r = rY; }
                 }
               } else {
                 r = 0;
@@ -1158,7 +1235,7 @@ export function buildBQA(ref, opts = {}) {
   // Single direct-SoA output allocation:
   //   Header (68 u32) + Probes (entryCount × 2 u32) + Payload (entryCount × 6 f32)
   const totalWords = HEADER_U32 + entryCount * 8;
-  const totalBytes = ((totalWords * 4 + 15) & ~15);
+  const totalBytes = Math.ceil((totalWords * 4) / 16) * 16;
   const outBuf = new ArrayBuffer(totalBytes);
   const outU32 = new Uint32Array(outBuf);
   const outF32 = new Float32Array(outBuf);
@@ -1258,7 +1335,9 @@ export function buildBQA(ref, opts = {}) {
       const xa2 = xAx * xAx + xAy * xAy;
       if (!(xa2 > 1e-60)) continue;
       const xA = Math.sqrt(xa2);
-      const Rx = useCAbs ? 0.125 * xA - cAbs / xA : 0.125 * xA;
+      const invXA = 1 / xA;
+      const cInvXA = useCAbs && cAbs > 1e-30 * xA ? cAbs * invXA : 0;
+      const Rx = 0.125 * xA - cInvXA;
       if (!(Rx > 0)) continue;
 
       const i1 = i0 + 1;
@@ -1266,7 +1345,9 @@ export function buildBQA(ref, opts = {}) {
       const ya2 = yAx * yAx + yAy * yAy;
       if (!(ya2 > 1e-60)) continue;
       const yA = Math.sqrt(ya2);
-      const Ry = useCAbs ? 0.125 * yA - cAbs / yA : 0.125 * yA;
+      const invYA = 1 / yA;
+      const cInvYA = useCAbs && cAbs > 1e-30 * yA ? cAbs * invYA : 0;
+      const Ry = 0.125 * yA - cInvYA;
       if (!(Ry > 0)) continue;
 
       const ax = yAx * xAx - yAy * xAy;
@@ -1285,12 +1366,12 @@ export function buildBQA(ref, opts = {}) {
       }
 
       // Exact running linear-BLA validity radius for Level 0 -> Level 1.
-      let rLin = useCAbs ? (eps * xA - cAbs / xA) : eps * xA;
+      let rLin = eps * xA - cInvXA;
       if (rLin > 0) {
-        const yRlin = useCAbs ? (eps * yA - cAbs / yA) : eps * yA;
+        const yRlin = eps * yA - cInvYA;
         if (yRlin <= 0) rLin = 0;
         else {
-          const rlY = (useCAbs ? (yRlin - cAbs) : yRlin) / xA;
+          const rlY = (useCAbs && cAbs > 1e-30 * xA ? (yRlin - cAbs) : yRlin) * invXA;
           if (rlY < rLin) rLin = rlY;
         }
         if (!(rLin > 0)) rLin = 0;
@@ -1308,7 +1389,7 @@ export function buildBQA(ref, opts = {}) {
 
       if (quadOk) {
         r = Rx;
-        const rFromY = (useCAbs ? (Ry - cAbs) : Ry) / (1.125 * xA);
+        const rFromY = (useCAbs && cAbs > 1e-30 * xA ? (Ry - cAbs) : Ry) * invXA * INV_1_125;
         if (rFromY < r) r = rFromY;
         const cubNum = 0.5 * eps * yA;
         if (cubNum < r * r) r = Math.sqrt(cubNum);
@@ -1324,9 +1405,9 @@ export function buildBQA(ref, opts = {}) {
         if (!useCAbs || cAbs <= eps * yA) {
           r = eps * xA;
           if (Rx < r) r = Rx;
-          const rFromY = (useCAbs ? (Ry - cAbs) : Ry) / xA;
+          const rFromY = (useCAbs && cAbs > 1e-30 * xA ? (Ry - cAbs) : Ry) * invXA;
           if (rFromY < r) r = rFromY;
-          const rY = eps * yA / xA;
+          const rY = eps * yA * invXA;
           if (rY < r) r = rY;
         } else {
           r = 0;
@@ -1388,12 +1469,15 @@ export function buildBQA(ref, opts = {}) {
               else { Babs = aby + OCT_K * abx; BabsLo = aby; }
             }
 
+            const invXA = xA > 0 ? 1 / xA : 0;
+
             let rLin = pRlin[mx];
             if (rLin > 0) {
               const yRlin = pRlin[my];
               if (yRlin <= 0) rLin = 0;
-              else if (xA > 0) {
-                const rlY = (useCAbs ? (yRlin - xB * cAbs) : yRlin) / xA;
+              else if (invXA > 0) {
+                const xBc = useCAbs && cAbs > 1e-30 * xA ? xB * cAbs : 0;
+                const rlY = (yRlin - xBc) * invXA;
                 if (rlY < rLin) rLin = rlY;
               }
               if (!(rLin > 0)) rLin = 0;
@@ -1411,7 +1495,11 @@ export function buildBQA(ref, opts = {}) {
             if (quadOk) {
               r = Rx;
               if (xQ > 0) { const rSub = 0.125 * xA / xQ; if (rSub < r) r = rSub; }
-              if (xA > 0) { const rFromY = (useCAbs ? (Ry - xB * cAbs) : Ry) / (1.125 * xA); if (rFromY < r) r = rFromY; }
+              if (invXA > 0) {
+                const xBc = useCAbs && cAbs > 1e-30 * xA ? xB * cAbs : 0;
+                const rFromY = (Ry - xBc) * invXA * INV_1_125;
+                if (rFromY < r) r = rFromY;
+              }
               if (yQ > 0 && xQ > 0) { const num = eps * yA, den = 2 * yQ * xQ; if (num < den * r * r) r = Math.sqrt(num / den); }
               const aqx = Math.abs(qx), aqy = Math.abs(qy);
               Qabs = aqx > aqy ? aqx + OCT_K * aqy : aqy + OCT_K * aqx;
@@ -1425,10 +1513,11 @@ export function buildBQA(ref, opts = {}) {
               if (!useCAbs || yQ * xB * cAbs <= eps * yA) {
                 r = Rx;
                 if (xQ > 0) { const rX = eps * xA / xQ; if (rX < r) r = rX; }
-                if (xA > 0) {
-                  const rFromY = (useCAbs ? (Ry - xB * cAbs) : Ry) / xA;
+                if (invXA > 0) {
+                  const xBc = useCAbs && cAbs > 1e-30 * xA ? xB * cAbs : 0;
+                  const rFromY = (Ry - xBc) * invXA;
                   if (rFromY < r) r = rFromY;
-                  if (yQ > 0) { const rY = eps * yA / (yQ * xA); if (rY < r) r = rY; }
+                  if (yQ > 0) { const rY = (eps * yA * invXA) / yQ; if (rY < r) r = rY; }
                 }
               } else {
                 r = 0;

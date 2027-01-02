@@ -1,286 +1,116 @@
 /**
- * Unified WGSL float arithmetic backends for Mandelbrot compute shaders.
+ * Shared extended-exponent complex arithmetic (`cf32e`) for Mandelbrot slow paths.
  *
- * Both backends expose the exact same WGSL interface via `alias float = ...`:
- *   - `f32`   (`ARITH_F32`):   native IEEE f32 (`scale >= EXTENDED_SCALE_THRESHOLD`)
- *   - `f32e` (`ARITH_F32E`): f32 mantissa + i32 base-2 exponent (`scale < 5e-18` or `tiny-Z`)
- *
- * Optional `MAKE_FLOAT_*` helpers construct `float` from `(mantissa, base-2 exp)`
- * when `tiny-Z` orbit decoding is enabled.
+ * The fast path (~99.9% of iterations) runs purely in native `f32` + `i32`
+ * power-of-2 running scale `s = 2^s_exp` (`ScaleState`).
+ * Only the ~0.1% slow path (near critical points, rebases, or bailout) uses
+ * `cf32e { v: vec2f, e: i32 }` with normalized mantissa `max(|v.x|, |v.y|) ∈ [0.5, 1)`.
  */
 
-// ============================================================================
-// f32 — native IEEE f32 (`alias float = f32`)
-// ============================================================================
-
-export const ARITH_F32 = /* wgsl */ `
-alias float = f32;
-
-fn add(a: float, b: float) -> float { return a + b; }
-fn sub(a: float, b: float) -> float { return a - b; }
-fn mul(a: float, b: float) -> float { return a * b; }
-fn div(a: float, b: float) -> float { return a / b; }
-fn mul_f(a: float, b: f32) -> float { return a * b; }
-fn scale_pow2(a: float, k: i32) -> float { return ldexp(a, k); }
-fn from_f32(x: f32) -> float { return x; }
-fn to_f32(a: float) -> f32 { return a; }
-fn s_max(a: float, b: float) -> float { return max(a, b); }
-fn s_lt(a: float, b: float) -> bool { return a < b; }
-fn s_mag2(x: float, y: float) -> float { return x * x + y * y; }
-fn s_sqrt(a: float) -> float { return sqrt(max(a, 0.0)); }
-fn s_underflows_f32(s: float) -> bool { return s == 0.0; }
-fn s_near_f32_max(s: float) -> bool { return s > 3.4e10; }
-fn s_sq_below_fast_gate(s: float) -> bool { return s < 8.881784e-16; }
-fn s_is_zero(a: float) -> bool { return a == 0.0; }
-// Squaring-underflow predicate: |a| < 2^-63 means a*a flushes to 0 under FTZ, so a
-// zero mag2 cannot distinguish a true zero from a subnormal component.
-fn s_is_zero2(a: float) -> bool {
-  return abs(a) < 1.0842022e-19;
-}
-fn scale_m2(s: float) -> f32 { return s * s; }
-fn scale_e2(s: float) -> i32 { return 0; }
-
-fn delta_r2_key(s: float, w_mag2: f32) -> u32 {
-  if (!(w_mag2 > 0.0) || !(s > 0.0)) {
-    return 0u;
-  }
-  if (s >= 1.0842022e-19) {
-    let p = (s * s) * w_mag2;
-    if (p >= 1.1754944e-38 && p < 1e38) {
-      let bits = bitcast<u32>(p) + 2u;
-      return (bits >> 7u) + 0x7f810000u; // (32768 - 127) << 16
-    }
-  }
-  if (w_mag2 > 1e35) {
-    return 0xffffffffu;
-  }
-  let r = frexp(s);
-  var wm = w_mag2;
-  var e_adj = r.exp * 2 + 32641;
-  if (wm < 1e-34) {
-    wm *= 1.8446744e19;
-    e_adj -= 64;
-  }
-  let q = (r.fract * r.fract) * wm;
-  let bits = bitcast<u32>(q) + 2u;
-  let eb = i32(bits >> 23u) + e_adj;
-  if (eb <= 0) {
-    return 0u;
-  }
-  if (eb >= 65535) {
-    return 0xffffffffu;
-  }
-  return (u32(eb) << 16u) | ((bits >> 7u) & 0xffffu);
-}
-
-fn delta_r2_key_cached(s: float, w_mag2: f32, s_m2: f32, s_e2: i32) -> u32 {
-  return delta_r2_key(s, w_mag2);
-}
-
-fn load_sigma() -> float {
-  return max(u.sigma_m, 1e-45);
-}
-`;
-
-export const MAKE_FLOAT_F32 = /* wgsl */ `
-fn make_float(m: f32, e: i32) -> float { return ldexp(m, e); }
-`;
-
-// ============================================================================
-// f32e — f32 mantissa + i32 base-2 exponent (unlimited depth, no f16)
-// ============================================================================
-
-export const ARITH_F32E = /* wgsl */ `
-struct f32e {
-  m: f32,
+export const CF32E_WGSL = /* wgsl */ `
+struct cf32e {
+  v: vec2f,
   e: i32,
-}
-alias float = f32e;
+};
 
-fn from_f32(x: f32) -> float {
-  if (x == 0.0) {
-    return float(0.0, 0);
+fn cf_norm(v: vec2f, e: i32) -> cf32e {
+  let m = max(abs(v.x), abs(v.y));
+  if (!(m > 0.0)) {
+    return cf32e(vec2f(0.0), 0);
   }
-  let r = frexp(x);
-  return float(r.fract, r.exp);
+  let r = frexp(m);
+  return cf32e(ldexp(v, vec2i(-r.exp)), e + r.exp);
 }
 
-fn to_f32(a: float) -> f32 {
-  if (a.e < -126) {
-    return 0.0;
+fn cf_to_f32(a: cf32e) -> vec2f {
+  if (a.e < -126 || (a.v.x == 0.0 && a.v.y == 0.0)) {
+    return vec2f(0.0);
   }
   if (a.e > 127) {
-    return sign(a.m) * 3.4e38;
+    return a.v * 3.4e38;
   }
-  return ldexp(a.m, a.e);
+  return ldexp(a.v, vec2i(a.e));
 }
 
-fn fnorm(a: float) -> float {
-  if (a.m == 0.0) {
-    return float(0.0, 0);
-  }
-  let r = frexp(a.m);
-  return float(r.fract, a.e + r.exp);
-}
-
-fn add(a: float, b: float) -> float {
-  if (a.m == 0.0) {
+// diff <= 125 keeps both components at full 24-bit precision up to 2^125 aspect ratio.
+fn cf_add(a: cf32e, b: cf32e) -> cf32e {
+  let az = a.v.x == 0.0 && a.v.y == 0.0;
+  let bz = b.v.x == 0.0 && b.v.y == 0.0;
+  if (az) {
     return b;
   }
-  if (b.m == 0.0) {
+  if (bz) {
     return a;
   }
   let diff = a.e - b.e;
-  if (diff > 24) {
+  if (diff > 125) {
     return a;
   }
-  if (diff < -24) {
+  if (diff < -125) {
     return b;
   }
   if (diff >= 0) {
-    let sum = a.m + ldexp(b.m, -diff);
-    return fnorm(float(sum, a.e));
-  } else {
-    let sum = ldexp(a.m, diff) + b.m;
-    return fnorm(float(sum, b.e));
+    return cf_norm(a.v + ldexp(b.v, vec2i(-diff)), a.e);
   }
+  return cf_norm(ldexp(a.v, vec2i(diff)) + b.v, b.e);
 }
 
-fn sub(a: float, b: float) -> float {
-  return add(a, float(-b.m, b.e));
+fn cf_cmul(a: cf32e, b: cf32e) -> cf32e {
+  let p = vec2f(a.v.x * b.v.x - a.v.y * b.v.y, a.v.x * b.v.y + a.v.y * b.v.x);
+  return cf_norm(p, a.e + b.e);
 }
 
-fn mul(a: float, b: float) -> float {
-  let m = a.m * b.m;
-  if (m == 0.0) {
-    return float(0.0, 0);
+fn cf_csqr(a: cf32e) -> cf32e {
+  let p = vec2f(a.v.x * a.v.x - a.v.y * a.v.y, 2.0 * a.v.x * a.v.y);
+  return cf_norm(p, a.e * 2);
+}
+
+// Exact |a|² < |b|² across the full i32 exponent range (inputs normalized).
+fn cf_mag2_lt(a: cf32e, b: cf32e) -> bool {
+  let ma2 = dot(a.v, a.v);
+  let mb2 = dot(b.v, b.v);
+  if (ma2 == 0.0) {
+    return mb2 > 0.0;
   }
-  let small = abs(m) < 0.5;
-  return float(select(m, m * 2.0, small), a.e + b.e - select(0, 1, small));
-}
-
-fn div(a: float, b: float) -> float {
-  if (a.m == 0.0 || b.m == 0.0) {
-    return float(0.0, 0);
+  if (mb2 == 0.0) {
+    return false;
   }
-  let m = a.m / b.m;
-  let big = abs(m) >= 1.0;
-  return float(select(m, m * 0.5, big), a.e - b.e + select(0, 1, big));
-}
-
-fn mul_f(a: float, b: f32) -> float {
-  return fnorm(float(a.m * b, a.e));
-}
-
-fn scale_pow2(a: float, k: i32) -> float {
-  if (a.m == 0.0) {
-    return a;
+  let de = a.e - b.e;
+  if (de <= -2) {
+    return true;
   }
-  return float(a.m, a.e + k);
-}
-
-// Scales are ≥ 0 — compare exponent then mantissa.
-fn s_max(a: float, b: float) -> float {
-  if (a.m == 0.0) { return b; }
-  if (b.m == 0.0) { return a; }
-  let prefer_a = select(a.m > b.m, a.e > b.e, a.e != b.e);
-  if (prefer_a) { return a; }
-  return b;
-}
-
-fn s_mag2(x: float, y: float) -> float {
-  return add(mul(x, x), mul(y, y));
-}
-
-/** sqrt(m·2^e) with e made even so the mantissa sqrt stays finite. */
-fn s_sqrt(a: float) -> float {
-  if (a.m <= 0.0) {
-    return float(0.0, 0);
+  if (de >= 2) {
+    return false;
   }
-  var e = a.e;
-  var m = a.m;
-  let odd = (e & 1) != 0;
-  m = select(m, m * 0.5, odd);
-  e = select(e, e + 1, odd);
-  let sm = sqrt(m);
-  let ov = sm >= 1.0;
-  return float(select(sm, sm * 0.5, ov), (e >> 1u) + select(0, 1, ov));
+  return ma2 * ldexp(1.0, de * 2) < mb2;
 }
 
-fn scale_m2(s: float) -> f32 { return s.m * s.m; }
-fn scale_e2(s: float) -> i32 { return s.e * 2 + 32641; }
-
-/** Monotonic u32 key for |δ|² = s²·w_mag2 (branchless, conservatively rounded up by +2 ulp). */
-fn delta_r2_key(s: float, w_mag2: f32) -> u32 {
-  return delta_r2_key_cached(s, w_mag2, s.m * s.m, s.e * 2 + 32641);
+// True when |a|² > BAILOUT_R2 (65536.0 = 2^16).
+fn cf_mag2_gt_bailout(a: cf32e) -> bool {
+  if ((a.v.x == 0.0 && a.v.y == 0.0) || a.e <= 7) {
+    return false;
+  }
+  if (a.e >= 10) {
+    return true;
+  }
+  return dot(a.v, a.v) * ldexp(1.0, a.e * 2) > BAILOUT_R2;
 }
 
-fn delta_r2_key_cached(s: float, w_mag2: f32, s_m2: f32, s_e2: i32) -> u32 {
-  let tiny = w_mag2 < 1e-34;
-  let wm = select(w_mag2, w_mag2 * 1.8446744e19, tiny);
-  let p = s_m2 * wm;
-  let bits = bitcast<u32>(p) + 2u;
-  let eb = i32(bits >> 23u) + s_e2 + select(0, -64, tiny);
-  let normal = (u32(eb) << 16u) | ((bits >> 7u) & 0xffffu);
-  let clamped = select(select(normal, 0xffffffffu, eb >= 65535), 0u, eb <= 0);
-  return select(clamped, 0u, !(w_mag2 > 0.0) || s.m == 0.0);
-}
-
-/** True when to_f32 would flush (e < -126). */
-fn s_underflows_f32(s: float) -> bool {
-  return s.m != 0.0 && s.e < -126;
-}
-
-/** True when s * |w| (|w| ≤ 2^20) could risk f32 |z|² overflow. */
-fn s_near_f32_max(s: float) -> bool {
-  return s.m != 0.0 && s.e > 35;
-}
-
-/** True when s² could underflow f32 normal floor (e < -62 → (2^-62)² = 2^-124 > 2^-126). */
-fn s_sq_below_fast_gate(s: float) -> bool {
-  return s.m == 0.0 || s.e < -62;
-}
-
-fn s_is_zero(a: float) -> bool {
-  return a.m == 0.0;
-}
-
-fn s_is_zero2(a: float) -> bool {
-  return a.m == 0.0;
-}
-
-/** Non-negative float a < b across full extended range. */
-fn s_lt(a: float, b: float) -> bool {
-  let az = a.m == 0.0;
-  let bz = b.m == 0.0;
-  let cmp = select(a.m < b.m, a.e < b.e, a.e != b.e);
-  return select(select(false, cmp, !bz), !bz, az);
-}
-
-fn load_sigma() -> float {
-  return fnorm(float(u.sigma_m, u.sigma_exp));
+fn cf_mag2_to_f32(a: cf32e) -> f32 {
+  if ((a.v.x == 0.0 && a.v.y == 0.0) || a.e < -63) {
+    return 0.0;
+  }
+  if (a.e > 63) {
+    return 1e38;
+  }
+  return dot(a.v, a.v) * ldexp(1.0, a.e * 2);
 }
 `;
-
-export const MAKE_FLOAT_F32E = /* wgsl */ `
-fn make_float(m: f32, e: i32) -> float {
-  if (m == 0.0) {
-    return float(0.0, 0);
-  }
-  let r = frexp(m);
-  return float(r.fract, e + r.exp);
-}
-`;
-
-// ============================================================================
-// Selector helper
-// ============================================================================
 
 /**
- * Assemble the WGSL float arithmetic block for a shader variant.
- * @param {{ ext?: boolean, tinyz?: boolean }} opts
+ * Assemble the WGSL slow-path arithmetic block for a shader variant.
+ * Both `f32` and `f32e` share `cf32e` slow-path arithmetic with zero scalar `frexp` duplication.
  */
-export function buildFloatWgsl(opts = {}) {
-  if (!opts.ext) return opts.tinyz ? ARITH_F32 + MAKE_FLOAT_F32 : ARITH_F32;
-  return opts.tinyz ? ARITH_F32E + MAKE_FLOAT_F32E : ARITH_F32E;
+export function buildFloatWgsl(_opts = {}) {
+  return CF32E_WGSL;
 }

@@ -28,7 +28,14 @@ import {
   WORKGROUP_Y,
 } from './shaders.wgsl.js';
 import { DEFAULT_COLORING, resolveColoring } from './color.wgsl.js';
-import { skipBufferAlgo } from './perturbation.js';
+import { skipBufferAlgo, SKIP_ALGO_BLA, SKIP_ALGO_BQA } from './perturbation.js';
+import {
+  buildSkipBuildWgsl,
+  SKIP_BUILD_TILE_SHIFT,
+  SKIP_BUILD_TILE_SIZE,
+  SKIP_BUILD_BLA_NODE_BYTES,
+  SKIP_BUILD_BQA_NODE_BYTES,
+} from './skipbuild.wgsl.js';
 import { realFrom, frexp, deltaDivScale } from './scale.js';
 // Rollup replaces __ENABLE_GPU_TIMESTAMPS__ with true locally, false when GPU_TIMERS=0.
 // Requesting timestamp-query changes backend scheduling, so deploys leave it off.
@@ -119,10 +126,10 @@ function gpuStorageLimitError(kind, needBytes, limitBytes, limitName, extra = ''
  * or null/omit for auto.
  * @returns {boolean} extended (`f32e`)
  */
-function resolveGpuTier(scale, subF64, force = null) {
+function resolveGpuTier(scale, subF64, force = null, hasTinyZ = false) {
   if (force === 'f32') return false;
   if (force === 'f32e') return true;
-  return subF64 || useExtendedScale(scale);
+  return subF64 || hasTinyZ || useExtendedScale(scale);
 }
 
 /**
@@ -133,9 +140,10 @@ export function gpuFloatSuffix({
   scale = 1,
   subF64 = false,
   fgpu = null,
+  hasTinyZ = false,
 } = {}) {
   const force = fgpu || null;
-  return resolveGpuTier(scale, subF64, force) ? 'e' : '';
+  return resolveGpuTier(scale, subF64, force, hasTinyZ) ? 'e' : '';
 }
 
 export async function createRenderer(canvas, opts = {}) {
@@ -280,10 +288,11 @@ export async function createRenderer(canvas, opts = {}) {
   const computePipelines = new Map();
   const computePipelinePromises = new Map();
 
-  function computePipeKey(id, extended, scout, blaAlgo, tinyz, fmt = gbufferFormat) {
+  function computePipeKey(id, extended, scout, blaAlgo, tinyz, orbitDs = true, fmt = gbufferFormat) {
     const m = blaAlgo === 'BQA' ? 'q' : (blaAlgo === 'BLA' ? 'b' : 't');
     const f = fmt === 'rg16float' ? '2' : '4';
-    return `${id}|${f}|${scout ? 's' : 'p'}|${m}|${extended ? 'i' : '0'}|${extended && tinyz ? 'z' : '0'}`;
+    const ds = (extended && tinyz) || orbitDs ? 'd' : 's';
+    return `${id}|${f}|${scout ? 's' : 'p'}|${m}|${extended ? 'i' : '0'}|${extended && tinyz ? 'z' : '0'}|${ds}`;
   }
 
   async function formatCompilationMsgs(mod) {
@@ -367,11 +376,12 @@ export async function createRenderer(canvas, opts = {}) {
     return { pipe, clampPipe, tile: !!pres.tile };
   }
 
-  async function ensureComputePipeline(extended, scout, blaAlgo, tinyz = false) {
+  async function ensureComputePipeline(extended, scout, blaAlgo, tinyz = false, orbitDs = true) {
     const id = coloringId;
     const fmt = gbufferFormat;
     const useTz = !!(extended && tinyz);
-    const key = computePipeKey(id, extended, scout, blaAlgo, useTz, fmt);
+    const useDs = !!(useTz || orbitDs);
+    const key = computePipeKey(id, extended, scout, blaAlgo, useTz, useDs, fmt);
     const existing = computePipelines.get(key);
     if (existing) return existing;
     const inflight = computePipelinePromises.get(key);
@@ -384,6 +394,7 @@ export async function createRenderer(canvas, opts = {}) {
         scout,
         algo: blaAlgo,
         tinyz: useTz,
+        orbitDs: useDs,
         format: fmt,
       });
       const mod = device.createShaderModule({ code });
@@ -409,11 +420,12 @@ export async function createRenderer(canvas, opts = {}) {
     return promise;
   }
 
-  function getComputePipelineSync(extended, scout, blaAlgo, tinyz = false) {
+  function getComputePipelineSync(extended, scout, blaAlgo, tinyz = false, orbitDs = true) {
     const id = coloringId;
     const fmt = gbufferFormat;
     const useTz = !!(extended && tinyz);
-    const key = computePipeKey(id, extended, scout, blaAlgo, useTz, fmt);
+    const useDs = !!(useTz || orbitDs);
+    const key = computePipeKey(id, extended, scout, blaAlgo, useTz, useDs, fmt);
     let pipe = computePipelines.get(key);
     if (pipe) return pipe;
     const code = buildComputeVariant(id, {
@@ -421,6 +433,7 @@ export async function createRenderer(canvas, opts = {}) {
       scout,
       algo: blaAlgo,
       tinyz: useTz,
+      orbitDs: useDs,
       format: fmt,
     });
     const mod = device.createShaderModule({ code });
@@ -433,6 +446,13 @@ export async function createRenderer(canvas, opts = {}) {
     return pipe;
   }
 
+  function frameSkipAlgo(frame) {
+    if (frame && frame.blaPlan && (frame.blaPlan.algo === 'BLA' || frame.blaPlan.algo === 'BQA')) {
+      return frame.blaPlan.algo;
+    }
+    return skipBufferAlgo(frame && frame.blaBuffer);
+  }
+
   function classifyFramePipeline(frame, opts = {}) {
     const subF64 = !!(frame && frame.sigma && frame.sigma.m);
     const hx = frame && frame.size ? frame.size[0] : 1;
@@ -443,27 +463,301 @@ export async function createRenderer(canvas, opts = {}) {
         ? frame.pixelScale
         : Math.max(Math.abs(hx), Math.abs(hy), 1e-300));
     const force = frame && frame.fgpu ? frame.fgpu : null;
-    const autoExtended = subF64 || useExtendedScale(scale);
     const orbitTiny = !!(frame && frame.orbit && frame.orbit.hasTinyZ);
-    const hasTinyZ = force !== 'f32' && orbitTiny && (force != null || autoExtended);
-    const extended = resolveGpuTier(scale, subF64, force);
-    const blaAlgo = skipBufferAlgo(frame && frame.blaBuffer);
+    const hasTinyZ = force !== 'f32' && orbitTiny;
+    const extended = resolveGpuTier(scale, subF64, force, hasTinyZ);
+    const orbitDs = hasTinyZ || (frame && frame.orbit && frame.orbit.orbitDs != null ? !!frame.orbit.orbitDs : true);
+    const blaAlgo = frameSkipAlgo(frame);
     const scout = !!(opts && (opts.scout || opts.trackWinner));
-    return { extended, scout, blaAlgo, hasTinyZ };
+    return { extended, scout, blaAlgo, hasTinyZ, orbitDs };
+  }
+
+  // ─── GPU BLA/BQA skip-table builder pipelines & scratch buffers ────────────
+  const SKIP_BUILD_UNIFORM_STRIDE = 256;
+  const SKIP_BUILD_MAX_SLOTS = 32;
+  const skipBuildUniformStaging = new ArrayBuffer(SKIP_BUILD_MAX_SLOTS * SKIP_BUILD_UNIFORM_STRIDE);
+  const skipBuildUniformU32 = new Uint32Array(skipBuildUniformStaging);
+  const skipBuildUniformF32 = new Float32Array(skipBuildUniformStaging);
+  const skipBuildUniformI32 = new Int32Array(skipBuildUniformStaging);
+  const skipHeaderU32 = new Uint32Array(68);
+  const skipZeroU32 = new Uint32Array([0]);
+
+  const skipBuildBindGroupLayout = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 64 } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+    ],
+  });
+  const skipBuildPipelineLayout = device.createPipelineLayout({
+    bindGroupLayouts: [skipBuildBindGroupLayout],
+  });
+  const skipBuildUniformBuffer = device.createBuffer({
+    size: SKIP_BUILD_MAX_SLOTS * SKIP_BUILD_UNIFORM_STRIDE,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const skipMaxKeyBuffer = device.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+  });
+  let skipRootScratchBuffer = device.createBuffer({
+    size: 256,
+    usage: GPUBufferUsage.STORAGE,
+  });
+  let skipRootScratchCapacity = 256;
+  let skipBuildBindGroup = null;
+  const skipBuildPipelines = new Map();
+  const skipBuildPromises = new Map();
+
+  function ensureSkipRootScratch(byteLength) {
+    const bytes = Math.max(256, align16(byteLength));
+    if (skipRootScratchBuffer && skipRootScratchCapacity >= bytes) return;
+    assertStorageFits('Skip table scratch buffer', bytes);
+    const cap = pow2Capacity(bytes, 256);
+    if (skipRootScratchBuffer) skipRootScratchBuffer.destroy();
+    try {
+      skipRootScratchBuffer = device.createBuffer({
+        size: cap,
+        usage: GPUBufferUsage.STORAGE,
+      });
+    } catch (err) {
+      skipRootScratchBuffer = null;
+      skipRootScratchCapacity = 0;
+      skipBuildBindGroup = null;
+      throw gpuStorageLimitError(
+        'Skip table scratch buffer',
+        bytes,
+        storageLimit() || cap,
+        storageLimitInfo().name,
+        ` (${gpuErrorText(err)})`,
+      );
+    }
+    skipRootScratchCapacity = cap;
+    skipBuildBindGroup = null;
+  }
+
+  function skipBuildKey(algo, orbitDs) {
+    return `${algo}|${orbitDs ? 'd' : 's'}`;
+  }
+
+  async function ensureSkipBuildPipelines(algo, orbitDs = true) {
+    const key = skipBuildKey(algo, orbitDs);
+    const cached = skipBuildPipelines.get(key);
+    if (cached) return cached;
+    let p = skipBuildPromises.get(key);
+    if (!p) {
+      p = (async () => {
+        const wgsl = buildSkipBuildWgsl(algo, { orbitDs });
+        device.pushErrorScope('validation');
+        const mod = device.createShaderModule({ code: wgsl });
+        const [tilePipe, rootPipe] = await Promise.all([
+          device.createComputePipelineAsync({
+            layout: skipBuildPipelineLayout,
+            compute: { module: mod, entryPoint: 'cs_build_tiles' },
+          }),
+          device.createComputePipelineAsync({
+            layout: skipBuildPipelineLayout,
+            compute: { module: mod, entryPoint: 'cs_merge_roots' },
+          }),
+        ]);
+        const err = await device.popErrorScope();
+        if (err) {
+          const msgs = await formatCompilationMsgs(mod);
+          throw new Error(
+            `Invalid skip-build ShaderModule / pipeline (${key}): ${err.message}`
+            + (msgs ? `\n${msgs}` : ''),
+          );
+        }
+        const pair = { tilePipe, rootPipe };
+        skipBuildPipelines.set(key, pair);
+        return pair;
+      })().catch((err) => {
+        skipBuildPromises.delete(key);
+        throw err;
+      });
+      skipBuildPromises.set(key, p);
+    }
+    return p;
+  }
+
+  function getSkipBuildPipelinesSync(algo, orbitDs = true) {
+    const key = skipBuildKey(algo, orbitDs);
+    const cached = skipBuildPipelines.get(key);
+    if (cached) return cached;
+    const wgsl = buildSkipBuildWgsl(algo, { orbitDs });
+    const mod = device.createShaderModule({ code: wgsl });
+    const pair = {
+      tilePipe: device.createComputePipeline({
+        layout: skipBuildPipelineLayout,
+        compute: { module: mod, entryPoint: 'cs_build_tiles' },
+      }),
+      rootPipe: device.createComputePipeline({
+        layout: skipBuildPipelineLayout,
+        compute: { module: mod, entryPoint: 'cs_merge_roots' },
+      }),
+    };
+    skipBuildPipelines.set(key, pair);
+    skipBuildPromises.set(key, Promise.resolve(pair));
+    return pair;
+  }
+
+  function buildSkipTableOnGpu(plan, orbitDs) {
+    const { algo, M, L, minLevel, levelWidths, offsets, entryCount, eps, cAbsM, cAbsE } = plan;
+    const useCAbs = cAbsM > 0 ? 1 : 0;
+    const pruneSingle = minLevel >= 1 ? 1 : 0;
+    const numBlocks = (M + SKIP_BUILD_TILE_SIZE - 1) >>> SKIP_BUILD_TILE_SHIFT;
+    const nodeBytes = algo === 'BQA' ? SKIP_BUILD_BQA_NODE_BYTES : SKIP_BUILD_BLA_NODE_BYTES;
+    const rHalf = (numBlocks + 1) >>> 1;
+    ensureSkipRootScratch(L > SKIP_BUILD_TILE_SHIFT ? (numBlocks + rHalf) * nodeBytes : 256);
+
+    // 1. Write 272-byte skip-table header directly to blaBuffer
+    skipHeaderU32.fill(0);
+    skipHeaderU32[0] = L >>> 0;
+    skipHeaderU32[1] = M >>> 0;
+    skipHeaderU32[2] = minLevel >>> 0;
+    skipHeaderU32[3] = entryCount >>> 0;
+    for (let lv = 0; lv <= L; lv++) {
+      skipHeaderU32[4 + lv] = offsets[lv] >>> 0;
+    }
+    skipHeaderU32[65] = algo === 'BQA' ? SKIP_ALGO_BQA : SKIP_ALGO_BLA;
+    device.queue.writeBuffer(blaBuffer, 0, skipHeaderU32);
+    device.queue.writeBuffer(skipMaxKeyBuffer, 0, skipZeroU32);
+
+    // 2. Pack dynamic-offset uniform slots (slot 0 = tiles, slots 1.. = root levels 9..L)
+    const wgX = Math.min(numBlocks, 32768);
+    const wgY = Math.ceil(numBlocks / wgX);
+    const writeSlot = (slot, level, srcW, dstW, srcBase, dstBase, packBase, wgStride) => {
+      const o = (slot * SKIP_BUILD_UNIFORM_STRIDE) >>> 2;
+      skipBuildUniformU32[o + 0] = M >>> 0;
+      skipBuildUniformU32[o + 1] = L >>> 0;
+      skipBuildUniformU32[o + 2] = minLevel >>> 0;
+      skipBuildUniformU32[o + 3] = entryCount >>> 0;
+      skipBuildUniformF32[o + 4] = eps;
+      skipBuildUniformF32[o + 5] = cAbsM;
+      skipBuildUniformI32[o + 6] = cAbsE | 0;
+      skipBuildUniformU32[o + 7] = useCAbs;
+      skipBuildUniformU32[o + 8] = level >>> 0;
+      skipBuildUniformU32[o + 9] = srcW >>> 0;
+      skipBuildUniformU32[o + 10] = dstW >>> 0;
+      skipBuildUniformU32[o + 11] = srcBase >>> 0;
+      skipBuildUniformU32[o + 12] = dstBase >>> 0;
+      skipBuildUniformU32[o + 13] = packBase >>> 0;
+      skipBuildUniformU32[o + 14] = pruneSingle;
+      skipBuildUniformU32[o + 15] = wgStride >>> 0;
+    };
+
+    writeSlot(0, 0, 0, 0, 0, 0, 0, wgX);
+    const rootSteps = [];
+    let slot = 1;
+    if (L > SKIP_BUILD_TILE_SHIFT) {
+      let srcW = numBlocks;
+      let srcBase = 0;
+      let dstBase = numBlocks;
+      for (let lv = SKIP_BUILD_TILE_SHIFT + 1; lv <= L; lv++) {
+        const dstW = levelWidths[lv];
+        writeSlot(slot, lv, srcW, dstW, srcBase, dstBase, offsets[lv] || 0, 0);
+        rootSteps.push({ slot, dstW });
+        slot += 1;
+        const tmp = srcBase;
+        srcBase = dstBase;
+        dstBase = tmp;
+        srcW = dstW;
+      }
+    }
+    device.queue.writeBuffer(
+      skipBuildUniformBuffer,
+      0,
+      skipBuildUniformStaging,
+      0,
+      slot * SKIP_BUILD_UNIFORM_STRIDE,
+    );
+
+    if (!skipBuildBindGroup) {
+      skipBuildBindGroup = device.createBindGroup({
+        layout: skipBuildBindGroupLayout,
+        entries: [
+          { binding: 0, resource: { buffer: skipBuildUniformBuffer, offset: 0, size: 64 } },
+          { binding: 1, resource: { buffer: orbitBuffer } },
+          { binding: 2, resource: { buffer: blaBuffer } },
+          { binding: 3, resource: { buffer: skipRootScratchBuffer } },
+          { binding: 4, resource: { buffer: skipMaxKeyBuffer } },
+        ],
+      });
+    }
+
+    const { tilePipe, rootPipe } = getSkipBuildPipelinesSync(algo, orbitDs);
+    const enc = device.createCommandEncoder();
+    let passDesc;
+    let tsSlot = -1;
+    if (
+      gpuTimestampsEnabled
+      && hasTimestamps
+      && timestampQuerySet
+      && tsPassCount < TS_MAX_PASSES
+    ) {
+      tsSlot = tsPassCount;
+      tsPassCount += 1;
+      passDesc = {
+        timestampWrites: {
+          querySet: timestampQuerySet,
+          beginningOfPassWriteIndex: tsSlot * TS_STAMPS_PER_PASS,
+          endOfPassWriteIndex: tsSlot * TS_STAMPS_PER_PASS + 1,
+        },
+      };
+    }
+    const pass = passDesc ? enc.beginComputePass(passDesc) : enc.beginComputePass();
+    pass.setPipeline(tilePipe);
+    pass.setBindGroup(0, skipBuildBindGroup, [0]);
+    pass.dispatchWorkgroups(wgX, wgY, 1);
+    if (rootSteps.length > 0) {
+      pass.setPipeline(rootPipe);
+      for (let i = 0; i < rootSteps.length; i++) {
+        const st = rootSteps[i];
+        pass.setBindGroup(0, skipBuildBindGroup, [st.slot * SKIP_BUILD_UNIFORM_STRIDE]);
+        pass.dispatchWorkgroups(Math.ceil(st.dstW / 64), 1, 1);
+      }
+    }
+    pass.end();
+
+    enc.copyBufferToBuffer(skipMaxKeyBuffer, 0, blaBuffer, 67 * 4, 4);
+    if (tsSlot >= 0) {
+      const byteOff = tsSlot * TS_PASS_STRIDE;
+      enc.resolveQuerySet(
+        timestampQuerySet,
+        tsSlot * TS_STAMPS_PER_PASS,
+        TS_STAMPS_PER_PASS,
+        timestampResolveBuffer,
+        byteOff,
+      );
+      enc.copyBufferToBuffer(
+        timestampResolveBuffer,
+        byteOff,
+        timestampReadBuffer,
+        byteOff,
+        TS_PASS_PAYLOAD,
+      );
+    }
+    device.queue.submit([enc.finish()]);
   }
 
   /** Pre-compile the exact single compute pipeline needed for a pass (keeps compile out of gpuMs). */
   async function ensurePipelineForFrame(frame, opts = {}) {
     const c = classifyFramePipeline(frame, opts);
-    await ensureComputePipeline(c.extended, c.scout, c.blaAlgo, c.hasTinyZ);
+    const tasks = [ensureComputePipeline(c.extended, c.scout, c.blaAlgo, c.hasTinyZ, c.orbitDs)];
+    if (frame && frame.blaPlan && (c.blaAlgo === 'BLA' || c.blaAlgo === 'BQA')) {
+      tasks.push(ensureSkipBuildPipelines(c.blaAlgo, c.orbitDs));
+    }
+    await Promise.all(tasks);
   }
 
   async function ensureTinyZ(frame) {
     await ensurePipelineForFrame(frame, { scout: true, trackWinner: true });
   }
 
-  function pipelineForPass(extended, scout, blaAlgo, tinyz = false) {
-    return getComputePipelineSync(extended, scout, blaAlgo, tinyz);
+  function pipelineForPass(extended, scout, blaAlgo, tinyz = false, orbitDs = true) {
+    return getComputePipelineSync(extended, scout, blaAlgo, tinyz, orbitDs);
   }
 
   // Tiling source image: mipmapped, trilinear + anisotropic, mirrored in both axes.
@@ -678,6 +972,7 @@ struct VSOut {
     computeBgCache1.clear();
     computeBgCache2.clear();
     presentBindGroupCache.clear();
+    skipBuildBindGroup = null;
   }
 
   /**
@@ -1008,8 +1303,16 @@ struct VSOut {
     };
   }
 
+  function align16(bytes) {
+    return Math.ceil(Math.max(0, Number(bytes) || 0) / 16) * 16;
+  }
+
+  function align256(bytes) {
+    return Math.ceil(Math.max(0, Number(bytes) || 0) / 256) * 256;
+  }
+
   function gbufferBytesPerRow(width) {
-    return (width * gbufferBytesPerPixel + 255) & ~255;
+    return align256(width * gbufferBytesPerPixel);
   }
 
   function f16ToF32(h) {
@@ -1022,7 +1325,7 @@ struct VSOut {
   }
 
   function ensureGbufferReadBuffer(byteLength) {
-    const bytes = Math.max(16, (byteLength + 15) & ~15);
+    const bytes = Math.max(16, align16(byteLength));
     if (gbufferReadBuffer && gbufferReadCapacity >= bytes && gbufferReadCapacity <= bytes * 4) {
       return;
     }
@@ -1069,19 +1372,28 @@ struct VSOut {
     }
   }
 
+  const POW2_STEP_CAP = 16 * 1024 * 1024;
+  const LARGE_BUF_GRANULARITY = 1024 * 1024;
+
   function pow2Capacity(bytes, unit) {
-    const need = Math.max(unit, bytes);
-    const count = Math.max(1, Math.ceil(need / unit));
-    let cap = nextPow2(count) * unit;
+    const need = Math.max(unit, Math.ceil(Math.max(0, Number(bytes) || 0) / unit) * unit);
+    let cap;
+    if (need > POW2_STEP_CAP) {
+      // Avoid 2x doubling on large buffers (e.g. 70 MiB -> 128 MiB); round to 1 MiB steps.
+      cap = Math.ceil(need / LARGE_BUF_GRANULARITY) * LARGE_BUF_GRANULARITY;
+    } else {
+      const count = Math.max(1, Math.ceil(need / unit));
+      cap = nextPow2(count) * unit;
+    }
     const limit = storageLimit();
     if (limit > 0 && cap > limit) {
-      cap = Math.min(limit, (need + 15) & ~15);
+      cap = Math.min(limit, align16(need));
     }
     return Math.max(need, cap);
   }
 
   function ensureOrbitBuffer(byteLength, extra = '') {
-    const bytes = Math.max(16, (byteLength + 15) & ~15);
+    const bytes = Math.max(16, align16(byteLength));
     if (orbitBuffer && orbitCapacity >= bytes) return;
     assertStorageFits('Reference orbit buffer', bytes, extra);
     const cap = pow2Capacity(bytes, 16);
@@ -1093,6 +1405,9 @@ struct VSOut {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
     } catch (err) {
+      orbitBuffer = null;
+      orbitCapacity = 0;
+      uploadedOrbit = null;
       throw gpuStorageLimitError(
         'Reference orbit buffer',
         bytes,
@@ -1106,7 +1421,7 @@ struct VSOut {
   }
 
   function ensureBlaBuffer(byteLength, kind = 'Skip table buffer', extra = '') {
-    const bytes = Math.max(16, (byteLength + 15) & ~15);
+    const bytes = Math.max(16, align16(byteLength));
     if (blaBuffer && blaCapacity >= bytes) return;
     assertStorageFits(kind, bytes, extra);
     const cap = pow2Capacity(bytes, 16);
@@ -1118,6 +1433,9 @@ struct VSOut {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
     } catch (err) {
+      blaBuffer = null;
+      blaCapacity = 0;
+      uploadedBla = null;
       throw gpuStorageLimitError(
         kind,
         bytes,
@@ -1130,13 +1448,39 @@ struct VSOut {
     uploadedBla = null;
   }
 
+  function shrinkBuffers() {
+    clearBindGroupCaches();
+    if (orbitBuffer) {
+      orbitBuffer.destroy();
+      orbitBuffer = null;
+      orbitCapacity = 0;
+      uploadedOrbit = null;
+    }
+    if (blaBuffer) {
+      blaBuffer.destroy();
+      blaBuffer = null;
+      blaCapacity = 0;
+      uploadedBla = null;
+    }
+    if (skipRootScratchBuffer && skipRootScratchCapacity > 65536) {
+      skipRootScratchBuffer.destroy();
+      skipRootScratchBuffer = device.createBuffer({
+        size: 256,
+        usage: GPUBufferUsage.STORAGE,
+      });
+      skipRootScratchCapacity = 256;
+      skipBuildBindGroup = null;
+    }
+  }
+
   function uploadFrame(frame) {
     // packOrbitArray always returns Float32Array — no defensive copy.
     const orbit = frame.orbit;
     if (!(orbit instanceof Float32Array)) {
       throw new Error('frame.orbit must be Float32Array');
     }
-    const orbitStride = 4;
+    const orbitDs = orbit.orbitDs !== false;
+    const orbitStride = orbitDs ? 4 : 2;
     const orbitLen = Math.max(1, (orbit.length / orbitStride) | 0);
     const orbitExtra = ` for ${orbitLen.toLocaleString('en-US')} orbit steps`;
 
@@ -1147,14 +1491,30 @@ struct VSOut {
       uploadedOrbit = orbit;
     }
 
-    const blaAlgo = skipBufferAlgo(frame.blaBuffer);
-    if (blaAlgo !== 'PT') {
-      const bla = frame.blaBuffer;
+    const force = frame.fgpu || null;
+    const hasTinyZ = force !== 'f32' && !!orbit.hasTinyZ;
+    const effectiveOrbitDs = hasTinyZ || orbitDs;
+
+    let blaAlgo = 'PT';
+    if (frame.blaPlan && (frame.blaPlan.algo === 'BLA' || frame.blaPlan.algo === 'BQA')) {
+      const plan = frame.blaPlan;
+      blaAlgo = plan.algo;
       const tableKind = blaAlgo === 'BLA' ? 'BLA table' : 'BQA table';
-      ensureBlaBuffer(bla.byteLength, tableKind, orbitExtra);
-      if (uploadedBla !== bla) {
-        device.queue.writeBuffer(blaBuffer, 0, bla.buffer, bla.byteOffset, bla.byteLength);
-        uploadedBla = bla;
+      ensureBlaBuffer(plan.totalBytes, tableKind, orbitExtra);
+      if (uploadedBla !== plan || wroteOrbit) {
+        buildSkipTableOnGpu(plan, effectiveOrbitDs);
+        uploadedBla = plan;
+      }
+    } else {
+      blaAlgo = skipBufferAlgo(frame.blaBuffer);
+      if (blaAlgo !== 'PT') {
+        const bla = frame.blaBuffer;
+        const tableKind = blaAlgo === 'BLA' ? 'BLA table' : 'BQA table';
+        ensureBlaBuffer(bla.byteLength, tableKind, orbitExtra);
+        if (uploadedBla !== bla) {
+          device.queue.writeBuffer(blaBuffer, 0, bla.buffer, bla.byteOffset, bla.byteLength);
+          uploadedBla = bla;
+        }
       }
     }
 
@@ -1167,14 +1527,12 @@ struct VSOut {
         ? frame.pixelScale
         : Math.max(Math.abs(hx), Math.abs(hy), 1e-300));
     const inv = subF64 ? 1 : 1 / scale;
-    const force = frame.fgpu || null;
-    const autoExtended = subF64 || useExtendedScale(scale);
-    const hasTinyZ = force !== 'f32' && !!orbit.hasTinyZ && (force != null || autoExtended);
-    const extended = resolveGpuTier(scale, subF64, force);
+    const extended = resolveGpuTier(scale, subF64, force, hasTinyZ);
     return {
       orbitLen,
+      orbitDs: effectiveOrbitDs,
       scale,
-      sigma: extended && subF64 ? frame.sigma : null,
+      sigma: subF64 ? frame.sigma : null,
       extended,
       blaAlgo,
       hasTinyZ,
@@ -1199,7 +1557,7 @@ struct VSOut {
 
   function writeComputeUniforms(slot, {
     rotor, center, size, imax, orbitLen,
-    pixelScale, sigma, extended, stride, canvasWidth, canvasHeight, reusePrev,
+    pixelScale, sigma, stride, canvasWidth, canvasHeight, reusePrev,
     skipInterior, reuseEscaped, originX = 0, originY = 0,
   }) {
     const f32 = computeUniformF32;
@@ -1211,11 +1569,25 @@ struct VSOut {
     const strideShift = (Math.clz32(s) ^ 31) & 7;
     const rx = rotor[0];
     const ry = rotor[1];
+    // Fold σ.m into dc_center / dc_dx / dc_dy in f64 so σ = 2^sigma_exp on GPU.
+    const scale = pixelScale != null ? pixelScale : 1;
+    let sigM = 1;
+    let sigE = 0;
+    if (sigma && sigma.m) {
+      sigM = sigma.m;
+      sigE = sigma.e | 0;
+    } else {
+      const f = frexp64(scale);
+      if (f.m !== 0) {
+        sigM = f.m;
+        sigE = f.e | 0;
+      }
+    }
     // dc per screen pixel (stride-scaled in the shader by the integer texel index).
-    const dx = (2 / cw) * size[0];
-    const dy = (2 / ch) * size[1];
-    f32[0] = center[0];
-    f32[1] = center[1];
+    const dx = (2 / cw) * size[0] * sigM;
+    const dy = (2 / ch) * size[1] * sigM;
+    f32[0] = center[0] * sigM;
+    f32[1] = center[1] * sigM;
     f32[2] = dx * ry;
     f32[3] = dx * rx;
     f32[4] = dy * rx;
@@ -1226,20 +1598,8 @@ struct VSOut {
       | (skipInterior ? FLAG_SKIP_INTERIOR : 0)
       | (reuseEscaped ? FLAG_REUSE_ESCAPED : 0)
       | (strideShift << STRIDE_SHIFT_BITS);
-    const scale = pixelScale != null ? pixelScale : 1;
-    if (extended) {
-      if (sigma && sigma.m) {
-        f32[9] = sigma.m;
-        i32[10] = sigma.e | 0;
-      } else {
-        const { m, e } = frexp64(scale);
-        f32[9] = m;
-        i32[10] = e | 0;
-      }
-    } else {
-      f32[9] = scale;
-      i32[10] = 0;
-    }
+    f32[9] = 1.0;
+    i32[10] = sigE;
     // Clip ±1 must span the canvas, not the padded texture (keeps center aligned).
     u32[11] = (cw & 0xffff) | ((ch & 0xffff) << 16);
     u32[12] = (originX & 0xffff) | ((originY & 0xffff) << 16);
@@ -1474,10 +1834,10 @@ struct VSOut {
     pendingScreenClear = false;
   }
 
-  function getComputeBindGroups(extended, storeView, prevView, lastFrameView, uboSlot, scout = false, blaAlgo = 'BQA', tinyz = false) {
+  function getComputeBindGroups(extended, storeView, prevView, lastFrameView, uboSlot, scout = false, blaAlgo = 'BQA', tinyz = false, orbitDs = true) {
     const slot = uboSlot % COMPUTE_UNIFORM_SLOTS;
-    const pipeKey = computePipeKey(coloringId, extended, scout, blaAlgo, tinyz);
-    const pipeline = getComputePipelineSync(extended, scout, blaAlgo, tinyz);
+    const pipeKey = computePipeKey(coloringId, extended, scout, blaAlgo, tinyz, orbitDs);
+    const pipeline = getComputePipelineSync(extended, scout, blaAlgo, tinyz, orbitDs);
 
     const key0 = `${pipeKey}|${viewCacheId(storeView)}|${slot}`;
     let bg0 = computeBgCache0.get(key0);
@@ -1542,7 +1902,7 @@ struct VSOut {
     const trackWinner = !!opts.trackWinner || scout;
     // Only skip interior for PT (O(imax) per pixel) at stride 1 (4px coarse neighbors);
     // BQA/BLA already skip periods in O(1) and coarse skipping clips thin filaments.
-    const blaAlgo = skipBufferAlgo(frame.blaBuffer);
+    const blaAlgo = frameSkipAlgo(frame);
     const skipInterior = reusePrev && !trackWinner && opts.skipInterior !== false
       && blaAlgo === 'PT' && stride === 1;
     const reuseEscaped = !scout && !trackWinner && !!opts.reuseEscaped
@@ -1676,7 +2036,7 @@ struct VSOut {
 
     const useScoutPipe = trackWinner; // winner atomics live only in scout WGSL
     const [bg0, bg1, bg2] = getComputeBindGroups(
-      prep.extended, storeView, prevView, lastFrameView, slot, useScoutPipe, prep.blaAlgo, prep.hasTinyZ,
+      prep.extended, storeView, prevView, lastFrameView, slot, useScoutPipe, prep.blaAlgo, prep.hasTinyZ, prep.orbitDs,
     );
 
     let passDesc;
@@ -1700,7 +2060,7 @@ struct VSOut {
     const pass = passDesc
       ? encoder.beginComputePass(passDesc)
       : encoder.beginComputePass();
-    pass.setPipeline(pipelineForPass(prep.extended, useScoutPipe, prep.blaAlgo, prep.hasTinyZ));
+    pass.setPipeline(pipelineForPass(prep.extended, useScoutPipe, prep.blaAlgo, prep.hasTinyZ, prep.orbitDs));
     pass.setBindGroup(0, bg0);
     pass.setBindGroup(1, bg1);
     pass.setBindGroup(2, bg2);
@@ -1889,7 +2249,7 @@ struct VSOut {
       ? Math.max(1, Math.min(SCOUT_IMAX_CAP, Math.floor(frame.imax) || 0))
       : Math.max(1, Math.floor(frame.imax) || 0);
     const strideHint = scout ? 16 : (opts.stride | 0 || 1);
-    const blaAlgo = skipBufferAlgo(frame.blaBuffer);
+    const blaAlgo = frameSkipAlgo(frame);
     let tileH = tileRowsForPass(width, height, imax, strideHint, blaAlgo);
     let tileW = tileColsForPass(width, tileH, imax, blaAlgo);
     const mobile = isCoarsePointer();
@@ -2419,6 +2779,9 @@ struct VSOut {
     }
     for (const buf of computeUniformBuffers) buf.destroy();
     for (const buf of presentUniformBuffers) buf.destroy();
+    skipBuildUniformBuffer.destroy();
+    skipMaxKeyBuffer.destroy();
+    if (skipRootScratchBuffer) skipRootScratchBuffer.destroy();
     if (timestampQuerySet) timestampQuerySet.destroy();
     if (timestampResolveBuffer) timestampResolveBuffer.destroy();
     if (timestampReadBuffer) timestampReadBuffer.destroy();
@@ -2466,6 +2829,7 @@ struct VSOut {
         tsPassCount = 0;
       }
     },
+    shrinkBuffers,
     destroy,
     get lost() {
       return lost;

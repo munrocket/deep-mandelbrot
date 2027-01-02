@@ -60,7 +60,8 @@ function storeRef(ref) {
   }
   const refId = nextRefId++;
   refStore.set(refId, ref);
-  while (refStore.size > MAX_STORED_REFS) {
+  const limit = ref.M > 500000 ? 1 : MAX_STORED_REFS;
+  while (refStore.size > limit) {
     const oldestKey = refStore.keys().next().value;
     refStore.delete(oldestKey);
   }
@@ -86,27 +87,40 @@ function dehydratePrepared(entry, transfer) {
   let orbitHasTinyZ = entry._orbitHasTinyZ != null
     ? !!entry._orbitHasTinyZ
     : !!(entry.orbit && entry.orbit.hasTinyZ);
+  let orbitDs = entry._orbitDs != null
+    ? !!entry._orbitDs
+    : (entry.orbit && entry.orbit.orbitDs != null ? !!entry.orbit.orbitDs : true);
   let orbitBuf = null;
 
   if (entry.orbit instanceof Float32Array) {
     orbitId = nextOrbitId++;
     orbitHasTinyZ = !!entry.orbit.hasTinyZ;
+    orbitDs = entry.orbit.orbitDs !== false;
     orbitBuf = entry.orbit;
     transfer.push(orbitBuf.buffer);
     entry._orbitId = orbitId;
     entry._orbitHasTinyZ = orbitHasTinyZ;
-    // Leave lightweight metadata stub on cached entry so index.js tinyZ checks
+    entry._orbitDs = orbitDs;
+    // Leave lightweight metadata stub on cached entry so index.js tinyZ/orbitDs checks
     // and PT↔BQA/BLA ref-cache hits preserve orbitId cleanly without retaining RAM.
-    entry.orbit = { hasTinyZ: orbitHasTinyZ, _orbitId: orbitId };
+    entry.orbit = { hasTinyZ: orbitHasTinyZ, orbitDs, _orbitId: orbitId };
   } else if (orbitId) {
     entry._orbitId = orbitId;
     entry._orbitHasTinyZ = orbitHasTinyZ;
+    entry._orbitDs = orbitDs;
   }
 
   let blaId = 0;
   let blaBuf = null;
+  let blaPlan = null;
   if (entry.algo !== 'PT') {
-    if (entry.blaBuffer instanceof Float32Array) {
+    if (entry.blaPlan) {
+      if (!entry._blaId) {
+        entry._blaId = nextBlaId++;
+      }
+      blaId = entry._blaId;
+      blaPlan = entry.blaPlan;
+    } else if (entry.blaBuffer instanceof Float32Array) {
       blaId = nextBlaId++;
       blaBuf = entry.blaBuffer;
       transfer.push(blaBuf.buffer);
@@ -131,9 +145,11 @@ function dehydratePrepared(entry, transfer) {
     blaMs: entry.blaMs || 0,
     orbitId,
     orbitHasTinyZ,
+    orbitDs,
     orbitBuf,
     blaId,
     blaBuf,
+    blaPlan,
     refMeta,
   };
 }
@@ -156,8 +172,11 @@ function handlePrepare(payload, reqId, transfer) {
     algo: opts.algo,
     algoPinned: !!opts.algoPinned,
     maxStorageBytes: opts.maxStorageBytes || 0,
+    maxSingleBytes: opts.maxSingleBytes || 0,
+    maxTotalBytes: opts.maxTotalBytes || 0,
     bqaByteCap: opts.bqaByteCap || 0,
     tinyz: opts.tinyz,
+    orbitDs: opts.orbitDs,
     tryNucleusIters: opts.tryNucleusIters,
     precomputedRef: opts.precomputedRefId ? getRef(opts.precomputedRefId) : null,
     precomputedBudget: opts.precomputedBudget,
@@ -165,6 +184,7 @@ function handlePrepare(payload, reqId, transfer) {
     blaCAbs: opts.blaCAbs,
     blaEps: opts.blaEps,
     blaMinLevel: opts.blaMinLevel,
+    gpuSkipTable: !!opts.gpuSkipTable,
     shouldAbort,
   };
   const entry = prepareView(aim, payload.maxIters, prepOpts);
@@ -181,7 +201,7 @@ function handleScoutSeed(payload, reqId, transfer) {
   const shouldAbort = makeAbortCheck(reqId);
   const seedOrigin = deserializePoint(payload.seedOrigin);
   const viewAim = deserializeAim(payload.viewAim);
-  const { scoutImax, imax, dig, algo, tinyz, seedCentral } = payload;
+  const { scoutImax, imax, dig, algo, tinyz, orbitDs, seedCentral, gpuSkipTable } = payload;
 
   let seedPrepared = null;
   if (imax > scoutImax) {
@@ -237,6 +257,8 @@ function handleScoutSeed(payload, reqId, transfer) {
       cache: preparedCache,
       algo,
       tinyz,
+      orbitDs,
+      gpuSkipTable: !!gpuSkipTable,
       tryNucleusIters: 0,
       precomputedRef: probe,
       precomputedBudget: scoutImax,
@@ -249,6 +271,8 @@ function handleScoutSeed(payload, reqId, transfer) {
       cache: preparedCache,
       algo,
       tinyz,
+      orbitDs,
+      gpuSkipTable: !!gpuSkipTable,
       tryNucleusIters: 0,
       shouldAbort,
     });
@@ -398,10 +422,19 @@ self.onmessage = (e) => {
     }
     self.postMessage({ id, ok: true, result }, transfer);
   } catch (err) {
+    const message = err && err.message ? err.message : String(err);
+    const isOom = (err instanceof RangeError)
+      || /out of memory|allocation failed|array buffer allocation/i.test(message);
+    if (isOom) {
+      preparedCache.key = null;
+      preparedCache.entry = null;
+      refStore.clear();
+    }
     self.postMessage({
       id,
       ok: false,
-      error: err && err.message ? err.message : String(err),
+      errorName: isOom ? 'CpuMemoryLimitError' : undefined,
+      error: message,
     });
   }
 };

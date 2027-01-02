@@ -111,7 +111,7 @@ export const COLORING = {
     onBqa: /* wgsl */ `
           {
             var Ad = vec2f(b.ax, b.ay);
-            if (!st.underflow) {
+            if (st.f32_val != 0.0) {
               Ad += 2.0 * cmul(vec2f(b.qx, b.qy), w) * st.f32_val;
             }
             dz_dc = cmul(Ad, dz_dc);
@@ -302,7 +302,7 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
     onBqa: /* wgsl */ `
           {
             var Ad = vec2f(b.ax, b.ay);
-            if (!st.underflow) {
+            if (st.f32_val != 0.0) {
               Ad += 2.0 * cmul(vec2f(b.qx, b.qy), w) * st.f32_val;
             }
             let Bd = vec2f(b.bx, b.by);

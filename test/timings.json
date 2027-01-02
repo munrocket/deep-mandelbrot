@@ -321,33 +321,6 @@
       "exterior": 18878
     }
   },
-  "l4-e61-mbrot": {
-    "scale": 1.061e-61,
-    "BQA": {
-      "cpu": 18735,
-      "gpu": 1603,
-      "gpuTimestamp": 65.499,
-      "ref": 12321,
-      "bla": 5858,
-      "lognuMin": 82,
-      "lognuMax": 86.9375,
-      "lognuSpan": 4.9375,
-      "unique": 81,
-      "exterior": 18107
-    },
-    "BLA": {
-      "cpu": 6530,
-      "gpu": 2096,
-      "gpuTimestamp": 894.466,
-      "ref": 5594,
-      "bla": 767,
-      "lognuMin": 82,
-      "lognuMax": 86.9375,
-      "lognuSpan": 4.9375,
-      "unique": 81,
-      "exterior": 18107
-    }
-  },
   "l4-e80": {
     "scale": 1e-80,
     "BLA": {

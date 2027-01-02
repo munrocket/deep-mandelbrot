@@ -80,7 +80,7 @@ export function initialProbeBudget(hx, opts = {}) {
   if (peak > 0) {
     n = Math.max(n, Math.ceil(peak * 1.2));
   }
-  const effectiveMax = Math.max(maxIters, seed);
+  const effectiveMax = Math.max(minIters, maxIters);
   return Math.max(minIters, Math.min(effectiveMax, Math.floor(n)));
 }
 

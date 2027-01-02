@@ -129,6 +129,18 @@ export function hashFgpuOverride(hash) {
   }
 }
 
+/** Explicit orbitds override (`orbitds=0|1`) from a hash, or `null` when omitted. */
+export function hashOrbitDsOverride(hash) {
+  const raw = String(hash || '').replace(/^#/, '');
+  if (!raw) return null;
+  try {
+    const p = new URLSearchParams(raw);
+    return p.has('orbitds') ? parseTinyZFlag(p.get('orbitds')) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Compact scientific form that keeps the rounded significant digits. */
 function formatScientific(plain) {
   let s = String(plain);
@@ -219,6 +231,7 @@ export function serializeAim(aim, {
   algo = null,
   tinyz = null,
   fgpu = null,
+  orbitds = null,
   aspect,
 } = {}) {
   const dig = Math.max(2, digits != null ? (digits | 0) : digitsForScale(aim.hx));
@@ -248,7 +261,7 @@ export function serializeAim(aim, {
     && m == null
     && (i == null || i === 2048);
 
-  if (isDefaultHome && tinyz == null && g == null) return '';
+  if (isDefaultHome && tinyz == null && g == null && orbitds == null) return '';
 
   const p = new URLSearchParams();
   p.set('x', xs);
@@ -264,10 +277,13 @@ export function serializeAim(aim, {
   else if (tinyz === false) p.set('tinyz', '0');
   // Only serialize fgpu= when explicitly pinned; auto GPU float leaves URL clean.
   if (g != null) p.set('fgpu', g);
+  // Only serialize orbitds= when explicitly pinned; auto leaves URL clean.
+  if (orbitds === true) p.set('orbitds', '1');
+  else if (orbitds === false) p.set('orbitds', '0');
   return p.toString();
 }
 
-/** @returns {null | { x, y, hx, hy, phi: number, coloring: string, iters: number|null, algo: 'PT'|'BLA'|'BQA'|null, tinyz: boolean|null, fgpu: 'f32'|'f32e'|null }} */
+/** @returns {null | { x, y, hx, hy, phi: number, coloring: string, iters: number|null, algo: 'PT'|'BLA'|'BQA'|null, tinyz: boolean|null, fgpu: 'f32'|'f32e'|null, orbitds: boolean|null }} */
 export function parseAim(hash) {
   const raw = String(hash || '').replace(/^#/, '');
   if (!raw) return null;
@@ -297,6 +313,7 @@ export function parseAim(hash) {
       algo: p.has('algo') ? normalizeAlgo(p.get('algo')) : null,
       tinyz: tinyZOverrideFromParams(p),
       fgpu: p.has('fgpu') ? normalizeFgpu(p.get('fgpu')) : null,
+      orbitds: p.has('orbitds') ? parseTinyZFlag(p.get('orbitds')) : null,
     };
   } catch {
     return null;

@@ -4,11 +4,16 @@
   import {
     digitsForScale, toNumber, negLog10Abs,
     originFromScoutPixel, shouldUpgradeOrigin, pendingWinnerStillDeep, originInView,
-    autoAlgoForView, wantTinyZPack, viewHalfExtent,
+    autoAlgoForView, wantTinyZPack, wantOrbitDs, viewHalfExtent,
     initialProbeBudget, analyzeCoarseEscape, MAX_AUTO_ITERS, MAX_REFINE_HOPS,
+    blaMinLevelForScale, minLevelForMemoryBudget, estimateTotalBytes, maxItersForMemoryBudget, fitMemoryBudget,
+    resolveMemoryBudget,
   } from './deepzoom/index.js';
+  import { orbitBufferBytes } from './deepzoom/perturbation.js';
   import { AUTOPILOT_LOG_STEP, sampleItersForAutopilot } from './deepzoom/autopilot.js';
-  import { createCpuWorkerClient, WorkerAbortError, isWorkerAbortError } from './deepzoom/cpuWorkerClient.js';
+  import {
+    createCpuWorkerClient, WorkerAbortError, isWorkerAbortError, isCpuMemoryError,
+  } from './deepzoom/cpuWorkerClient.js';
   import { realFrom, cameraSpec, frexp, deltaDivScale } from './deepzoom/scale.js';
   import {
     createRenderer,
@@ -21,7 +26,7 @@
   } from './deepzoom/webgpu.js';
   import {
     readAimFromLocation, writeAimToLocation, parseAim, formatXY, formatScalePhi,
-    hashHasAlgo, readTinyZOverride, hashFgpuOverride, defaultHomeHx, DEFAULT_SCALE_MIN,
+    hashHasAlgo, readTinyZOverride, hashFgpuOverride, hashOrbitDsOverride, defaultHomeHx, DEFAULT_SCALE_MIN,
   } from './deepzoom/urlAim.js';
 
   const MIN_DIGITS = 2; // allow very low precision for testing
@@ -77,14 +82,22 @@
   let persistUrl = () => {};
   /** Phone / iPad zoom-out control (assigned in onMount). */
   let onMobileZoomOut = () => {};
-  /** GPU watchdog loss overlay (assigned handler in onMount). */
+  /** GPU watchdog loss & graceful degradation overlay (assigned handlers in onMount). */
   let gpuLostOpen = false;
   let gpuLostTitle = 'GPU device lost';
   let gpuLostBody =
     'Rendering was interrupted — common on phones when zooming before a frame finishes.';
   let gpuLostMessage = '';
   let gpuRetrying = false;
+  let gpuDegradeLabel = '';
+  let gpuPtDegradeLabel = '';
+  let gpuOverrideLabel = '';
+  let canCancelDegrade = false;
   let onRetryGpu = () => {};
+  let onDegradeGpu = () => {};
+  let onDegradePtGpu = () => {};
+  let onOverrideLimits = () => {};
+  let onCancelDegrade = () => {};
 
   // Console capture: ?export=lognu forces 160×120.
   // Hash algo= pins PT/BLA/BQA. Without algo=, use the same auto choice as interactive.
@@ -129,7 +142,17 @@
   }
   // fgpuForce is null unless the URL pins fgpu=f32|f32e.
   let fgpuForce = urlFgpuOverride();
+  function urlOrbitDsOverride() {
+    if (typeof location === 'undefined') return null;
+    return hashOrbitDsOverride(location.hash);
+  }
+  function resolveOrbitDs(hx, hy, force = orbitdsForce) {
+    return wantOrbitDs(hx, hy, force);
+  }
+  // orbitdsForce is null unless the URL pins orbitds=1 or orbitds=0.
+  let orbitdsForce = urlOrbitDsOverride();
   let useTinyZ = resolveTinyZ(aim.hx, aim.hy, tinyzForce);
+  let useOrbitDs = resolveOrbitDs(aim.hx, aim.hy, orbitdsForce);
 
   function scaleFlushedToZero(v) {
     const x = realFrom(v);
@@ -173,25 +196,34 @@
 
   onMount(() => {
     let renderer = null;
-    // Runtime cap learned if WebGPU rejects a BQA buffer allocation despite device.limits.
+    // Runtime cap learned if WebGPU/CPU rejects an allocation despite reported limits.
     let gpuBqaByteCap = 0;
-    function algoBudgetOpts() {
+    let learnedMaxBytes = 0;
+    // User opted into breaking soft phone/RAM limits via the degradation modal.
+    let breakSafeLimits = false;
+
+    function memoryBudget() {
       const storageLimit = renderer ? (renderer.storageLimit || 0) : 0;
-      // Respect actual hardware memory limits (WebGPU storage limit + deviceMemory RAM hint
-      // when reported by the browser) rather than hardcoding device-type caps.
-      const devMemGb = (typeof navigator !== 'undefined' && Number(navigator.deviceMemory) > 0)
+      const compact = isCompactTimingUi();
+      const deviceMemoryGb = (typeof navigator !== 'undefined' && Number(navigator.deviceMemory) > 0)
         ? Number(navigator.deviceMemory)
         : 0;
-      const ramTableCap = devMemGb > 0
-        ? Math.floor(devMemGb * 1024 * 1024 * 1024 * 0.03)
-        : 0;
-      const maxStorageBytes = storageLimit > 0 && ramTableCap > 0
-        ? Math.min(storageLimit, ramTableCap)
-        : (storageLimit || ramTableCap);
-      return {
-        maxStorageBytes,
-        bqaByteCap: gpuBqaByteCap,
-      };
+      return resolveMemoryBudget({
+        compact,
+        deviceMemoryGb,
+        storageLimit,
+        exportLognu,
+        breakSafeLimits,
+        learnedMaxBytes,
+        gpuBqaByteCap,
+        orbitDs: useOrbitDs,
+        minIters: MIN_ITERS,
+        maxIters: MAX_AUTO_ITERS,
+      });
+    }
+
+    function algoBudgetOpts() {
+      return memoryBudget();
     }
     /** Tiling source image for the `tiling` coloring (loaded once, re-uploaded per device). */
     const TILE_IMAGE_URL = 'images/doge.jpg';
@@ -244,7 +276,7 @@
     /** Last GPU-scout winner for temporal reuse on the next aim change. */
     let pendingWinner = null;
     /** Dedicated Web Workers for all heavy CPU calculations (ref, BLA/BQA, Newton, DE, autopilot). */
-    const cpuWorker = createCpuWorkerClient();
+    const cpuWorker = createCpuWorkerClient({ maxBufferCache: isCompactTimingUi() ? 1 : 2 });
     /** @type {{x:any,y:any}[]} probe sites from last origin search */
     let searchProbes = [];
     let drawGen = 0;
@@ -386,12 +418,13 @@
       return { autoBase, imax, hashItersThisDraw, sameView };
     }
 
-    function maxAutoItersLimit() {
-      const storageLimit = renderer ? (renderer.storageLimit || 0) : 0;
-      if (storageLimit > 0) {
-        return Math.max(MIN_ITERS, Math.min(MAX_AUTO_ITERS, Math.floor((storageLimit * 0.85) / 16)));
+    function maxAutoItersLimit(algo = showAlgo, hx = aim.hx) {
+      const budget = memoryBudget();
+      if (!(budget.maxSingleBytes > 0) && !(budget.maxTotalBytes > 0)) {
+        return MAX_AUTO_ITERS;
       }
-      return MAX_AUTO_ITERS;
+      const targetAlgo = (!lockAlgo && !algoPinned && algo === 'BQA') ? 'BLA' : algo;
+      return maxItersForMemoryBudget(targetAlgo, hx, budget);
     }
 
     /**
@@ -405,7 +438,7 @@
       const seedIters = (hasPrev && prior > 0) ? prior : 0;
       return initialProbeBudget(snap.hx, {
         minIters: MIN_ITERS,
-        maxIters: maxAutoItersLimit(),
+        maxIters: maxAutoItersLimit(showAlgo, snap.hx),
         pixels: digitPixels(),
         seedIters,
         zoomOut,
@@ -1146,7 +1179,9 @@
         dig,
         algo: showAlgo,
         tinyz: useTinyZ,
+        orbitDs: useOrbitDs,
         seedCentral,
+        gpuSkipTable: true,
       }, { isStale });
       if (isStale()) throw new WorkerAbortError();
 
@@ -1218,6 +1253,7 @@
         imax: scoutImax,
         orbit: seedPrepared.orbit,
         blaBuffer: seedPrepared.blaBuffer,
+        blaPlan: seedPrepared.blaPlan,
         fgpu: fgpuForce,
       };
       if (renderer.ensurePipelineForFrame) {
@@ -1350,6 +1386,242 @@
       return keepSeed();
     }
 
+    function formatItersCompact(n) {
+      const v = Math.max(0, Math.round(Number(n) || 0));
+      if (v >= 1000000) return `${(v / 1000000).toFixed(1).replace(/\.0$/, '')}M`;
+      if (v >= 1000) return `${Math.round(v / 1000)}k`;
+      return String(v);
+    }
+
+    function formatMiB(bytes) {
+      return `${Math.max(1, Math.round((Number(bytes) || 0) / (1024 * 1024)))} MiB`;
+    }
+
+    function tightenLearnedBudget(failedIters, failedAlgo, hx, explicitFailedBytes = 0) {
+      const minLv = blaMinLevelForScale(hx, failedIters);
+      const est = estimateTotalBytes(failedIters, failedAlgo, minLv, useOrbitDs);
+      const curBudget = memoryBudget().maxTotalBytes || 0;
+      const basis = explicitFailedBytes > 0
+        ? (est > 0 ? Math.min(est, explicitFailedBytes) : explicitFailedBytes)
+        : (curBudget > 0 && est > curBudget ? curBudget : est);
+      if (basis > 0) {
+        const nextCap = Math.max(16 * 1024 * 1024, Math.floor(basis * 0.65));
+        learnedMaxBytes = learnedMaxBytes > 0 ? Math.min(learnedMaxBytes, nextCap) : nextCap;
+      }
+      if (failedAlgo === 'BQA' && explicitFailedBytes > 1) {
+        gpuBqaByteCap = gpuBqaByteCap > 0
+          ? Math.min(gpuBqaByteCap, explicitFailedBytes - 1)
+          : explicitFailedBytes - 1;
+      }
+    }
+
+    function computeDegradeProposal(requestedIters, requestedAlgo, hx) {
+      const budget = memoryBudget();
+      let prop = fitMemoryBudget({
+        desiredIters: requestedIters,
+        algo: requestedAlgo,
+        algoPinned: !!lockAlgo,
+        hx,
+        budget,
+      });
+      if (prop.algo === requestedAlgo && prop.iters >= requestedIters && requestedIters > MIN_ITERS) {
+        const reduced = Math.max(MIN_ITERS, Math.floor(requestedIters * 0.65));
+        prop = fitMemoryBudget({
+          desiredIters: reduced,
+          algo: requestedAlgo === 'BQA' && !lockAlgo ? 'BLA' : requestedAlgo,
+          algoPinned: !!lockAlgo,
+          hx,
+          budget,
+        });
+      }
+      return prop;
+    }
+
+    function fitsHardwareLimit(requestedIters, requestedAlgo, hx) {
+      const hardLimit = renderer ? (renderer.storageLimit || 0) : 0;
+      if (!(hardLimit > 0)) return true;
+      if (orbitBufferBytes(requestedIters, useOrbitDs) > hardLimit) return false;
+      if (requestedAlgo === 'PT') return true;
+      const baseMin = blaMinLevelForScale(hx, requestedIters);
+      return minLevelForMemoryBudget(requestedIters, requestedAlgo, baseMin, hardLimit) >= 0;
+    }
+
+    function openDegradationModal({
+      proposal,
+      requestedAlgo,
+      requestedIters,
+      reason,
+      isLost = false,
+      canCancel = false,
+      allowBreakLimit = !isLost && !breakSafeLimits && fitsHardwareLimit(requestedIters, requestedAlgo, aim.hx),
+      pinnedHashIters = null,
+      requestedMult = itersMult,
+      previousIters = prevIters,
+      previousAuto = prevAuto,
+      previousMult = itersMult,
+    }) {
+      if (presentRaf) {
+        cancelAnimationFrame(presentRaf);
+        presentRaf = 0;
+      }
+      computeTileInFlight = false;
+      drawGen += 1;
+      needsDraw = false;
+
+      const hasDegrade = proposal && (proposal.algo !== requestedAlgo || proposal.iters < requestedIters);
+      const ptProposal = (!lockAlgo && requestedAlgo !== 'PT')
+        ? fitMemoryBudget({
+            desiredIters: requestedIters,
+            algo: 'PT',
+            algoPinned: true,
+            hx: aim.hx,
+            budget: memoryBudget(),
+          })
+        : null;
+      const showPtOption = !!(
+        ptProposal
+        && (ptProposal.fits
+          || !proposal
+          || ptProposal.iters >= proposal.iters
+          || ptProposal.fittedBytes < proposal.fittedBytes)
+      );
+      gpuLostTitle = isLost ? 'GPU device lost' : 'Memory limit reached';
+      gpuLostBody = reason || (isLost
+        ? 'Rendering was interrupted — common on phones when zooming or using high iterations.'
+        : 'Requested settings exceed safe device memory.');
+      const reqBytes = estimateTotalBytes(
+        requestedIters,
+        requestedAlgo,
+        blaMinLevelForScale(aim.hx, requestedIters),
+        useOrbitDs,
+      );
+      gpuLostMessage = proposal
+        ? `Requested ${requestedAlgo} · ${formatItersCompact(requestedIters)} (~${formatMiB(reqBytes)})`
+          + ` → safe ${proposal.algo} · ${formatItersCompact(proposal.iters)} (~${formatMiB(proposal.fittedBytes)})`
+        : '';
+      gpuDegradeLabel = hasDegrade
+        ? `Degrade to ${proposal.algo} · ${formatItersCompact(proposal.iters)} iters`
+        : (isLost ? '' : 'Degrade & Continue');
+      gpuPtDegradeLabel = showPtOption
+        ? (ptProposal.fits
+            ? `Switch to PT · ${formatItersCompact(ptProposal.iters)} iters (~${formatMiB(ptProposal.fittedBytes)})`
+            : `Degrade to PT · ${formatItersCompact(ptProposal.iters)} iters`)
+        : '';
+      gpuOverrideLabel = allowBreakLimit
+        ? `Ignore limit (${formatItersCompact(requestedIters)})`
+        : '';
+      canCancelDegrade = !!canCancel && !isLost;
+      gpuRetrying = false;
+
+      onDegradeGpu = () => {
+        if (dead || gpuRetrying) return;
+        const target = proposal || computeDegradeProposal(requestedIters, requestedAlgo, aim.hx);
+        if (!lockAlgo && target.algo !== showAlgo) {
+          algoPinned = false;
+        }
+        showAlgo = target.algo;
+        pendingHashIters = null;
+        itersMult = ITERS_MULT_DEFAULT;
+        prevAuto = target.iters;
+        committedAuto = target.iters;
+        prevIters = target.iters;
+        showIters = target.iters;
+        lastDrawnKey = '';
+        cachedAimKey = null;
+        refreshShowFloat(aim.hx, aim.hy);
+        persistUrl({ replace: true });
+        gpuDegradeLabel = '';
+        gpuPtDegradeLabel = '';
+        gpuOverrideLabel = '';
+        canCancelDegrade = false;
+        if (deviceLostMarked || !renderer || renderer.lost) {
+          retryAfterGpuLoss();
+        } else {
+          gpuLostOpen = false;
+          gpuLostMessage = '';
+          if (!presentRaf) presentRaf = requestAnimationFrame(presentLoop);
+          scheduleDraw();
+        }
+      };
+
+      onDegradePtGpu = () => {
+        if (dead || gpuRetrying || !ptProposal) return;
+        algoPinned = !lockAlgo;
+        showAlgo = 'PT';
+        pendingHashIters = (ptProposal.fits && pinnedHashIters != null) ? ptProposal.iters : null;
+        itersMult = ITERS_MULT_DEFAULT;
+        prevAuto = ptProposal.iters;
+        committedAuto = ptProposal.iters;
+        prevIters = ptProposal.iters;
+        showIters = ptProposal.iters;
+        lastDrawnKey = '';
+        cachedAimKey = null;
+        refreshShowFloat(aim.hx, aim.hy);
+        persistUrl({ replace: true });
+        gpuDegradeLabel = '';
+        gpuPtDegradeLabel = '';
+        gpuOverrideLabel = '';
+        canCancelDegrade = false;
+        if (deviceLostMarked || !renderer || renderer.lost) {
+          retryAfterGpuLoss();
+        } else {
+          gpuLostOpen = false;
+          gpuLostMessage = '';
+          if (!presentRaf) presentRaf = requestAnimationFrame(presentLoop);
+          scheduleDraw();
+        }
+      };
+
+      onOverrideLimits = () => {
+        if (dead || gpuRetrying) return;
+        breakSafeLimits = true;
+        learnedMaxBytes = 0;
+        gpuBqaByteCap = 0;
+        showAlgo = requestedAlgo;
+        if (pinnedHashIters != null) {
+          pendingHashIters = pinnedHashIters;
+        }
+        itersMult = requestedMult;
+        prevIters = requestedIters;
+        showIters = requestedIters;
+        lastDrawnKey = '';
+        cachedAimKey = null;
+        refreshShowFloat(aim.hx, aim.hy);
+        persistUrl({ replace: true });
+        gpuDegradeLabel = '';
+        gpuPtDegradeLabel = '';
+        gpuOverrideLabel = '';
+        canCancelDegrade = false;
+        gpuLostOpen = false;
+        gpuLostMessage = '';
+        if (!deviceLostMarked && renderer && !renderer.lost && !presentRaf) {
+          presentRaf = requestAnimationFrame(presentLoop);
+        }
+        scheduleDraw();
+      };
+
+      onCancelDegrade = () => {
+        gpuLostOpen = false;
+        gpuLostMessage = '';
+        gpuDegradeLabel = '';
+        gpuPtDegradeLabel = '';
+        gpuOverrideLabel = '';
+        canCancelDegrade = false;
+        pendingHashIters = null;
+        itersMult = previousMult;
+        prevAuto = previousAuto;
+        prevIters = previousIters;
+        showIters = previousIters;
+        syncLocLabels(aim);
+        persistUrl({ replace: true });
+        if (!deviceLostMarked && renderer && !renderer.lost && !presentRaf) {
+          presentRaf = requestAnimationFrame(presentLoop);
+        }
+      };
+
+      gpuLostOpen = true;
+    }
+
     function stopGpuUi(reason) {
       const msg = String(reason || 'GPU device lost');
       try {
@@ -1365,6 +1637,10 @@
       computeTileInFlight = false;
       drawGen += 1;
       needsDraw = false;
+      gpuDegradeLabel = '';
+      gpuPtDegradeLabel = '';
+      gpuOverrideLabel = '';
+      canCancelDegrade = false;
       gpuLostMessage = msg;
       gpuLostOpen = true;
       gpuRetrying = false;
@@ -1374,6 +1650,22 @@
     function markDeviceLost(reason) {
       if (deviceLostMarked) return;
       deviceLostMarked = true;
+      breakSafeLimits = false;
+      tightenLearnedBudget(showIters, showAlgo, aim.hx);
+      const prop = computeDegradeProposal(showIters, showAlgo, aim.hx);
+      if (prop && (prop.algo !== showAlgo || prop.iters < showIters)) {
+        try { window.__gpuDeviceLost = { reason: String(reason || 'GPU device lost') }; } catch { /* ignore */ }
+        showTiming = 'GPU lost';
+        openDegradationModal({
+          proposal: prop,
+          requestedAlgo: showAlgo,
+          requestedIters: showIters,
+          reason: 'Rendering was interrupted — try degrading to lower memory usage or retry.',
+          isLost: true,
+          canCancel: false,
+        });
+        return;
+      }
       const msg = stopGpuUi(reason || 'GPU device lost');
       console.error('GPU device lost:', msg);
       showTiming = 'GPU lost';
@@ -1461,6 +1753,10 @@
         watchDeviceLost(renderer);
         gpuLostOpen = false;
         gpuLostMessage = '';
+        gpuDegradeLabel = '';
+        gpuPtDegradeLabel = '';
+        gpuOverrideLabel = '';
+        canCancelDegrade = false;
         try { delete window.__gpuDeviceLost; } catch { /* ignore */ }
         showTiming = '…';
         presentRaf = requestAnimationFrame(presentLoop);
@@ -1498,6 +1794,8 @@
         algoPinned: !!(lockAlgo || algoPinned),
         ...algoBudgetOpts(),
         tinyz: useTinyZ,
+        orbitDs: useOrbitDs,
+        gpuSkipTable: true,
         tryNucleusIters,
         ...(extraOpts || {}),
       }, { isStale: () => dead || gen !== drawGen });
@@ -1673,6 +1971,7 @@
         imax: curImax,
         orbit: curPrepared.orbit,
         blaBuffer: curPrepared.blaBuffer,
+        blaPlan: curPrepared.blaPlan,
         fgpu: fgpuForce,
       };
       // Keep last full-res in prev_screen for underlay + exterior reuse.
@@ -1777,7 +2076,7 @@
         let probeN = curImax;
         let resolvedAuto = curAutoBase;
         let usedProbeTable = false;
-        const autoMaxIters = Math.max(probeN, maxAutoItersLimit());
+        const autoMaxIters = maxAutoItersLimit(showAlgo, viewAim.hx);
         for (let hop = 0; hop <= MAX_REFINE_HOPS; hop++) {
           const coarse = await renderer.readCoarse16();
           if (!stillCurrent() || !coarse) return null;
@@ -1815,6 +2114,24 @@
           if (!lockAlgo && !algoPinned) {
             const nextAlgo = autoAlgoForView(viewAim.hx, probeN, algoBudgetOpts());
             if (nextAlgo !== showAlgo) showAlgo = nextAlgo;
+          }
+          if (!exportLognu) {
+            const hopFit = fitMemoryBudget({
+              desiredIters: probeN,
+              algo: showAlgo,
+              algoPinned: !!(lockAlgo || algoPinned),
+              hx: viewAim.hx,
+              budget: memoryBudget(),
+            });
+            if (!lockAlgo && !algoPinned && hopFit.algo !== showAlgo) {
+              showAlgo = hopFit.algo;
+            }
+            if (!hopFit.fits && hopFit.iters < probeN) {
+              probeN = hopFit.iters;
+              resolvedAuto = Math.max(MIN_ITERS, Math.floor(probeN / Math.max(1e-6, itersMult)));
+              if (committedAuto > resolvedAuto) committedAuto = resolvedAuto;
+              showIters = probeN;
+            }
           }
 
           const meta = curPrepared.refMeta || null;
@@ -1885,6 +2202,7 @@
               imax: probeN,
               orbit: curPrepared.orbit,
               blaBuffer: curPrepared.blaBuffer,
+              blaPlan: curPrepared.blaPlan,
               fgpu: fgpuForce,
             };
             if (renderer.ensurePipelineForFrame) {
@@ -1915,7 +2233,22 @@
         const hxCal = Math.abs(toNumber(viewAim.hx));
         if (Number.isFinite(hxCal) && hxCal > 0) prevHx = hxCal;
         if (!lockAlgo && !algoPinned) {
-          const finalAlgo = autoAlgoForView(viewAim.hx, curImax, algoBudgetOpts());
+          let finalAlgo = autoAlgoForView(viewAim.hx, curImax, algoBudgetOpts());
+          if (!exportLognu) {
+            const finalFit = fitMemoryBudget({
+              desiredIters: curImax,
+              algo: finalAlgo,
+              algoPinned: false,
+              hx: viewAim.hx,
+              budget: memoryBudget(),
+            });
+            finalAlgo = finalFit.algo;
+            if (!finalFit.fits && finalFit.iters < curImax) {
+              curImax = finalFit.iters;
+              curAutoBase = Math.max(MIN_ITERS, Math.floor(curImax / Math.max(1e-6, itersMult)));
+              showIters = curImax;
+            }
+          }
           if (finalAlgo !== showAlgo) showAlgo = finalAlgo;
         }
         // Build the final BQA/BLA skip table once at exact curImax (reusing the cached
@@ -1947,6 +2280,7 @@
             imax: curImax,
             orbit: curPrepared.orbit,
             blaBuffer: curPrepared.blaBuffer,
+            blaPlan: curPrepared.blaPlan,
             fgpu: fgpuForce,
           };
           if (renderer.ensurePipelineForFrame) {
@@ -2059,223 +2393,279 @@
         if (nextTiny !== useTinyZ) {
           useTinyZ = nextTiny;
         }
+        const nextOrbitDs = resolveOrbitDs(snap.hx, snap.hy);
+        if (nextOrbitDs !== useOrbitDs) {
+          useOrbitDs = nextOrbitDs;
+        }
       }
       refreshShowFloat(snap.hx, snap.hy);
+
+      const isPinnedIters = exportItersExact != null || hashItersThisDraw != null || itersMult > 1.001;
+      const isPinnedAlgo = !!(lockAlgo || algoPinned);
+      if (!exportLognu) {
+        const preFit = fitMemoryBudget({
+          desiredIters: imax,
+          algo: showAlgo,
+          algoPinned: isPinnedAlgo,
+          hx: snap.hx,
+          budget: memoryBudget(),
+        });
+        if (!preFit.fits) {
+          if (!isPinnedIters && (!isPinnedAlgo || preFit.algo === showAlgo)) {
+            showAlgo = preFit.algo;
+            imax = preFit.iters;
+            autoBase = preFit.iters;
+            prevAuto = autoBase;
+            committedAuto = autoBase;
+            showIters = imax;
+          } else {
+            const prop = computeDegradeProposal(imax, showAlgo, snap.hx);
+            openDegradationModal({
+              proposal: prop,
+              requestedAlgo: showAlgo,
+              requestedIters: imax,
+              reason: 'Requested iterations or shader exceed safe device memory.',
+              isLost: false,
+              canCancel: screenReady,
+              pinnedHashIters: hashItersThisDraw,
+              requestedMult: itersMult,
+              previousIters: prevIters,
+              previousAuto: prevAuto,
+              previousMult: itersMult,
+            });
+            return;
+          }
+        } else if (!isPinnedAlgo && preFit.algo !== showAlgo) {
+          showAlgo = preFit.algo;
+        }
+      }
 
       // Same view + higher imax → skip already-escaped pixels from last frame.
       const refineEscaped = sameView && screenImax > 0 && imax > screenImax && !exportLognu;
 
-      let originInfo;
-      // CPU = scout/search → full-res orbit/BLA prepare.
-      const tCpu0 = performance.now();
-      if (sameView) {
-        originInfo = { origin: cachedOrigin, method: 'cached', probes: searchProbes };
-      } else if (exportLognu) {
-        // Fixtures: deterministic view-center origin (no scout).
-        originInfo = pickOriginCenter(snap);
-      } else {
-        try {
-          originInfo = await pickOriginViaScout(imax, dig, snap, gen);
-        } catch (scoutErr) {
-          if (isWorkerAbortError(scoutErr) || dead || gen !== drawGen) return;
-          console.warn('GPU scout failed, falling back to Newton:', scoutErr);
-          originInfo = await searchFromNewton(snap, imax, dig, gen);
-        }
-      }
-      if (!sameView) {
-        searchProbes = originInfo.probes || [];
-      }
-
-      if (dead || gen !== drawGen) return;
-
+      let originInfo = null;
       let cpuMs = 0;
       let gpuMs = 0;
-      try {
-        // Start orbit/BLA worker preparation immediately in parallel with any active
-        // 150ms transition ease (worker runs off the main thread so rAF stays 60fps).
-        const prepPromise = prepareForOrigin(
-          originInfo.origin,
-          imax,
-          dig,
-          snap,
-          exportLognu ? imax : 0,
-          originInfo.precomputedRefId
-            ? {
-                precomputedRefId: originInfo.precomputedRefId,
-                precomputedBudget: originInfo.precomputedBudget,
-              }
-            : null,
-          gen,
-        );
-        if (transitionActive && !exportLognu) {
-          while (transitionActive && !dead && gen === drawGen) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        // CPU = scout/search → full-res orbit/BLA prepare.
+        const tCpu0 = performance.now();
+        if (!originInfo) {
+          if (sameView) {
+            originInfo = { origin: cachedOrigin, method: 'cached', probes: searchProbes };
+          } else if (exportLognu) {
+            // Fixtures: deterministic view-center origin (no scout).
+            originInfo = pickOriginCenter(snap);
+          } else {
+            try {
+              originInfo = await pickOriginViaScout(imax, dig, snap, gen);
+            } catch (scoutErr) {
+              if (isWorkerAbortError(scoutErr) || dead || gen !== drawGen) return;
+              if (isCpuMemoryError(scoutErr)) throw scoutErr;
+              console.warn('GPU scout failed, falling back to Newton:', scoutErr);
+              originInfo = await searchFromNewton(snap, imax, dig, gen);
+            }
+          }
+          if (!sameView) {
+            searchProbes = originInfo.probes || [];
+          }
+        }
+
+        if (dead || gen !== drawGen) return;
+
+        try {
+          // Start orbit/BLA worker preparation immediately in parallel with any active
+          // 150ms transition ease (worker runs off the main thread so rAF stays 60fps).
+          const prepPromise = prepareForOrigin(
+            originInfo.origin,
+            imax,
+            dig,
+            snap,
+            exportLognu ? imax : 0,
+            attempt === 0 && originInfo.precomputedRefId
+              ? {
+                  precomputedRefId: originInfo.precomputedRefId,
+                  precomputedBudget: originInfo.precomputedBudget,
+                }
+              : null,
+            gen,
+          );
+          if (transitionActive && !exportLognu) {
+            while (transitionActive && !dead && gen === drawGen) {
+              await yieldFrame();
+            }
+            if (dead || gen !== drawGen) return;
+          }
+          let preparedSnap = await prepPromise;
+          if (dead || gen !== drawGen) return;
+          if (!lockAlgo && !algoPinned && preparedSnap.algo && preparedSnap.algo !== showAlgo) {
+            showAlgo = preparedSnap.algo;
+          }
+          // Phase 1 escape anchor: if the center reference orbit escaped well below the
+          // initial probe budget, tighten probe budget before stride-16 (stride-16 will
+          // refine further to exact minimal N* or grow if a corner is deeper).
+          if (
+            autoCalibrate
+            && preparedSnap.refMeta
+            && preparedSnap.refMeta.escaped
+            && !preparedSnap.refMeta.periodic
+            && preparedSnap.refMeta.M * 2 < imax
+          ) {
+            autoBase = Math.max(MIN_ITERS, Math.ceil(preparedSnap.refMeta.M * 2));
+            imax = Math.max(MIN_ITERS, Math.round(autoBase * itersMult));
+            showIters = imax;
+          }
+          cpuMs = sameView ? 0 : (performance.now() - tCpu0);
+          // Scout/CPU done — show cpu only until the last progressive lands.
+          showTiming = formatTiming(cpuMs, null);
+          if (cpuMs >= 8 || transitionActive) {
+            presentOnce();
             await yieldFrame();
           }
-          if (dead || gen !== drawGen) return;
-        }
-        let preparedSnap = await prepPromise;
-        if (dead || gen !== drawGen) return;
-        if (!lockAlgo && !algoPinned && preparedSnap.algo && preparedSnap.algo !== showAlgo) {
-          showAlgo = preparedSnap.algo;
-        }
-        // Phase 1 escape anchor: if the center reference orbit escaped well below the
-        // initial probe budget, tighten probe budget before stride-16 (stride-16 will
-        // refine further to exact minimal N* or grow if a corner is deeper).
-        if (
-          autoCalibrate
-          && preparedSnap.refMeta
-          && preparedSnap.refMeta.escaped
-          && !preparedSnap.refMeta.periodic
-          && preparedSnap.refMeta.M * 2 < imax
-        ) {
-          autoBase = Math.max(MIN_ITERS, Math.ceil(preparedSnap.refMeta.M * 2));
-          imax = Math.max(MIN_ITERS, Math.round(autoBase * itersMult));
-          showIters = imax;
-        }
-        cpuMs = sameView ? 0 : (performance.now() - tCpu0);
-        // Scout/CPU done — show cpu only until the last progressive lands.
-        showTiming = formatTiming(cpuMs, null);
-        if (cpuMs >= 8 || transitionActive) {
-          presentOnce();
-          await yieldFrame();
-        }
 
-        const calOpts = { enabled: autoCalibrate, autoBase, dig, baseCpuMs: cpuMs };
-        let progRes = null;
-        try {
-          progRes = await gpuProgressive(preparedSnap, imax, snap, gen, refineEscaped, calOpts);
-        } catch (gpuErr) {
-          if (
-            isGpuStorageError(gpuErr)
-            && !lockAlgo
-            && !algoPinned
-            && preparedSnap
-            && preparedSnap.algo === 'BQA'
-          ) {
-            const failedBytes = preparedSnap.blaBuffer ? preparedSnap.blaBuffer.byteLength : 0;
-            if (failedBytes > 1) {
-              gpuBqaByteCap = gpuBqaByteCap > 0
-                ? Math.min(gpuBqaByteCap, failedBytes - 1)
-                : failedBytes - 1;
-            }
-            showAlgo = 'BLA';
-            const tFallback = performance.now();
-            preparedSnap = await prepareForOrigin(
-              preparedSnap.origin,
-              imax,
-              dig,
-              snap,
-              0,
-              { algo: 'BLA' },
-              gen,
-            );
-            if (dead || gen !== drawGen) return;
-            cpuMs += performance.now() - tFallback;
-            if (preparedSnap.algo && preparedSnap.algo !== showAlgo) {
-              showAlgo = preparedSnap.algo;
-            }
-            showTiming = formatTiming(cpuMs, null);
-            progRes = await gpuProgressive(
-              preparedSnap,
-              imax,
-              snap,
-              gen,
-              refineEscaped,
-              { ...calOpts, baseCpuMs: cpuMs },
-            );
-          } else {
-            throw gpuErr;
-          }
-        }
-        // Cancelled by a newer gesture/draw — do not reschedule (that raced pan and
-        // inflated iters / broke the second pan).
-        if (syncDeviceLost() || !progRes || progRes.totalPassMs < 0 || dead || gen !== drawGen) {
-          return;
-        }
-        gpuMs = progRes.totalPassMs;
-        preparedSnap = progRes.prepared;
-        autoBase = progRes.autoBase;
-        imax = progRes.imax;
-        cpuMs += progRes.extraCpuMs || 0;
-
-        screenReady = true;
-        screenImax = imax;
-        firstFrame = false;
-        // Always remember what aim the new screen texture was baked at.
-        screenAim = floatAim(snap);
-        coarseAim = null;
-        preferProgressive = false;
-        // Promote to prev once settled (or immediately on the first full frame so
-        // the next pan/zoom/transition has a full-res underlay ready).
-        if ((!transitionActive || !renderer.hasPrevScreen) && !interactiveWarp) {
-          commitScreenToPrev();
-        }
-
-        cachedOrigin = { x: realFrom(preparedSnap.origin.x), y: realFrom(preparedSnap.origin.y) };
-        lastDrawnKey = key;
-        const liveKey = aimKey(aim);
-        if (liveKey === key) {
-          cachedAimKey = key;
-        } else {
-          // Aim moved while we drew — pump finally will start one follow-up.
-          cachedAimKey = null;
-          needsDraw = true;
-        }
-        const hxCommitted = Math.abs(toNumber(snap.hx));
-        if (Number.isFinite(hxCommitted) && hxCommitted > 0) prevHx = hxCommitted;
-        const lgCommitted = negLog10Abs(snap.hx);
-        if (lgCommitted != null && Number.isFinite(lgCommitted)) prevLog10Hx = lgCommitted;
-        // Finished frame is the committed auto seed for the next move.
-        if (hashItersThisDraw != null) {
-          prevAuto = hashItersThisDraw;
-          committedAuto = hashItersThisDraw;
-          itersMult = ITERS_MULT_DEFAULT;
-          pendingHashIters = null;
-        } else if (!sameView) {
-          prevAuto = autoBase;
-          committedAuto = autoBase;
-        }
-        prevIters = imax;
-        showIters = imax;
-        syncLocLabels(aim);
-        clearOverlay();
-
-        if (exportLognu) {
-          const buf = await renderer.readGbuffer();
-          if (dead || gen !== drawGen) {
+          const calOpts = { enabled: autoCalibrate, autoBase, dig, baseCpuMs: cpuMs };
+          const progRes = await gpuProgressive(preparedSnap, imax, snap, gen, refineEscaped, calOpts);
+          // Cancelled by a newer gesture/draw — do not reschedule (that raced pan and
+          // inflated iters / broke the second pan).
+          if (syncDeviceLost() || !progRes || progRes.totalPassMs < 0 || dead || gen !== drawGen) {
             return;
           }
-          if (buf) {
-            window.__gbufferCapture = {
-              rgba: buf.data,
-              width: buf.width,
-              height: buf.height,
-              maxIters: imax,
-              algo: showAlgo,
-              cpuMs: cpuMs | 0,
-              gpuMs: gpuMs | 0,
-              gpuTimestamp: lastStepGpuTimestampMs,
-              refMs: preparedSnap.refMs | 0,
-              blaMs: preparedSnap.blaMs | 0,
-              cacheHit: !!preparedSnap.cacheHit,
-            };
+          gpuMs = progRes.totalPassMs;
+          preparedSnap = progRes.prepared;
+          autoBase = progRes.autoBase;
+          imax = progRes.imax;
+          cpuMs += progRes.extraCpuMs || 0;
+
+          screenReady = true;
+          screenImax = imax;
+          firstFrame = false;
+          // Always remember what aim the new screen texture was baked at.
+          screenAim = floatAim(snap);
+          coarseAim = null;
+          preferProgressive = false;
+          // Promote to prev once settled (or immediately on the first full frame so
+          // the next pan/zoom/transition has a full-res underlay ready).
+          if ((!transitionActive || !renderer.hasPrevScreen) && !interactiveWarp) {
+            commitScreenToPrev();
           }
+
+          cachedOrigin = { x: realFrom(preparedSnap.origin.x), y: realFrom(preparedSnap.origin.y) };
+          lastDrawnKey = key;
+          const liveKey = aimKey(aim);
+          if (liveKey === key) {
+            cachedAimKey = key;
+          } else {
+            // Aim moved while we drew — pump finally will start one follow-up.
+            cachedAimKey = null;
+            needsDraw = true;
+          }
+          const hxCommitted = Math.abs(toNumber(snap.hx));
+          if (Number.isFinite(hxCommitted) && hxCommitted > 0) prevHx = hxCommitted;
+          const lgCommitted = negLog10Abs(snap.hx);
+          if (lgCommitted != null && Number.isFinite(lgCommitted)) prevLog10Hx = lgCommitted;
+          // Finished frame is the committed auto seed for the next move.
+          if (hashItersThisDraw != null) {
+            prevAuto = hashItersThisDraw;
+            committedAuto = hashItersThisDraw;
+            itersMult = ITERS_MULT_DEFAULT;
+            pendingHashIters = null;
+          } else if (!sameView) {
+            prevAuto = autoBase;
+            committedAuto = autoBase;
+          }
+          prevIters = imax;
+          showIters = imax;
+          syncLocLabels(aim);
+          clearOverlay();
+
+          if (exportLognu) {
+            const buf = await renderer.readGbuffer();
+            if (dead || gen !== drawGen) {
+              return;
+            }
+            if (buf) {
+              window.__gbufferCapture = {
+                rgba: buf.data,
+                width: buf.width,
+                height: buf.height,
+                maxIters: imax,
+                algo: showAlgo,
+                cpuMs: cpuMs | 0,
+                gpuMs: gpuMs | 0,
+                gpuTimestamp: lastStepGpuTimestampMs,
+                refMs: preparedSnap.refMs | 0,
+                blaMs: preparedSnap.blaMs | 0,
+                cacheHit: !!preparedSnap.cacheHit,
+              };
+            }
+          }
+          // Final: cpu (scout→orbit) + progressive GPU passes.
+          showTiming = formatTiming(cpuMs, gpuMs);
+          persistUrl({ replace: true });
+          break;
+        } catch (err) {
+          if (isWorkerAbortError(err)) return;
+          const storageErr = isGpuStorageError(err);
+          const cpuMemErr = isCpuMemoryError(err);
+          const gpuLost = isGpuLostError(err) || (renderer && renderer.lost);
+          if (storageErr || cpuMemErr || gpuLost) {
+            breakSafeLimits = false;
+            const reqBytes = (err && err.requiredBytes) || 0;
+            tightenLearnedBudget(imax, showAlgo, snap.hx, reqBytes);
+            if (renderer && !renderer.lost && renderer.shrinkBuffers) {
+              renderer.shrinkBuffers();
+            }
+            cpuWorker.clearCache();
+
+            const degraded = fitMemoryBudget({
+              desiredIters: showAlgo === 'BQA' && !isPinnedAlgo
+                ? imax
+                : Math.max(MIN_ITERS, Math.floor(imax * 0.65)),
+              algo: showAlgo,
+              algoPinned: isPinnedAlgo,
+              hx: snap.hx,
+              budget: memoryBudget(),
+            });
+            const canAutoRetry = !exportLognu
+              && !isPinnedIters
+              && !gpuLost
+              && (!isPinnedAlgo || degraded.algo === showAlgo)
+              && attempt < 2
+              && (degraded.algo !== showAlgo || degraded.iters < imax);
+            if (canAutoRetry) {
+              showAlgo = degraded.algo;
+              imax = degraded.iters;
+              autoBase = degraded.iters;
+              prevAuto = autoBase;
+              committedAuto = autoBase;
+              showIters = imax;
+              continue;
+            }
+            if (exportLognu) {
+              if (storageErr) markGpuStorageLimit(gpuErrorText(err));
+              else markDeviceLost(renderer && renderer.lostReason ? renderer.lostReason : gpuErrorText(err));
+              return;
+            }
+            const prop = computeDegradeProposal(imax, showAlgo, snap.hx);
+            if (gpuLost) deviceLostMarked = true;
+            openDegradationModal({
+              proposal: prop,
+              requestedAlgo: showAlgo,
+              requestedIters: imax,
+              reason: storageErr || cpuMemErr
+                ? gpuErrorText(err).replace(/^GpuStorageLimitError:\s*/, '')
+                : 'Rendering was interrupted — try degrading to lower memory usage or retry.',
+              isLost: gpuLost,
+              canCancel: !gpuLost && screenReady,
+              allowBreakLimit: false,
+              previousIters: prevIters,
+              previousAuto: prevAuto,
+              previousMult: itersMult,
+            });
+            return;
+          }
+          console.error(err);
+          break;
         }
-        // Final: cpu (scout→orbit) + progressive GPU passes.
-        showTiming = formatTiming(cpuMs, gpuMs);
-        persistUrl({ replace: true });
-      } catch (err) {
-        if (isWorkerAbortError(err)) return;
-        const msg = gpuErrorText(err);
-        if (isGpuStorageError(err)) {
-          markGpuStorageLimit(msg);
-          return;
-        }
-        if (isGpuLostError(err) || (renderer && renderer.lost)) {
-          markDeviceLost(renderer && renderer.lostReason ? renderer.lostReason : msg);
-          return;
-        }
-        console.error(err);
       }
       } finally {
         drawInFlight = false;
@@ -2284,6 +2674,7 @@
         if (
           !dead
           && !deviceLostMarked
+          && !gpuLostOpen
           && renderer
           && !renderer.lost
           && !interactiveWarp
@@ -3261,6 +3652,7 @@
         algo: (algoPinned || lockAlgo) ? showAlgo : null,
         tinyz: tinyzForce,
         fgpu: fgpuForce,
+        orbitds: orbitdsForce,
         push: !!opts.push,
         aspect: viewAspect(),
       });
@@ -3335,7 +3727,9 @@
       showAlgo = 'PT';
       tinyzForce = null;
       fgpuForce = null;
+      orbitdsForce = null;
       useTinyZ = false;
+      useOrbitDs = false;
       refreshShowFloat(aim.hx, aim.hy);
       prevIters = MIN_ITERS;
       prevAuto = MIN_ITERS;
@@ -3387,7 +3781,9 @@
           showAlgo = 'PT';
           tinyzForce = urlTinyZOverride();
           fgpuForce = urlFgpuOverride();
+          orbitdsForce = urlOrbitDsOverride();
           useTinyZ = resolveTinyZ(aim.hx, aim.hy, tinyzForce);
+          useOrbitDs = resolveOrbitDs(aim.hx, aim.hy, orbitdsForce);
           refreshShowFloat(aim.hx, aim.hy);
           prevIters = MIN_ITERS;
           prevAuto = MIN_ITERS;
@@ -3442,7 +3838,9 @@
       }
       tinyzForce = urlTinyZOverride();
       fgpuForce = urlFgpuOverride();
+      orbitdsForce = urlOrbitDsOverride();
       useTinyZ = resolveTinyZ(next.hx, next.hy, tinyzForce);
+      useOrbitDs = resolveOrbitDs(next.hx, next.hy, orbitdsForce);
       refreshShowFloat(next.hx, next.hy);
       prevPhi = null;
       cachedOrigin = null;
@@ -3459,12 +3857,39 @@
 
     onBumpIters = (dir) => {
       pendingHashIters = null;
+      const oldMult = itersMult;
+      const oldPrev = prevIters;
+      const oldAuto = prevAuto;
       if (dir > 0) {
         itersMult = Math.min(Math.pow(ITER_STEP, 40), itersMult * ITER_STEP);
       } else {
         itersMult = Math.max(Math.pow(ITER_STEP, -24), itersMult / ITER_STEP);
       }
       const next = Math.max(MIN_ITERS, Math.round(prevAuto * itersMult));
+      if (dir > 0 && !exportLognu) {
+        const fit = fitMemoryBudget({
+          desiredIters: next,
+          algo: showAlgo,
+          algoPinned: !!(lockAlgo || algoPinned),
+          hx: aim.hx,
+          budget: memoryBudget(),
+        });
+        if (!fit.fits) {
+          const prop = computeDegradeProposal(next, showAlgo, aim.hx);
+          openDegradationModal({
+            proposal: prop,
+            requestedAlgo: showAlgo,
+            requestedIters: next,
+            reason: 'Increasing iterations further exceeds safe device memory.',
+            isLost: false,
+            canCancel: true,
+            previousIters: oldPrev,
+            previousAuto: oldAuto,
+            previousMult: oldMult,
+          });
+          return;
+        }
+      }
       prevIters = next;
       showIters = next;
       persistUrl({ replace: true });
@@ -3594,12 +4019,47 @@
           {#if gpuLostMessage && gpuLostMessage !== 'GPU device lost' && gpuLostMessage !== gpuLostBody}
             <p class="gpu-lost-detail">{gpuLostMessage}</p>
           {/if}
-          <button
-            type="button"
-            class="gpu-lost-retry"
-            disabled={gpuRetrying}
-            on:click={onRetryGpu}
-          >{gpuRetrying ? 'Retrying…' : 'Retry'}</button>
+          <div class="gpu-lost-actions">
+            {#if gpuDegradeLabel}
+              <button
+                type="button"
+                class="gpu-lost-retry gpu-lost-degrade"
+                disabled={gpuRetrying}
+                on:click={onDegradeGpu}
+              >{gpuRetrying ? 'Working…' : gpuDegradeLabel}</button>
+            {/if}
+            {#if gpuPtDegradeLabel}
+              <button
+                type="button"
+                class="gpu-lost-retry gpu-lost-pt"
+                disabled={gpuRetrying}
+                on:click={onDegradePtGpu}
+              >{gpuRetrying ? 'Working…' : gpuPtDegradeLabel}</button>
+            {/if}
+            {#if gpuOverrideLabel}
+              <button
+                type="button"
+                class="gpu-lost-retry gpu-lost-override"
+                disabled={gpuRetrying}
+                on:click={onOverrideLimits}
+              >{gpuOverrideLabel}</button>
+            {/if}
+            {#if canCancelDegrade}
+              <button
+                type="button"
+                class="gpu-lost-retry"
+                disabled={gpuRetrying}
+                on:click={onCancelDegrade}
+              >Cancel</button>
+            {:else}
+              <button
+                type="button"
+                class="gpu-lost-retry"
+                disabled={gpuRetrying}
+                on:click={onRetryGpu}
+              >{gpuRetrying ? 'Retrying…' : 'Retry'}</button>
+            {/if}
+          </div>
         </div>
       </div>
     {/if}
@@ -3735,6 +4195,13 @@
     word-break: break-word;
   }
 
+  .gpu-lost-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    justify-content: center;
+  }
+
   .gpu-lost-retry {
     display: inline-block;
     margin: 0;
@@ -3746,6 +4213,21 @@
     cursor: pointer;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  .gpu-lost-degrade {
+    border-color: #6ea8fe;
+    background: #122238;
+  }
+
+  .gpu-lost-pt {
+    border-color: #6ec4a8;
+    background: #102620;
+  }
+
+  .gpu-lost-override {
+    border-color: #d99b26;
+    background: #261b08;
   }
 
   .gpu-lost-retry:active:not(:disabled) {
