@@ -537,6 +537,7 @@ fn delta_r2_key_pow2(w_mag2: f32, key_off: u32, s_exp: i32) -> u32 {
  * mantissa w is f32; slow path uses cf32e; orbit is vec2f (!orbitDs) or vec4f (orbitDs).
  */
 const COMPUTE_BODY = /* wgsl */ `
+__COLOR_HELPERS__
 __WINNER_WG__
 @compute @workgroup_size(8, 8)
 fn cs_main(
@@ -918,6 +919,7 @@ const BQA_TRY_F32 = /* wgsl */ `
  * No ScaleState, no per-step renormalization, no cf32e slow path -> minimal VGPR footprint.
  */
 const COMPUTE_F32_BODY = /* wgsl */ `
+__COLOR_HELPERS__
 __WINNER_WG__
 @compute @workgroup_size(8, 8)
 fn cs_main(
@@ -1095,6 +1097,7 @@ function assembleComputeBody(color, { ext = false, algo = 'BQA', tinyz = false }
   if (!ext) {
     const skipTryF32 = algo === 'BQA' ? BQA_TRY_F32 : (algo === 'BLA' ? BLA_TRY_F32 : '');
     return COMPUTE_F32_BODY
+      .replaceAll('__COLOR_HELPERS__', color.helpers || '')
       .replaceAll('__SKIP_INIT__', skipInit)
       .replaceAll('__SKIP_TRY__', skipTryF32)
       .replaceAll('__COLOR_STATE__', color.stateInit || '')
@@ -1106,6 +1109,7 @@ function assembleComputeBody(color, { ext = false, algo = 'BQA', tinyz = false }
   const skipTry = (algo === 'BQA' ? BQA_TRY : (algo === 'BLA' ? BLA_TRY : ''))
     .replaceAll('__BQA_Q_TERM__', BQA_Q_TERM_EXT);
   return COMPUTE_BODY
+    .replaceAll('__COLOR_HELPERS__', color.helpers || '')
     .replaceAll('__TINYZ_LOAD__', tinyz ? TINYZ_LOAD : PLAIN_LOAD_DS)
     .replaceAll('__TINYZ_ZFULL__', tinyz ? TINYZ_ZFULL : PLAIN_ZFULL_DS)
     .replaceAll('__TINYZ_CLEAR_Z__', tinyz ? TINYZ_CLEAR_Z : PLAIN_CLEAR_Z)

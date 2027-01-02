@@ -59,12 +59,27 @@ fn palette_cos(x: f32) -> vec3f {
 /** @type {Record<string, {
  *   n: number,
  *   tile?: boolean,
+ *   helpers?: string,
  *   stateInit: string,
  *   onBla: string,
+ *   onBqa?: string,
  *   onStep: string,
  *   writeResult: string,
  *   present: string,
  * }>} */
+
+const CATMULL_ROM_F32 = /* wgsl */ `
+fn catmull_rom_f32(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+  let t2 = t * t;
+  let t3 = t2 * t;
+  return 0.5 * (
+    (2.0 * p1) +
+    (-p0 + p2) * t +
+    (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+    (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+  );
+}
+`;
 
 export const COLORING = {
   smooth: {
@@ -86,11 +101,15 @@ export const COLORING = {
   `,
   },
 
-  // Prior lolipop albedo + Phong normals (gcollombet/mandelbrot_rust_wgpu).
+  // Prior lolipop albedo + Phong normals (gcollombet/mandelbrot_rust_wgpu),
+  // linearly interpolated across fractional escape to remove iteration seams.
   lollipop: {
     n: 2,
     stateInit: /* wgsl */ `
   var dz_dc = vec2f(1.0, 0.0);
+  var prev_z = vec2f(0.0, 0.0);
+  var prev_dz = vec2f(0.0, 0.0);
+  var has_prev = false;
 `,
     // Linear BLA derivative update (no Q fields in BlaHit).
     onBla: /* wgsl */ `
@@ -98,6 +117,7 @@ export const COLORING = {
             dz_dc = cmul(vec2f(b.ax, b.ay), dz_dc);
             let d2 = dot(dz_dc, dz_dc);
             dz_dc = select(dz_dc, dz_dc * inverseSqrt(max(d2, 1e-30)) * 1e6, d2 > 1e20);
+            has_prev = false;
           }
 `,
     // Quadratic BQA derivative update: d/dδ (A·δ + Q·δ²) = A + 2·Q·δ.
@@ -110,24 +130,47 @@ export const COLORING = {
             dz_dc = cmul(Ad, dz_dc);
             let d2 = dot(dz_dc, dz_dc);
             dz_dc = select(dz_dc, dz_dc * inverseSqrt(max(d2, 1e-30)) * 1e6, d2 > 1e20);
+            has_prev = false;
           }
 `,
     onStep: /* wgsl */ `
     {
+      prev_z = z;
+      prev_dz = dz_dc;
+      has_prev = true;
       dz_dc = 2.0 * cmul(z, dz_dc);
       // Keep dz_dc finite across deep orbits (direction matters more than scale).
       let d2 = dot(dz_dc, dz_dc);
-      dz_dc = select(dz_dc, dz_dc * inverseSqrt(max(d2, 1e-30)) * 1e6, d2 > 1e20);
+      if (d2 > 1e20) {
+        let sc = inverseSqrt(d2) * 1e6;
+        dz_dc *= sc;
+        prev_dz *= sc;
+      }
     }
 `,
     writeResult: /* wgsl */ `
   let interior = n >= max_iters && z_mag2 <= BAILOUT_R2;
   let exit = select(1.0, 0.0, interior);
-  let zden = max(dot(z_esc, z_esc), 1e-30);
-  var nd = vec2f(dot(dz_dc, z_esc), dz_dc.y * z_esc.x - dz_dc.x * z_esc.y) / zden;
-  let ndlen = length(nd);
-  nd = select(nd, nd * (1e4 / max(ndlen, 1e-30)), ndlen > 1e4);
-  nd = select(nd, vec2f(0.0), !(nd.x == nd.x && nd.y == nd.y));
+  var nd = vec2f(0.0, 0.0);
+  if (!interior) {
+    let zden = max(dot(z_esc, z_esc), 1e-30);
+    var nd_esc = vec2f(dot(dz_dc, z_esc), dz_dc.y * z_esc.x - dz_dc.x * z_esc.y) / zden;
+    let ndlen = length(nd_esc);
+    nd_esc = select(nd_esc, nd_esc * (1e4 / max(ndlen, 1e-30)), ndlen > 1e4);
+    nd_esc = select(nd_esc, vec2f(0.0), !(nd_esc.x == nd_esc.x && nd_esc.y == nd_esc.y));
+
+    var nd_prev = 0.5 * nd_esc;
+    if (has_prev) {
+      let pden = max(dot(prev_z, prev_z), 1e-30);
+      let np = vec2f(dot(prev_dz, prev_z), prev_dz.y * prev_z.x - prev_dz.x * prev_z.y) / pden;
+      let nplen = length(np);
+      var np_c = select(np, np * (1e4 / max(nplen, 1e-30)), nplen > 1e4);
+      np_c = select(np_c, nd_prev, !(np_c.x == np_c.x && np_c.y == np_c.y));
+      nd_prev = np_c;
+    }
+    let d = clamp(5.0 - log2(log2(max(z_mag2, 1.0001))), 0.0, 1.0);
+    nd = mix(nd_prev, nd_esc, d);
+  }
   textureStore(gbuffer, coord, vec4f(
     select(lognu, 0.0, interior),
     exit,
@@ -248,22 +291,42 @@ fn colorize(g: vec4f, _win: vec2f) -> vec4f {
 
   stripe: {
     n: 1,
+    helpers: CATMULL_ROM_F32,
     stateInit: /* wgsl */ `
   var stripe_sum = 0.0;
   var stripe_count = 0.0;
+  var stripe_p1 = 0.0;
+  var stripe_p2 = 0.0;
 `,
     onBla: '',
     onStep: /* wgsl */ `
-    {
+    if (z.x != 0.0 || z.y != 0.0) {
       let ta = atan2(z.y, z.x);
-      stripe_sum += 0.5 + 0.5 * sin(5.0 * ta);
+      let t = 0.5 + 0.5 * sin(5.0 * ta);
+      stripe_sum += t;
       stripe_count += 1.0;
+      stripe_p2 = stripe_p1;
+      stripe_p1 = t;
     }
 `,
     writeResult: /* wgsl */ `
   let interior = n >= max_iters && z_mag2 <= BAILOUT_R2;
   let exit = select(1.0, 0.0, interior);
-  let stripe = select(0.0, stripe_sum / max(stripe_count, 1.0), stripe_count > 0.5);
+  var stripe = 0.0;
+  if (!interior) {
+    let has_esc = z_esc.x != 0.0 || z_esc.y != 0.0;
+    let t_esc = select(0.0, 0.5 + 0.5 * sin(5.0 * atan2(z_esc.y, z_esc.x)), has_esc);
+    let c = stripe_count + select(0.0, 1.0, has_esc);
+    if (c > 0.5) {
+      let s_n = stripe_sum + t_esc;
+      let a3 = s_n / c;
+      let a2 = select(a3, stripe_sum / max(c - 1.0, 1.0), c > 1.5);
+      let a1 = select(a2, (stripe_sum - stripe_p1) / max(c - 2.0, 1.0), c > 2.5);
+      let a0 = select(a1, (stripe_sum - stripe_p1 - stripe_p2) / max(c - 3.0, 1.0), c > 3.5);
+      let d = clamp(5.0 - log2(log2(max(z_mag2, 1.0001))), 0.0, 1.0);
+      stripe = clamp(catmull_rom_f32(a0, a1, a2, a3, d), 0.0, 1.0);
+    }
+  }
   textureStore(gbuffer, coord, vec4f(select(stripe, 0.0, interior), exit, 0.0, 0.0));
 `,
     present: COMMON + /* wgsl */ `
